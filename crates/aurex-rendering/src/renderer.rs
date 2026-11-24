@@ -1,0 +1,1289 @@
+#![forbid(unsafe_code)]
+
+use crate::camera::{Frustum, RenderMode, ViewportCamera};
+use crate::geometry::{
+    GizmoMode, GpuVertex, LineVertex, PrimitiveKind, build_aabb_lines, build_gizmo_lines,
+    build_grid_lines, build_primitive_mesh, build_wireframe_lines, mesh_to_gpu_vertices,
+    transform_aabb,
+};
+use aurex_assets::{AssetDatabase, MeshData};
+use aurex_core::{EngineError, EngineResult, EntityUuid, ErrorCode};
+use aurex_ecs::{AurexWorld, DynamicComponents, EntityMeta, Hierarchy, PropertyValue, Transform3D};
+use bytemuck::{Pod, Zeroable};
+use glam::{Mat4, Vec3};
+use std::collections::{HashMap, HashSet};
+use std::num::NonZeroU64;
+use std::path::Path;
+use std::sync::{Arc, mpsc};
+use std::time::Duration;
+
+const DEFAULT_FRAME_UPLOAD_BUDGET: usize = 64 * 1024 * 1024;
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Pod, Zeroable)]
+struct CameraUniform {
+    view_proj: [[f32; 4]; 4],
+    camera_pos: [f32; 4],
+    sun_dir: [f32; 4],
+    sun_color: [f32; 4],
+    ambient_sky: [f32; 4],
+    ambient_ground: [f32; 4],
+    fog_color: [f32; 4],
+    fog_params: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Pod, Zeroable)]
+struct ObjectUniform {
+    model: [[f32; 4]; 4],
+    albedo: [f32; 4],
+    pbr_params: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Pod, Zeroable)]
+struct SkyUniform {
+    zenith_color: [f32; 4],
+    horizon_color: [f32; 4],
+    ground_color: [f32; 4],
+    sun_dir: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Pod, Zeroable)]
+struct LineCameraUniform {
+    view_proj: [[f32; 4]; 4],
+}
+
+/// Cached GPU vertex/index buffers and bounds for a single mesh.
+#[derive(Debug)]
+pub struct GpuMeshEntry {
+    pub vertex_buffer: wgpu::Buffer,
+    pub index_buffer: wgpu::Buffer,
+    pub vertex_count: u32,
+    pub index_count: u32,
+    pub byte_size: usize,
+    pub bounding_min: [f32; 3],
+    pub bounding_max: [f32; 3],
+}
+
+/// Per-frame rendering telemetry reported to the editor and tests.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RenderStats {
+    pub draw_calls: u32,
+    pub triangles: u32,
+    pub uploaded_bytes: usize,
+    pub culled_objects: u32,
+}
+
+struct DrawCommand {
+    mesh_key: String,
+    uniform: ObjectUniform,
+}
+
+struct CachedTextureTarget {
+    width: u32,
+    height: u32,
+    _texture: wgpu::Texture,
+    view: wgpu::TextureView,
+}
+
+struct CachedOffscreenColor {
+    width: u32,
+    height: u32,
+    texture: wgpu::Texture,
+    view: wgpu::TextureView,
+}
+
+/// Hardware-accelerated `wgpu` 3D PBR renderer with headless offscreen PNG readback and editor sharing.
+pub struct AurexGpuRenderer {
+    device: Arc<wgpu::Device>,
+    queue: Arc<wgpu::Queue>,
+    target_format: wgpu::TextureFormat,
+
+    pbr_pipeline: wgpu::RenderPipeline,
+    sky_pipeline: wgpu::RenderPipeline,
+    lines_pipeline: wgpu::RenderPipeline,
+
+    camera_uniform_buffer: wgpu::Buffer,
+    camera_bind_group: wgpu::BindGroup,
+
+    object_bind_group_layout: wgpu::BindGroupLayout,
+    object_uniform_buffer: wgpu::Buffer,
+    object_uniform_capacity: usize,
+    object_uniform_stride: usize,
+    object_bind_group: wgpu::BindGroup,
+
+    sky_uniform_buffer: wgpu::Buffer,
+    sky_bind_group: wgpu::BindGroup,
+
+    line_camera_uniform_buffer: wgpu::Buffer,
+    line_camera_bind_group: wgpu::BindGroup,
+    line_vertex_buffer: Option<(wgpu::Buffer, usize)>,
+
+    depth_target: Option<CachedTextureTarget>,
+    offscreen_color: Option<CachedOffscreenColor>,
+
+    mesh_cache: HashMap<String, GpuMeshEntry>,
+    cpu_mesh_cache: HashMap<String, MeshData>,
+    frame_uploaded_bytes: usize,
+}
+
+impl AurexGpuRenderer {
+    /// Initialize a standalone headless `wgpu` device/queue targeting `Rgba8Unorm`.
+    pub fn new_headless() -> EngineResult<Self> {
+        let instance =
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            compatible_surface: None,
+            force_fallback_adapter: false,
+            ..Default::default()
+        }))
+        .map_err(|e| {
+            EngineError::new(
+                ErrorCode::RenderFailure,
+                format!("No compatible wgpu adapter found: {e}"),
+            )
+        })?;
+
+        let (device, queue) =
+            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+                .map_err(|e| {
+                    EngineError::new(
+                        ErrorCode::RenderFailure,
+                        format!("Failed to create wgpu device: {e}"),
+                    )
+                })?;
+
+        Self::from_device(
+            Arc::new(device),
+            Arc::new(queue),
+            wgpu::TextureFormat::Rgba8Unorm,
+        )
+    }
+
+    /// Construct a renderer sharing an existing `wgpu::Device` and `wgpu::Queue` (e.g. from `aurex-editor`).
+    pub fn from_device(
+        device: Arc<wgpu::Device>,
+        queue: Arc<wgpu::Queue>,
+        target_format: wgpu::TextureFormat,
+    ) -> EngineResult<Self> {
+        let pbr_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("aurex_pbr_shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("../../../shaders/pbr.wgsl").into()),
+        });
+        let lines_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("aurex_lines_shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("../../../shaders/lines.wgsl").into()),
+        });
+        let sky_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("aurex_sky_shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("../../../shaders/sky.wgsl").into()),
+        });
+
+        let camera_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("aurex_camera_bgl"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: NonZeroU64::new(std::mem::size_of::<CameraUniform>() as u64),
+                },
+                count: None,
+            }],
+        });
+
+        let object_bind_group_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("aurex_object_bgl"),
+                entries: &[wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: true,
+                        min_binding_size: NonZeroU64::new(
+                            std::mem::size_of::<ObjectUniform>() as u64
+                        ),
+                    },
+                    count: None,
+                }],
+            });
+
+        let sky_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("aurex_sky_bgl"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: NonZeroU64::new(std::mem::size_of::<SkyUniform>() as u64),
+                },
+                count: None,
+            }],
+        });
+
+        let line_camera_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("aurex_line_camera_bgl"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: NonZeroU64::new(
+                        std::mem::size_of::<LineCameraUniform>() as u64
+                    ),
+                },
+                count: None,
+            }],
+        });
+
+        let pbr_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("aurex_pbr_pipeline_layout"),
+            bind_group_layouts: &[Some(&camera_bgl), Some(&object_bind_group_layout)],
+            immediate_size: 0,
+        });
+
+        let sky_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("aurex_sky_pipeline_layout"),
+            bind_group_layouts: &[Some(&sky_bgl)],
+            immediate_size: 0,
+        });
+
+        let lines_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("aurex_lines_pipeline_layout"),
+            bind_group_layouts: &[Some(&line_camera_bgl)],
+            immediate_size: 0,
+        });
+
+        let color_target = [Some(wgpu::ColorTargetState {
+            format: target_format,
+            blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+            write_mask: wgpu::ColorWrites::ALL,
+        })];
+
+        let pbr_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("aurex_pbr_pipeline"),
+            layout: Some(&pbr_layout),
+            vertex: wgpu::VertexState {
+                module: &pbr_shader,
+                entry_point: Some("vs_main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[Some(GpuVertex::layout())],
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                strip_index_format: None,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: Some(wgpu::Face::Back),
+                unclipped_depth: false,
+                polygon_mode: wgpu::PolygonMode::Fill,
+                conservative: false,
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::Less),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &pbr_shader,
+                entry_point: Some("fs_main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &color_target,
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let sky_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("aurex_sky_pipeline"),
+            layout: Some(&sky_layout),
+            vertex: wgpu::VertexState {
+                module: &sky_shader,
+                entry_point: Some("vs_main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[],
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                strip_index_format: None,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: None,
+                unclipped_depth: false,
+                polygon_mode: wgpu::PolygonMode::Fill,
+                conservative: false,
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: Some(false),
+                depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &sky_shader,
+                entry_point: Some("fs_main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &color_target,
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let lines_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("aurex_lines_pipeline"),
+            layout: Some(&lines_layout),
+            vertex: wgpu::VertexState {
+                module: &lines_shader,
+                entry_point: Some("vs_main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[Some(LineVertex::layout())],
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::LineList,
+                strip_index_format: None,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: None,
+                unclipped_depth: false,
+                polygon_mode: wgpu::PolygonMode::Fill,
+                conservative: false,
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: Some(false),
+                depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &lines_shader,
+                entry_point: Some("fs_main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &color_target,
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let camera_uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("aurex_camera_uniform"),
+            size: std::mem::size_of::<CameraUniform>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let camera_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("aurex_camera_bg"),
+            layout: &camera_bgl,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: camera_uniform_buffer.as_entire_binding(),
+            }],
+        });
+
+        let min_align = device.limits().min_uniform_buffer_offset_alignment.max(256) as usize;
+        let obj_size = std::mem::size_of::<ObjectUniform>();
+        let object_uniform_stride = obj_size.div_ceil(min_align) * min_align;
+        let object_uniform_capacity = 64_usize;
+        let object_uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("aurex_object_uniform_dyn"),
+            size: (object_uniform_capacity * object_uniform_stride) as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let object_bind_group =
+            create_object_bind_group(&device, &object_bind_group_layout, &object_uniform_buffer)?;
+
+        let sky_uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("aurex_sky_uniform"),
+            size: std::mem::size_of::<SkyUniform>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let sky_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("aurex_sky_bg"),
+            layout: &sky_bgl,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: sky_uniform_buffer.as_entire_binding(),
+            }],
+        });
+
+        let line_camera_uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("aurex_line_camera_uniform"),
+            size: std::mem::size_of::<LineCameraUniform>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let line_camera_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("aurex_line_camera_bg"),
+            layout: &line_camera_bgl,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: line_camera_uniform_buffer.as_entire_binding(),
+            }],
+        });
+
+        Ok(Self {
+            device,
+            queue,
+            target_format,
+            pbr_pipeline,
+            sky_pipeline,
+            lines_pipeline,
+            camera_uniform_buffer,
+            camera_bind_group,
+            object_bind_group_layout,
+            object_uniform_buffer,
+            object_uniform_capacity,
+            object_uniform_stride,
+            object_bind_group,
+            sky_uniform_buffer,
+            sky_bind_group,
+            line_camera_uniform_buffer,
+            line_camera_bind_group,
+            line_vertex_buffer: None,
+            depth_target: None,
+            offscreen_color: None,
+            mesh_cache: HashMap::new(),
+            cpu_mesh_cache: HashMap::new(),
+            frame_uploaded_bytes: 0,
+        })
+    }
+
+    /// Borrow the underlying `wgpu::Device`.
+    #[must_use]
+    pub fn device(&self) -> &wgpu::Device {
+        &self.device
+    }
+
+    /// Borrow the underlying `wgpu::Queue`.
+    #[must_use]
+    pub fn queue(&self) -> &wgpu::Queue {
+        &self.queue
+    }
+
+    /// Target texture format this renderer's pipelines were compiled against.
+    #[must_use]
+    pub fn target_format(&self) -> wgpu::TextureFormat {
+        self.target_format
+    }
+
+    /// Reset per-frame streaming upload accounting.
+    pub fn reset_frame_upload_budget(&mut self) {
+        self.frame_uploaded_bytes = 0;
+    }
+
+    /// Ensure a mesh is uploaded to GPU buffers, respecting `frame_upload_budget` bytes.
+    pub fn ensure_mesh(&mut self, key: &str, mesh: &MeshData, frame_upload_budget: usize) -> bool {
+        if self.mesh_cache.contains_key(key) {
+            return true;
+        }
+        if mesh.positions.is_empty() || mesh.indices.is_empty() {
+            return false;
+        }
+
+        let gpu_vertices = mesh_to_gpu_vertices(mesh);
+        let vertex_bytes = bytemuck::cast_slice::<GpuVertex, u8>(&gpu_vertices);
+        let index_bytes = bytemuck::cast_slice::<u32, u8>(&mesh.indices);
+        let vb_size = align_up(vertex_bytes.len(), 4);
+        let ib_size = align_up(index_bytes.len(), 4);
+        let total_bytes = vb_size + ib_size;
+
+        if self.frame_uploaded_bytes.saturating_add(total_bytes) > frame_upload_budget {
+            return false;
+        }
+
+        let vertex_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(key),
+            size: vb_size as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        self.queue.write_buffer(&vertex_buffer, 0, vertex_bytes);
+
+        let index_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(key),
+            size: ib_size as u64,
+            usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        self.queue.write_buffer(&index_buffer, 0, index_bytes);
+
+        self.frame_uploaded_bytes = self.frame_uploaded_bytes.saturating_add(total_bytes);
+        self.cpu_mesh_cache.insert(key.to_string(), mesh.clone());
+        self.mesh_cache.insert(
+            key.to_string(),
+            GpuMeshEntry {
+                vertex_buffer,
+                index_buffer,
+                vertex_count: gpu_vertices.len() as u32,
+                index_count: mesh.indices.len() as u32,
+                byte_size: total_bytes,
+                bounding_min: mesh.bounding_min,
+                bounding_max: mesh.bounding_max,
+            },
+        );
+        true
+    }
+
+    /// Render the active `AurexWorld` into an existing `wgpu::TextureView` (e.g. an `egui` viewport).
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_world_to_target(
+        &mut self,
+        world: &AurexWorld,
+        asset_db: Option<&AssetDatabase>,
+        camera: &ViewportCamera,
+        render_mode: RenderMode,
+        selected: &[EntityUuid],
+        gizmo_mode: Option<&str>,
+        target_view: &wgpu::TextureView,
+        width: u32,
+        height: u32,
+    ) -> EngineResult<RenderStats> {
+        if width == 0 || height == 0 {
+            return Err(EngineError::invalid_input(
+                "Render target dimensions must be greater than zero",
+            ));
+        }
+
+        self.frame_uploaded_bytes = 0;
+        self.ensure_depth_target(width, height);
+
+        let aspect = width as f32 / height as f32;
+        let view_proj = camera.view_proj(aspect);
+        let frustum = Frustum::from_view_proj(view_proj);
+        let selected_set: HashSet<EntityUuid> = selected.iter().copied().collect();
+
+        let (sun_dir, sun_color) = extract_directional_light(world);
+        let unlit_flag = if render_mode == RenderMode::Unlit {
+            1.0
+        } else {
+            0.0
+        };
+        let wireframe_flag = if render_mode == RenderMode::Wireframe {
+            1.0
+        } else {
+            0.0
+        };
+
+        let cam_pos = camera.effective_position();
+        let cam_uniform = CameraUniform {
+            view_proj: view_proj.to_cols_array_2d(),
+            camera_pos: [cam_pos.x, cam_pos.y, cam_pos.z, 1.0],
+            sun_dir: [sun_dir.x, sun_dir.y, sun_dir.z, 0.0],
+            sun_color,
+            ambient_sky: [0.38, 0.52, 0.78, 1.0],
+            ambient_ground: [0.22, 0.20, 0.18, 1.0],
+            fog_color: [0.55, 0.68, 0.85, 1.0],
+            fog_params: [0.002, 40.0, unlit_flag, wireframe_flag],
+        };
+        self.queue.write_buffer(
+            &self.camera_uniform_buffer,
+            0,
+            bytemuck::bytes_of(&cam_uniform),
+        );
+
+        let sky_uniform = SkyUniform {
+            zenith_color: [0.18, 0.36, 0.72, 1.0],
+            horizon_color: [0.62, 0.76, 0.90, 1.0],
+            ground_color: [0.18, 0.19, 0.20, 1.0],
+            sun_dir: [sun_dir.x, sun_dir.y, sun_dir.z, 0.0],
+        };
+        self.queue.write_buffer(
+            &self.sky_uniform_buffer,
+            0,
+            bytemuck::bytes_of(&sky_uniform),
+        );
+
+        let line_cam = LineCameraUniform {
+            view_proj: view_proj.to_cols_array_2d(),
+        };
+        self.queue.write_buffer(
+            &self.line_camera_uniform_buffer,
+            0,
+            bytemuck::bytes_of(&line_cam),
+        );
+
+        let mut draw_list: Vec<DrawCommand> = Vec::new();
+        let mut line_vertices: Vec<LineVertex> = build_grid_lines(16, 1.0, 4);
+        let mut culled_objects = 0_u32;
+        let mut gizmo_origin: Option<[f32; 3]> = None;
+
+        for entity_ref in world.world.iter_entities() {
+            let Some(meta) = entity_ref.get::<EntityMeta>() else {
+                continue;
+            };
+            if !meta.enabled {
+                continue;
+            }
+            let model = compute_world_model(world, meta.uuid);
+            let is_selected = selected_set.contains(&meta.uuid);
+            if is_selected && gizmo_origin.is_none() {
+                let pos = model.transform_point3(Vec3::ZERO);
+                gizmo_origin = Some(pos.to_array());
+            }
+
+            let Some(dyn_comps) = entity_ref.get::<DynamicComponents>() else {
+                continue;
+            };
+
+            if render_mode == RenderMode::CollisionView
+                && let Some(col_comp) = dyn_comps.get("aurex.collider")
+                && col_comp.enabled
+            {
+                let half = match col_comp.fields.get("half_extents") {
+                    Some(PropertyValue::Vec3(v)) => *v,
+                    _ => [0.5, 0.5, 0.5],
+                };
+                let is_trigger = matches!(
+                    col_comp.fields.get("is_trigger"),
+                    Some(PropertyValue::Bool(true))
+                );
+                let col_color = if is_trigger {
+                    [0.98, 0.78, 0.18, 1.0]
+                } else {
+                    [0.22, 0.95, 0.38, 1.0]
+                };
+                let (wmin, wmax) = transform_aabb([-half[0], -half[1], -half[2]], half, model);
+                line_vertices.extend(build_aabb_lines(wmin, wmax, col_color));
+            }
+
+            let Some(mesh_comp) = dyn_comps.get("aurex.mesh_renderer") else {
+                continue;
+            };
+            if !mesh_comp.enabled {
+                continue;
+            }
+
+            let Some(mesh_key) = self.resolve_entity_mesh(mesh_comp, asset_db) else {
+                continue;
+            };
+            let Some(entry) = self.mesh_cache.get(&mesh_key) else {
+                continue;
+            };
+
+            let (world_min, world_max) =
+                transform_aabb(entry.bounding_min, entry.bounding_max, model);
+
+            if !frustum.intersects_aabb(world_min, world_max) {
+                culled_objects = culled_objects.saturating_add(1);
+                continue;
+            }
+
+            if is_selected {
+                line_vertices.extend(build_aabb_lines(
+                    world_min,
+                    world_max,
+                    [0.98, 0.68, 0.15, 1.0],
+                ));
+            }
+
+            if render_mode == RenderMode::NavigationView {
+                line_vertices.extend(build_aabb_lines(
+                    world_min,
+                    world_max,
+                    [0.18, 0.88, 0.96, 0.95],
+                ));
+            }
+
+            if render_mode == RenderMode::Wireframe {
+                if let Some(cpu_mesh) = self.cpu_mesh_cache.get(&mesh_key) {
+                    let wire_col = if is_selected {
+                        [0.98, 0.72, 0.22, 1.0]
+                    } else {
+                        [0.82, 0.90, 0.98, 1.0]
+                    };
+                    line_vertices.extend(build_wireframe_lines(cpu_mesh, model, wire_col));
+                }
+                continue;
+            }
+
+            let albedo = match mesh_comp.fields.get("albedo") {
+                Some(PropertyValue::ColorRgba(c)) => *c,
+                _ => [0.78, 0.80, 0.84, 1.0],
+            };
+            let metallic = match mesh_comp.fields.get("metallic") {
+                Some(PropertyValue::Float(v)) => (*v as f32).clamp(0.0, 1.0),
+                _ => 0.1,
+            };
+            let roughness = match mesh_comp.fields.get("roughness") {
+                Some(PropertyValue::Float(v)) => (*v as f32).clamp(0.05, 1.0),
+                _ => 0.55,
+            };
+            let emissive = match mesh_comp.fields.get("emissive") {
+                Some(PropertyValue::Float(v)) => (*v as f32).max(0.0),
+                _ => 0.0,
+            };
+
+            draw_list.push(DrawCommand {
+                mesh_key,
+                uniform: ObjectUniform {
+                    model: model.to_cols_array_2d(),
+                    albedo,
+                    pbr_params: [
+                        metallic,
+                        roughness,
+                        emissive,
+                        if is_selected { 1.0 } else { 0.0 },
+                    ],
+                },
+            });
+        }
+
+        if let Some(mode_str) = gizmo_mode
+            && let Some(mode) = GizmoMode::parse(mode_str)
+            && let Some(origin) = gizmo_origin
+        {
+            let dist = (cam_pos - Vec3::from_array(origin)).length().max(1.0);
+            let gizmo_scale = (dist * 0.18).clamp(0.6, 8.0);
+            line_vertices.extend(build_gizmo_lines(origin, mode, gizmo_scale));
+        }
+
+        if !draw_list.is_empty() {
+            self.ensure_object_uniform_capacity(draw_list.len())?;
+            let mut staging = vec![0_u8; draw_list.len() * self.object_uniform_stride];
+            for (idx, cmd) in draw_list.iter().enumerate() {
+                let offset = idx * self.object_uniform_stride;
+                let bytes = bytemuck::bytes_of(&cmd.uniform);
+                staging[offset..offset + bytes.len()].copy_from_slice(bytes);
+            }
+            self.queue
+                .write_buffer(&self.object_uniform_buffer, 0, &staging);
+        }
+
+        let line_count = line_vertices.len() as u32;
+        if !line_vertices.is_empty() {
+            let line_bytes = bytemuck::cast_slice::<LineVertex, u8>(&line_vertices);
+            self.ensure_line_vertex_capacity(line_bytes.len());
+            if let Some((buf, _)) = &self.line_vertex_buffer {
+                self.queue.write_buffer(buf, 0, line_bytes);
+            }
+        }
+
+        let Some(depth) = &self.depth_target else {
+            return Err(EngineError::new(
+                ErrorCode::RenderFailure,
+                "Depth target was not initialized",
+            ));
+        };
+
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("aurex_render_encoder"),
+            });
+
+        let mut stats = RenderStats {
+            draw_calls: 0,
+            triangles: 0,
+            uploaded_bytes: self.frame_uploaded_bytes,
+            culled_objects,
+        };
+
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("aurex_main_pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: target_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color {
+                            r: 0.08,
+                            g: 0.10,
+                            b: 0.14,
+                            a: 1.0,
+                        }),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &depth.view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+
+            // 1. Sky dome backdrop
+            pass.set_pipeline(&self.sky_pipeline);
+            pass.set_bind_group(0, &self.sky_bind_group, &[]);
+            pass.draw(0..3, 0..1);
+            stats.draw_calls = stats.draw_calls.saturating_add(1);
+            stats.triangles = stats.triangles.saturating_add(1);
+
+            // 2. PBR meshes
+            if !draw_list.is_empty() {
+                pass.set_pipeline(&self.pbr_pipeline);
+                pass.set_bind_group(0, &self.camera_bind_group, &[]);
+                for (idx, cmd) in draw_list.iter().enumerate() {
+                    let Some(entry) = self.mesh_cache.get(&cmd.mesh_key) else {
+                        continue;
+                    };
+                    let dyn_offset = (idx * self.object_uniform_stride) as u32;
+                    pass.set_bind_group(1, &self.object_bind_group, &[dyn_offset]);
+                    pass.set_vertex_buffer(0, entry.vertex_buffer.slice(..));
+                    pass.set_index_buffer(entry.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+                    pass.draw_indexed(0..entry.index_count, 0, 0..1);
+                    stats.draw_calls = stats.draw_calls.saturating_add(1);
+                    stats.triangles = stats.triangles.saturating_add(entry.index_count / 3);
+                }
+            }
+
+            // 3. Grid, wireframes, colliders, selection boxes, and gizmos
+            if line_count > 0
+                && let Some((line_buf, _)) = &self.line_vertex_buffer
+            {
+                pass.set_pipeline(&self.lines_pipeline);
+                pass.set_bind_group(0, &self.line_camera_bind_group, &[]);
+                pass.set_vertex_buffer(0, line_buf.slice(..));
+                pass.draw(0..line_count, 0..1);
+                stats.draw_calls = stats.draw_calls.saturating_add(1);
+            }
+        }
+
+        self.queue.submit(std::iter::once(encoder.finish()));
+        Ok(stats)
+    }
+
+    /// Render the world into an offscreen RGBA8 buffer and read it back to CPU memory.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_world_to_rgba(
+        &mut self,
+        world: &AurexWorld,
+        asset_db: Option<&AssetDatabase>,
+        camera: &ViewportCamera,
+        render_mode: RenderMode,
+        selected: &[EntityUuid],
+        gizmo_mode: Option<&str>,
+        width: u32,
+        height: u32,
+    ) -> EngineResult<(Vec<u8>, RenderStats)> {
+        if width == 0 || height == 0 {
+            return Err(EngineError::invalid_input(
+                "Offscreen render dimensions must be greater than zero",
+            ));
+        }
+
+        self.ensure_offscreen_color(width, height);
+        let color_view = self
+            .offscreen_color
+            .as_ref()
+            .map(|c| c.view.clone())
+            .ok_or_else(|| {
+                EngineError::new(
+                    ErrorCode::RenderFailure,
+                    "Offscreen color target was not initialized",
+                )
+            })?;
+
+        let stats = self.render_world_to_target(
+            world,
+            asset_db,
+            camera,
+            render_mode,
+            selected,
+            gizmo_mode,
+            &color_view,
+            width,
+            height,
+        )?;
+
+        let color_texture = self
+            .offscreen_color
+            .as_ref()
+            .map(|c| &c.texture)
+            .ok_or_else(|| {
+                EngineError::new(
+                    ErrorCode::RenderFailure,
+                    "Offscreen color texture missing during readback",
+                )
+            })?;
+
+        let bytes_per_pixel = 4_u32;
+        let unpadded_bytes_per_row = width.saturating_mul(bytes_per_pixel);
+        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let padded_bytes_per_row = unpadded_bytes_per_row.div_ceil(align) * align;
+        let buffer_size = u64::from(padded_bytes_per_row) * u64::from(height);
+
+        let staging_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("aurex_readback_staging"),
+            size: buffer_size,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("aurex_readback_encoder"),
+            });
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: color_texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &staging_buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded_bytes_per_row),
+                    rows_per_image: Some(height),
+                },
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+        self.queue.submit(std::iter::once(encoder.finish()));
+
+        let slice = staging_buffer.slice(..);
+        let (tx, rx) = mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        let _ = self.device.poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: Some(Duration::from_secs(5)),
+        });
+
+        let map_result = rx.recv().map_err(|e| {
+            EngineError::new(
+                ErrorCode::RenderFailure,
+                format!("GPU readback channel failed: {e}"),
+            )
+        })?;
+        map_result.map_err(|e| {
+            EngineError::new(
+                ErrorCode::RenderFailure,
+                format!("GPU buffer map failed: {e}"),
+            )
+        })?;
+
+        let mapped = slice.get_mapped_range().map_err(|e| {
+            EngineError::new(
+                ErrorCode::RenderFailure,
+                format!("Failed to access mapped GPU readback buffer: {e}"),
+            )
+        })?;
+        let row_bytes = unpadded_bytes_per_row as usize;
+        let stride = padded_bytes_per_row as usize;
+        let mut rgba = vec![0_u8; row_bytes * (height as usize)];
+
+        let swap_bgra = matches!(
+            self.target_format,
+            wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb
+        );
+
+        for y in 0..(height as usize) {
+            let src_start = y * stride;
+            let dst_start = y * row_bytes;
+            rgba[dst_start..dst_start + row_bytes]
+                .copy_from_slice(&mapped[src_start..src_start + row_bytes]);
+            if swap_bgra {
+                for px in rgba[dst_start..dst_start + row_bytes]
+                    .as_chunks_mut::<4>()
+                    .0
+                {
+                    px.swap(0, 2);
+                }
+            }
+        }
+        drop(mapped);
+        staging_buffer.unmap();
+
+        Ok((rgba, stats))
+    }
+
+    /// Encode an RGBA8 buffer to a PNG file on disk.
+    pub fn save_rgba_as_png(rgba: &[u8], width: u32, height: u32, path: &Path) -> EngineResult<()> {
+        let expected_len = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|px| px.checked_mul(4))
+            .ok_or_else(|| EngineError::invalid_input("Image dimensions overflow usize"))?;
+        if rgba.len() != expected_len {
+            return Err(EngineError::invalid_input(format!(
+                "Expected {expected_len} RGBA bytes for {width}x{height}, got {}",
+                rgba.len()
+            )));
+        }
+
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+
+        let img = image::RgbaImage::from_raw(width, height, rgba.to_vec()).ok_or_else(|| {
+            EngineError::invalid_input("Failed to construct RGBA image buffer from slice")
+        })?;
+        img.save_with_format(path, image::ImageFormat::Png)
+            .map_err(|e| {
+                EngineError::new(
+                    ErrorCode::IoFailure,
+                    format!("Failed to write PNG '{}': {e}", path.display()),
+                )
+            })
+    }
+
+    fn resolve_entity_mesh(
+        &mut self,
+        mesh_comp: &aurex_ecs::ComponentInstance,
+        asset_db: Option<&AssetDatabase>,
+    ) -> Option<String> {
+        if let Some(PropertyValue::AssetRef(Some(asset_id))) = mesh_comp.fields.get("mesh_asset") {
+            let key = format!("asset:{asset_id}");
+            if self.mesh_cache.contains_key(&key) {
+                return Some(key);
+            }
+            if let Some(db) = asset_db
+                && let Ok(mesh_data) = db.load_mesh_data(*asset_id)
+                && self.ensure_mesh(&key, &mesh_data, DEFAULT_FRAME_UPLOAD_BUDGET)
+            {
+                return Some(key);
+            }
+        }
+
+        let prim_name = match mesh_comp.fields.get("primitive") {
+            Some(PropertyValue::Enum { selected, .. }) => selected.as_str(),
+            Some(PropertyValue::String(s)) => s.as_str(),
+            _ => "cube",
+        };
+        let kind = PrimitiveKind::from_name(prim_name)?;
+        let key = kind.cache_key().to_string();
+        if !self.mesh_cache.contains_key(&key) {
+            let mesh = build_primitive_mesh(kind);
+            if !self.ensure_mesh(&key, &mesh, DEFAULT_FRAME_UPLOAD_BUDGET) {
+                return None;
+            }
+        }
+        Some(key)
+    }
+
+    fn ensure_depth_target(&mut self, width: u32, height: u32) {
+        let needs_recreate = match &self.depth_target {
+            Some(existing) => existing.width != width || existing.height != height,
+            None => true,
+        };
+        if !needs_recreate {
+            return;
+        }
+        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("aurex_depth_target"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Depth32Float,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        self.depth_target = Some(CachedTextureTarget {
+            width,
+            height,
+            _texture: texture,
+            view,
+        });
+    }
+
+    fn ensure_offscreen_color(&mut self, width: u32, height: u32) {
+        let needs_recreate = match &self.offscreen_color {
+            Some(existing) => existing.width != width || existing.height != height,
+            None => true,
+        };
+        if !needs_recreate {
+            return;
+        }
+        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("aurex_offscreen_color"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: self.target_format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        self.offscreen_color = Some(CachedOffscreenColor {
+            width,
+            height,
+            texture,
+            view,
+        });
+    }
+
+    fn ensure_object_uniform_capacity(&mut self, needed_slots: usize) -> EngineResult<()> {
+        if needed_slots <= self.object_uniform_capacity {
+            return Ok(());
+        }
+        let new_capacity = needed_slots.max(64).next_power_of_two();
+        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("aurex_object_uniform_dyn"),
+            size: (new_capacity * self.object_uniform_stride) as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let bind_group =
+            create_object_bind_group(&self.device, &self.object_bind_group_layout, &buffer)?;
+        self.object_uniform_buffer = buffer;
+        self.object_uniform_capacity = new_capacity;
+        self.object_bind_group = bind_group;
+        Ok(())
+    }
+
+    fn ensure_line_vertex_capacity(&mut self, needed_bytes: usize) {
+        let aligned = align_up(needed_bytes, 4).max(256);
+        let needs_recreate = match &self.line_vertex_buffer {
+            Some((_, cap)) => *cap < aligned,
+            None => true,
+        };
+        if !needs_recreate {
+            return;
+        }
+        let new_cap = aligned.next_power_of_two();
+        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("aurex_line_vertex_buffer"),
+            size: new_cap as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        self.line_vertex_buffer = Some((buffer, new_cap));
+    }
+}
+
+fn create_object_bind_group(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    buffer: &wgpu::Buffer,
+) -> EngineResult<wgpu::BindGroup> {
+    let size = NonZeroU64::new(std::mem::size_of::<ObjectUniform>() as u64).ok_or_else(|| {
+        EngineError::new(
+            ErrorCode::InternalError,
+            "ObjectUniform size cannot be zero",
+        )
+    })?;
+    Ok(device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("aurex_object_bg"),
+        layout,
+        entries: &[wgpu::BindGroupEntry {
+            binding: 0,
+            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                buffer,
+                offset: 0,
+                size: Some(size),
+            }),
+        }],
+    }))
+}
+
+fn align_up(value: usize, align: usize) -> usize {
+    if align <= 1 {
+        value
+    } else {
+        value.div_ceil(align) * align
+    }
+}
+
+fn compute_world_model(world: &AurexWorld, uuid: EntityUuid) -> Mat4 {
+    let mut chain = Vec::new();
+    let mut current = Some(uuid);
+    let mut visited = HashSet::new();
+
+    while let Some(id) = current {
+        if chain.len() >= 16 || !visited.insert(id) {
+            break;
+        }
+        let Some(entity) = world.identities.get_entity(id) else {
+            break;
+        };
+        let local = world
+            .world
+            .get::<Transform3D>(entity)
+            .map_or(Mat4::IDENTITY, Transform3D::model_matrix);
+        chain.push(local);
+        current = world.world.get::<Hierarchy>(entity).and_then(|h| h.parent);
+    }
+
+    let mut mat = Mat4::IDENTITY;
+    for local in chain.into_iter().rev() {
+        mat *= local;
+    }
+    mat
+}
+
+fn extract_directional_light(world: &AurexWorld) -> (Vec3, [f32; 4]) {
+    for entity_ref in world.world.iter_entities() {
+        let Some(meta) = entity_ref.get::<EntityMeta>() else {
+            continue;
+        };
+        if !meta.enabled {
+            continue;
+        }
+        let Some(dyn_comps) = entity_ref.get::<DynamicComponents>() else {
+            continue;
+        };
+        let Some(light) = dyn_comps.get("aurex.light") else {
+            continue;
+        };
+        if !light.enabled {
+            continue;
+        }
+        let is_directional = matches!(
+            light.fields.get("kind"),
+            Some(PropertyValue::Enum { selected, .. }) if selected == "directional"
+        );
+        if !is_directional {
+            continue;
+        }
+        let dir = entity_ref
+            .get::<Transform3D>()
+            .map(|t| (t.rotation_quat() * Vec3::NEG_Z).normalize_or_zero())
+            .filter(|v| v.length_squared() > 1e-6)
+            .unwrap_or_else(|| Vec3::new(-0.4, -0.8, -0.35).normalize());
+        let color = match light.fields.get("color") {
+            Some(PropertyValue::ColorRgba(c)) => *c,
+            _ => [1.0, 0.96, 0.88, 1.0],
+        };
+        let intensity = match light.fields.get("intensity") {
+            Some(PropertyValue::Float(v)) => (*v as f32).max(0.0),
+            _ => 3.2,
+        };
+        return (dir, [color[0], color[1], color[2], intensity]);
+    }
+
+    (
+        Vec3::new(-0.4, -0.8, -0.35).normalize(),
+        [1.0, 0.96, 0.88, 3.2],
+    )
+}
