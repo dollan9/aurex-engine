@@ -1,0 +1,21 @@
+[package]
+name = "aurex-living-world"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+aurex-core = { workspace = true }
+aurex-ecs = { workspace = true }
+aurex-scene = { workspace = true }
+aurex-persistence = { workspace = true }
+glam = { workspace = true }
+rayon = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+uuid = { workspace = true }

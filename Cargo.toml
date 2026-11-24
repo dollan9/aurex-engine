@@ -15,6 +15,10 @@ members = [
     "crates/aurex-animation",
     "crates/aurex-audio",
     "crates/aurex-input",
+    "crates/aurex-scripting",
+    "crates/aurex-living-world",
+    "crates/aurex-world",
+    "crates/aurex-gameplay",
 ]
 
 [workspace.package]
@@ -49,6 +53,10 @@ aurex-physics = { path = "crates/aurex-physics" }
 aurex-animation = { path = "crates/aurex-animation" }
 aurex-audio = { path = "crates/aurex-audio" }
 aurex-input = { path = "crates/aurex-input" }
+aurex-scripting = { path = "crates/aurex-scripting" }
+aurex-living-world = { path = "crates/aurex-living-world" }
+aurex-world = { path = "crates/aurex-world" }
+aurex-gameplay = { path = "crates/aurex-gameplay" }
 
 egui = { version = "0.37.0", features = ["serde", "bytemuck", "default_fonts"] }
 egui-wgpu = { version = "0.37.0", features = ["winit"] }
