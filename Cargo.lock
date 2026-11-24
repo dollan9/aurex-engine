@@ -312,6 +312,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "aurex-acceptance"
+version = "0.1.0"
+dependencies = [
+ "aurex-animation",
+ "aurex-assets",
+ "aurex-commands",
+ "aurex-core",
+ "aurex-ecs",
+ "aurex-editor-ui",
+ "aurex-gameplay",
+ "aurex-input",
+ "aurex-living-world",
+ "aurex-persistence",
+ "aurex-physics",
+ "aurex-project",
+ "aurex-scene",
+ "aurex-scripting",
+ "aurex-session",
+ "egui",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "aurex-animation"
 version = "0.1.0"
 dependencies = [

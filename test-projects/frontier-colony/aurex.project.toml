@@ -1,0 +1,36 @@
+schema_version = 1
+id = "a1000000-0000-4000-8000-000000000001"
+name = "Frontier Colony"
+description = "General-purpose survival colony test project with optional Living World and NPC Engine modules enabled."
+engine_version = "0.1.0"
+template = "living_world"
+target_platforms = [
+    "linux_x64",
+    "windows_x64",
+]
+rendering_profile = "balanced"
+network_mode = "singleplayer"
+starter_content = false
+git_integration = true
+ai_integration = true
+default_world = "worlds/main.aurex_world.json"
+created_unix_secs = 1795550000
+last_opened_unix_secs = 1795557436
+
+[modules]
+rust_scripting = true
+visual_scripting = true
+living_world = true
+npc_engine = true
+terrain_and_worldgen = true
+physics = true
+audio = true
+networking = false
+modding = true
+gameplay_modules = [
+    "Building",
+    "Crafting",
+    "Farming",
+    "Inventory",
+    "Survival",
+]

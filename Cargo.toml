@@ -21,6 +21,7 @@ members = [
     "crates/aurex-gameplay",
     "crates/aurex-session",
     "crates/aurex-editor-ui",
+    "crates/aurex-acceptance",
     "apps/aurex-editor",
     "apps/aurex-cli",
     "apps/aurex-mcp",

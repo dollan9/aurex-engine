@@ -1,0 +1,30 @@
+schema_version = 1
+id = "b2000000-0000-4000-8000-000000000002"
+name = "Orbital Puzzle"
+description = "Sci-fi physics and Blueprint logic puzzle game with zero Living World or NPC modules enabled."
+engine_version = "0.1.0"
+template = "empty_project"
+target_platforms = [
+    "linux_x64",
+    "windows_x64",
+]
+rendering_profile = "low_spec"
+network_mode = "singleplayer"
+starter_content = false
+git_integration = true
+ai_integration = true
+default_world = "worlds/main.aurex_world.json"
+created_unix_secs = 1795550000
+last_opened_unix_secs = 1795557436
+
+[modules]
+rust_scripting = true
+visual_scripting = true
+living_world = false
+npc_engine = false
+terrain_and_worldgen = false
+physics = true
+audio = true
+networking = false
+modding = false
+gameplay_modules = []
