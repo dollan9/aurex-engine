@@ -1,0 +1,911 @@
+#![forbid(unsafe_code)]
+
+use crate::registry::{CommandPermission, CommandRegistry};
+use aurex_assets::AssetDatabase;
+use aurex_core::{EngineError, EngineResult, EntityUuid, ErrorCode};
+use aurex_ecs::{
+    AurexWorld, ComponentDescriptor, FieldDescriptor, PropertyKind, PropertyValue, Transform3D,
+};
+use aurex_profiler::ProfilerRecorder;
+use aurex_project::{
+    CreateProjectRequest, ModuleSelection, NetworkMode, ProjectManager, ProjectManifest,
+    ProjectTemplateKind, TargetPlatform,
+};
+use aurex_scene::{PieSession, UndoRedoStack, WorldDocument};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+use uuid::Uuid;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CommandRequest {
+    pub command_id: String,
+    #[serde(default)]
+    pub params: Value,
+    #[serde(default)]
+    pub dry_run: bool,
+    #[serde(default)]
+    pub agent_id: Option<String>,
+    #[serde(default)]
+    pub transaction_id: Option<Uuid>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CommandErrorInfo {
+    pub code: ErrorCode,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CommandResponse {
+    pub ok: bool,
+    pub command_id: String,
+    pub data: Value,
+    pub error: Option<CommandErrorInfo>,
+    pub undo_token: Option<Uuid>,
+    pub duration_us: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuditEntry {
+    pub seq: u64,
+    pub timestamp_unix_secs: u64,
+    pub agent_id: String,
+    pub command_id: String,
+    pub dry_run: bool,
+    pub ok: bool,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct EngineActionLog {
+    pub entries: Vec<AuditEntry>,
+    next_seq: u64,
+}
+
+impl EngineActionLog {
+    pub fn record(
+        &mut self,
+        agent_id: Option<&str>,
+        command_id: &str,
+        dry_run: bool,
+        ok: bool,
+        summary: String,
+    ) {
+        self.next_seq = self.next_seq.saturating_add(1);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        if self.entries.len() >= 2000 {
+            self.entries.remove(0);
+        }
+        self.entries.push(AuditEntry {
+            seq: self.next_seq,
+            timestamp_unix_secs: now,
+            agent_id: agent_id.unwrap_or("local_user").to_string(),
+            command_id: command_id.to_string(),
+            dry_run,
+            ok,
+            summary,
+        });
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExportBuildReport {
+    pub platform: String,
+    pub profile: String,
+    pub output_dir: String,
+    pub executable_copied: bool,
+    pub assets_packaged: usize,
+    pub status_note: String,
+}
+
+/// Optional callback hooks allowing downstream crates (Blueprints, Living World, Viewport)
+/// to attach domain handlers into the unified CommandEngine without circular crate dependencies.
+pub trait LiveCommandHooks: Send {
+    fn handle_custom_command(
+        &mut self,
+        ctx: &mut CommandContext,
+        req: &CommandRequest,
+    ) -> Option<EngineResult<Value>>;
+}
+
+/// Mutable state owned by the active Editor, CLI session, or MCP server.
+pub struct CommandContext {
+    pub project_manager: ProjectManager,
+    pub active_project_root: Option<PathBuf>,
+    pub active_manifest: Option<ProjectManifest>,
+    pub active_world_path: Option<PathBuf>,
+    pub ecs_world: AurexWorld,
+    pub world_doc: WorldDocument,
+    pub asset_db: AssetDatabase,
+    pub undo_stack: UndoRedoStack,
+    pub pie_session: Option<PieSession>,
+    pub selected_entities: Vec<EntityUuid>,
+    pub profiler: ProfilerRecorder,
+    pub audit_log: EngineActionLog,
+    pub allowed_permissions: BTreeSet<CommandPermission>,
+    pub render_mode_label: String,
+}
+
+impl CommandContext {
+    #[must_use]
+    pub fn new(project_manager: ProjectManager) -> Self {
+        let mut perms = BTreeSet::new();
+        for p in [
+            CommandPermission::ReadOnly,
+            CommandPermission::SceneWrite,
+            CommandPermission::AssetWrite,
+            CommandPermission::ScriptWrite,
+            CommandPermission::SimulationControl,
+            CommandPermission::ProjectAdmin,
+            CommandPermission::BuildExport,
+        ] {
+            perms.insert(p);
+        }
+        Self {
+            project_manager,
+            active_project_root: None,
+            active_manifest: None,
+            active_world_path: None,
+            ecs_world: AurexWorld::new(),
+            world_doc: WorldDocument::new_empty("Main"),
+            asset_db: AssetDatabase::default(),
+            undo_stack: UndoRedoStack::new(),
+            pie_session: None,
+            selected_entities: Vec::new(),
+            profiler: ProfilerRecorder::new(),
+            audit_log: EngineActionLog::default(),
+            allowed_permissions: perms,
+            render_mode_label: "lit".to_string(),
+        }
+    }
+
+    pub fn open_project_at(&mut self, root: &Path) -> EngineResult<()> {
+        let manifest = self.project_manager.open_project(root)?;
+        let world_path = root.join(&manifest.default_world);
+        let world_doc = if world_path.exists() {
+            WorldDocument::load_from_file(&world_path)?
+        } else {
+            WorldDocument::new_empty("Main")
+        };
+        let mut ecs_world = AurexWorld::new();
+        world_doc.apply_to_aurex_world(&mut ecs_world)?;
+        let asset_db = AssetDatabase::load_or_init(root)?;
+
+        self.active_project_root = Some(root.to_path_buf());
+        self.active_manifest = Some(manifest);
+        self.active_world_path = Some(world_path);
+        self.ecs_world = ecs_world;
+        self.world_doc = world_doc;
+        self.asset_db = asset_db;
+        self.undo_stack.clear();
+        self.pie_session = None;
+        self.selected_entities.clear();
+        Ok(())
+    }
+
+    pub fn sync_world_doc_from_ecs(&mut self) {
+        self.world_doc = WorldDocument::from_aurex_world(
+            &self.ecs_world,
+            self.world_doc.world_name.clone(),
+            self.world_doc.seed,
+        );
+    }
+}
+
+/// Central dispatcher executing every GUI, CLI, MCP, and API mutation consistently.
+pub struct CommandEngine {
+    pub registry: CommandRegistry,
+    active_transaction_snapshot: Option<(Uuid, WorldDocument)>,
+}
+
+impl Default for CommandEngine {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CommandEngine {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            registry: CommandRegistry::with_builtin_commands(),
+            active_transaction_snapshot: None,
+        }
+    }
+
+    pub fn begin_transaction(&mut self, ctx: &mut CommandContext) -> Uuid {
+        ctx.sync_world_doc_from_ecs();
+        let tx = Uuid::now_v7();
+        self.active_transaction_snapshot = Some((tx, ctx.world_doc.clone()));
+        tx
+    }
+
+    pub fn commit_transaction(&mut self, tx_id: Uuid) -> EngineResult<()> {
+        match &self.active_transaction_snapshot {
+            Some((active, _)) if *active == tx_id => {
+                self.active_transaction_snapshot = None;
+                Ok(())
+            }
+            _ => Err(EngineError::not_found("Transaction ID not active")),
+        }
+    }
+
+    pub fn rollback_transaction(
+        &mut self,
+        ctx: &mut CommandContext,
+        tx_id: Uuid,
+    ) -> EngineResult<()> {
+        match self.active_transaction_snapshot.take() {
+            Some((active, snapshot)) if active == tx_id => {
+                let mut restored = AurexWorld::new();
+                snapshot.apply_to_aurex_world(&mut restored)?;
+                ctx.world_doc = snapshot;
+                ctx.ecs_world = restored;
+                Ok(())
+            }
+            other => {
+                self.active_transaction_snapshot = other;
+                Err(EngineError::not_found("Transaction ID not active"))
+            }
+        }
+    }
+
+    pub fn execute(
+        &mut self,
+        ctx: &mut CommandContext,
+        req: CommandRequest,
+        hooks: Option<&mut dyn LiveCommandHooks>,
+    ) -> CommandResponse {
+        let start = Instant::now();
+        let meta = match self.registry.get(&req.command_id) {
+            Some(m) => m.clone(),
+            None => {
+                return self.finish_err(
+                    ctx,
+                    &req,
+                    start,
+                    EngineError::not_found(format!("Unknown command: {}", req.command_id)),
+                );
+            }
+        };
+
+        if !ctx.allowed_permissions.contains(&meta.permission) {
+            return self.finish_err(
+                ctx,
+                &req,
+                start,
+                EngineError::permission_denied(format!(
+                    "Permission {:?} denied for command {}",
+                    meta.permission, req.command_id
+                )),
+            );
+        }
+
+        if meta.project_scoped && ctx.active_project_root.is_none() {
+            return self.finish_err(
+                ctx,
+                &req,
+                start,
+                EngineError::validation("Active project required for this command"),
+            );
+        }
+
+        if req.dry_run {
+            let dry_data = json!({
+                "dry_run": true,
+                "command_id": req.command_id,
+                "permission": meta.permission,
+                "valid": true
+            });
+            ctx.audit_log.record(
+                req.agent_id.as_deref(),
+                &req.command_id,
+                true,
+                true,
+                "dry_run validated".to_string(),
+            );
+            return CommandResponse {
+                ok: true,
+                command_id: req.command_id,
+                data: dry_data,
+                error: None,
+                undo_token: None,
+                duration_us: start.elapsed().as_micros() as u64,
+            };
+        }
+
+        if let Some(h) = hooks
+            && let Some(custom_res) = h.handle_custom_command(ctx, &req)
+        {
+            return match custom_res {
+                Ok(data) => self.finish_ok(ctx, &req, start, data, None),
+                Err(err) => self.finish_err(ctx, &req, start, err),
+            };
+        }
+
+        if meta.supports_undo {
+            ctx.sync_world_doc_from_ecs();
+            ctx.undo_stack
+                .push_snapshot(req.command_id.clone(), ctx.world_doc.clone());
+        }
+
+        match self.dispatch_builtin(ctx, &req) {
+            Ok((data, undo_token)) => self.finish_ok(ctx, &req, start, data, undo_token),
+            Err(err) => self.finish_err(ctx, &req, start, err),
+        }
+    }
+
+    fn finish_ok(
+        &self,
+        ctx: &mut CommandContext,
+        req: &CommandRequest,
+        start: Instant,
+        data: Value,
+        undo_token: Option<Uuid>,
+    ) -> CommandResponse {
+        ctx.audit_log.record(
+            req.agent_id.as_deref(),
+            &req.command_id,
+            false,
+            true,
+            "ok".to_string(),
+        );
+        CommandResponse {
+            ok: true,
+            command_id: req.command_id.clone(),
+            data,
+            error: None,
+            undo_token,
+            duration_us: start.elapsed().as_micros() as u64,
+        }
+    }
+
+    fn finish_err(
+        &self,
+        ctx: &mut CommandContext,
+        req: &CommandRequest,
+        start: Instant,
+        err: EngineError,
+    ) -> CommandResponse {
+        ctx.audit_log.record(
+            req.agent_id.as_deref(),
+            &req.command_id,
+            req.dry_run,
+            false,
+            err.to_string(),
+        );
+        CommandResponse {
+            ok: false,
+            command_id: req.command_id.clone(),
+            data: Value::Null,
+            error: Some(CommandErrorInfo {
+                code: err.code(),
+                message: err.to_string(),
+            }),
+            undo_token: None,
+            duration_us: start.elapsed().as_micros() as u64,
+        }
+    }
+
+    fn dispatch_builtin(
+        &self,
+        ctx: &mut CommandContext,
+        req: &CommandRequest,
+    ) -> EngineResult<(Value, Option<Uuid>)> {
+        let p = &req.params;
+        match req.command_id.as_str() {
+            "engine.status" => Ok((
+                json!({
+                    "project_loaded": ctx.active_project_root.is_some(),
+                    "project_name": ctx.active_manifest.as_ref().map(|m| m.name.clone()),
+                    "entity_count": ctx.ecs_world.entity_count(),
+                    "playing": ctx.pie_session.is_some(),
+                    "registered_commands": self.registry.count(),
+                }),
+                None,
+            )),
+            "engine.list_commands" => Ok((json!({ "commands": self.registry.list() }), None)),
+            "project.create" => {
+                let name = req_str(p, "name")?;
+                let location = PathBuf::from(req_str(p, "location")?);
+                let template_str = p
+                    .get("template")
+                    .and_then(Value::as_str)
+                    .unwrap_or("empty_project");
+                let template = parse_template(template_str);
+                let starter = p
+                    .get("starter_content")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let mut create_req = CreateProjectRequest::empty(name, location);
+                create_req.template = template;
+                create_req.starter_content = starter;
+                create_req.network_mode = if template == ProjectTemplateKind::Multiplayer {
+                    NetworkMode::Multiplayer
+                } else {
+                    NetworkMode::Singleplayer
+                };
+                create_req.modules = ModuleSelection {
+                    living_world: matches!(
+                        template,
+                        ProjectTemplateKind::LivingWorld | ProjectTemplateKind::Simulation
+                    ),
+                    npc_engine: matches!(template, ProjectTemplateKind::LivingWorld),
+                    terrain_and_worldgen: matches!(
+                        template,
+                        ProjectTemplateKind::OpenWorld | ProjectTemplateKind::LivingWorld
+                    ),
+                    networking: template == ProjectTemplateKind::Multiplayer,
+                    ..ModuleSelection::default()
+                };
+                create_req.target_platforms =
+                    vec![TargetPlatform::LinuxX64, TargetPlatform::WindowsX64];
+                let (root, manifest) = ctx.project_manager.create_project(create_req)?;
+                ctx.open_project_at(&root)?;
+                Ok((
+                    json!({
+                        "project_root": root,
+                        "project_id": manifest.id,
+                        "name": manifest.name
+                    }),
+                    None,
+                ))
+            }
+            "project.open" => {
+                let path = PathBuf::from(req_str(p, "path")?);
+                ctx.open_project_at(&path)?;
+                Ok((
+                    json!({
+                        "project_root": path,
+                        "name": ctx.active_manifest.as_ref().map(|m| m.name.clone())
+                    }),
+                    None,
+                ))
+            }
+            "project.inspect" => Ok((
+                json!({
+                    "project_root": ctx.active_project_root,
+                    "manifest": ctx.active_manifest,
+                    "asset_count": ctx.asset_db.list_all().len(),
+                }),
+                None,
+            )),
+            "project.duplicate" => {
+                let source = PathBuf::from(req_str(p, "source")?);
+                let dest_parent = PathBuf::from(req_str(p, "dest_parent")?);
+                let new_name = req_str(p, "new_name")?;
+                let (root, manifest) =
+                    ctx.project_manager
+                        .duplicate_project(&source, &dest_parent, &new_name)?;
+                Ok((
+                    json!({ "project_root": root, "project_id": manifest.id }),
+                    None,
+                ))
+            }
+            "project.rename" => {
+                let path = PathBuf::from(req_str(p, "path")?);
+                let new_name = req_str(p, "new_name")?;
+                let manifest = ctx.project_manager.rename_project(&path, &new_name)?;
+                Ok((json!({ "name": manifest.name }), None))
+            }
+            "world.create" => {
+                let root = ctx
+                    .active_project_root
+                    .as_ref()
+                    .ok_or_else(|| EngineError::validation("No active project"))?;
+                let name = req_str(p, "name")?;
+                let seed = p.get("seed").and_then(Value::as_u64).unwrap_or(1337);
+                let mut doc = WorldDocument::new_empty(&name);
+                doc.seed = seed;
+                let rel = format!(
+                    "worlds/{}.aurex_world.json",
+                    name.to_lowercase().replace(' ', "_")
+                );
+                let full = root.join(&rel);
+                doc.save_to_file(&full)?;
+                let mut ecs = AurexWorld::new();
+                doc.apply_to_aurex_world(&mut ecs)?;
+                ctx.world_doc = doc;
+                ctx.ecs_world = ecs;
+                ctx.active_world_path = Some(full.clone());
+                Ok((
+                    json!({ "world_id": ctx.world_doc.world_id, "path": full }),
+                    Some(Uuid::now_v7()),
+                ))
+            }
+            "world.open" => {
+                let root = ctx
+                    .active_project_root
+                    .as_ref()
+                    .ok_or_else(|| EngineError::validation("No active project"))?;
+                let rel = req_str(p, "path")?;
+                let full = if Path::new(&rel).is_absolute() {
+                    PathBuf::from(&rel)
+                } else {
+                    root.join(&rel)
+                };
+                let doc = WorldDocument::load_from_file(&full)?;
+                let mut ecs = AurexWorld::new();
+                doc.apply_to_aurex_world(&mut ecs)?;
+                let count = ecs.entity_count();
+                ctx.world_doc = doc;
+                ctx.ecs_world = ecs;
+                ctx.active_world_path = Some(full);
+                Ok((json!({ "entity_count": count }), None))
+            }
+            "world.save" => {
+                ctx.sync_world_doc_from_ecs();
+                let target = if let Some(explicit) = p.get("path").and_then(Value::as_str) {
+                    let root = ctx
+                        .active_project_root
+                        .as_ref()
+                        .ok_or_else(|| EngineError::validation("No active project"))?;
+                    let pb = PathBuf::from(explicit);
+                    if pb.is_absolute() { pb } else { root.join(pb) }
+                } else if let Some(existing) = &ctx.active_world_path {
+                    existing.clone()
+                } else {
+                    return Err(EngineError::validation("No world path set"));
+                };
+                ctx.world_doc.save_to_file(&target)?;
+                ctx.active_world_path = Some(target.clone());
+                Ok((json!({ "saved_path": target }), None))
+            }
+            "world.inspect" => {
+                ctx.sync_world_doc_from_ecs();
+                Ok((json!({ "world": ctx.world_doc }), None))
+            }
+            "asset.import" => {
+                let root = ctx
+                    .active_project_root
+                    .clone()
+                    .ok_or_else(|| EngineError::validation("No active project"))?;
+                let src = PathBuf::from(req_str(p, "source_path")?);
+                let tags = p
+                    .get("tags")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(ToOwned::to_owned)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let meta = ctx.asset_db.import_file(&root, &src, tags)?;
+                Ok((json!({ "asset_id": meta.id, "metadata": meta }), None))
+            }
+            "asset.inspect" => {
+                let id_str = req_str(p, "asset_id")?;
+                let uuid = uuid::Uuid::parse_str(&id_str)
+                    .map_err(|e| EngineError::invalid_input(e.to_string()))?;
+                let asset = ctx
+                    .asset_db
+                    .find_by_id(aurex_core::AssetId(uuid))
+                    .ok_or_else(|| EngineError::not_found("Asset not found"))?;
+                Ok((json!({ "metadata": asset }), None))
+            }
+            "asset.list" => Ok((json!({ "assets": ctx.asset_db.list_all() }), None)),
+            "entity.create" => {
+                let name = req_str(p, "name")?;
+                let pos = parse_vec3(p.get("position")).unwrap_or([0.0, 0.0, 0.0]);
+                let uuid = ctx
+                    .ecs_world
+                    .spawn_named(&name, Transform3D::from_translation(pos[0], pos[1], pos[2]));
+                if let Some(prim) = p.get("primitive").and_then(Value::as_str) {
+                    ctx.ecs_world.add_component(uuid, "aurex.mesh_renderer")?;
+                    ctx.ecs_world.set_property(
+                        uuid,
+                        "aurex.mesh_renderer",
+                        "primitive",
+                        PropertyValue::Enum {
+                            selected: prim.to_string(),
+                            variants: vec![
+                                "none".into(),
+                                "cube".into(),
+                                "sphere".into(),
+                                "capsule".into(),
+                                "cylinder".into(),
+                                "plane".into(),
+                                "cone".into(),
+                            ],
+                        },
+                    )?;
+                }
+                if let Some(asset_str) = p.get("asset_id").and_then(Value::as_str)
+                    && let Ok(parsed) = Uuid::parse_str(asset_str)
+                {
+                    if ctx
+                        .ecs_world
+                        .world
+                        .get::<aurex_ecs::DynamicComponents>(
+                            ctx.ecs_world
+                                .identities
+                                .get_entity(uuid)
+                                .ok_or_else(|| EngineError::not_found("Entity missing"))?,
+                        )
+                        .and_then(|d| d.get("aurex.mesh_renderer"))
+                        .is_none()
+                    {
+                        ctx.ecs_world.add_component(uuid, "aurex.mesh_renderer")?;
+                    }
+                    ctx.ecs_world.set_property(
+                        uuid,
+                        "aurex.mesh_renderer",
+                        "mesh_asset",
+                        PropertyValue::AssetRef(Some(aurex_core::AssetId(parsed))),
+                    )?;
+                }
+                ctx.sync_world_doc_from_ecs();
+                Ok((json!({ "entity_uuid": uuid }), Some(Uuid::now_v7())))
+            }
+            "entity.delete" => {
+                let uuid = EntityUuid::parse(&req_str(p, "entity_uuid")?)
+                    .map_err(|e| EngineError::invalid_input(e.to_string()))?;
+                let deleted = ctx.ecs_world.despawn(uuid);
+                ctx.selected_entities.retain(|id| *id != uuid);
+                ctx.sync_world_doc_from_ecs();
+                Ok((json!({ "deleted": deleted }), Some(Uuid::now_v7())))
+            }
+            "entity.transform" => {
+                let uuid = EntityUuid::parse(&req_str(p, "entity_uuid")?)
+                    .map_err(|e| EngineError::invalid_input(e.to_string()))?;
+                let entity = ctx
+                    .ecs_world
+                    .identities
+                    .get_entity(uuid)
+                    .ok_or_else(|| EngineError::not_found("Entity not found"))?;
+                let mut tr = ctx
+                    .ecs_world
+                    .world
+                    .get_mut::<Transform3D>(entity)
+                    .ok_or_else(|| EngineError::not_found("Transform3D missing"))?;
+                if let Some(pos) = parse_vec3(p.get("position")) {
+                    tr.position = pos;
+                }
+                if let Some(rot) = parse_vec3(p.get("rotation_deg")) {
+                    tr.rotation_deg = rot;
+                }
+                if let Some(scale) = parse_vec3(p.get("scale")) {
+                    tr.scale = scale;
+                }
+                let updated = *tr;
+                ctx.sync_world_doc_from_ecs();
+                Ok((json!({ "transform": updated }), Some(Uuid::now_v7())))
+            }
+            "entity.add_component" => {
+                let uuid = EntityUuid::parse(&req_str(p, "entity_uuid")?)
+                    .map_err(|e| EngineError::invalid_input(e.to_string()))?;
+                let type_id = req_str(p, "type_id")?;
+                ctx.ecs_world.add_component(uuid, &type_id)?;
+                ctx.sync_world_doc_from_ecs();
+                Ok((json!({ "attached": true }), Some(Uuid::now_v7())))
+            }
+            "entity.set_property" => {
+                let uuid = EntityUuid::parse(&req_str(p, "entity_uuid")?)
+                    .map_err(|e| EngineError::invalid_input(e.to_string()))?;
+                let type_id = req_str(p, "type_id")?;
+                let field = req_str(p, "field")?;
+                let val_json = p
+                    .get("value")
+                    .ok_or_else(|| EngineError::invalid_input("Missing 'value'"))?;
+                let prop: PropertyValue = serde_json::from_value(val_json.clone())?;
+                ctx.ecs_world.set_property(uuid, &type_id, &field, prop)?;
+                ctx.sync_world_doc_from_ecs();
+                Ok((json!({ "updated": true }), Some(Uuid::now_v7())))
+            }
+            "entity.inspect" => {
+                let uuid = EntityUuid::parse(&req_str(p, "entity_uuid")?)
+                    .map_err(|e| EngineError::invalid_input(e.to_string()))?;
+                ctx.sync_world_doc_from_ecs();
+                let ent = ctx
+                    .world_doc
+                    .entities
+                    .iter()
+                    .find(|e| e.uuid == uuid)
+                    .ok_or_else(|| EngineError::not_found("Entity not found"))?;
+                Ok((json!({ "entity": ent }), None))
+            }
+            "component.register" => {
+                let type_id = req_str(p, "type_id")?;
+                let display_name = req_str(p, "display_name")?;
+                let category = p
+                    .get("category")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Custom")
+                    .to_string();
+                let fields: Vec<FieldDescriptor> = if let Some(arr) = p.get("fields") {
+                    parse_fields_array(arr)?
+                } else {
+                    Vec::new()
+                };
+                ctx.ecs_world.registry.register(ComponentDescriptor {
+                    type_id: aurex_core::ComponentTypeId::new(type_id),
+                    display_name,
+                    category,
+                    description: "Custom registered component".to_string(),
+                    fields,
+                    is_user_defined: true,
+                })?;
+                Ok((json!({ "registered": true }), None))
+            }
+            "component.list" => Ok((json!({ "components": ctx.ecs_world.registry.list() }), None)),
+            "script.create" => {
+                let root = ctx
+                    .active_project_root
+                    .as_ref()
+                    .ok_or_else(|| EngineError::validation("No active project"))?;
+                let name = req_str(p, "name")?;
+                let code = p.get("code").and_then(Value::as_str).unwrap_or(
+                    "#![forbid(unsafe_code)]\n\npub fn on_tick(dt: f64) -> f64 {\n    dt\n}\n",
+                );
+                let file_name = if name.ends_with(".rs") {
+                    name
+                } else {
+                    format!("{name}.rs")
+                };
+                let target = root.join("scripts/src").join(file_name);
+                if let Some(parent) = target.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                fs::write(&target, code)?;
+                Ok((json!({ "path": target }), None))
+            }
+            "editor.select" => {
+                let arr = p
+                    .get("entity_uuids")
+                    .and_then(Value::as_array)
+                    .ok_or_else(|| EngineError::invalid_input("Expected entity_uuids array"))?;
+                let mut ids = Vec::new();
+                for item in arr {
+                    if let Some(s) = item.as_str() {
+                        ids.push(
+                            EntityUuid::parse(s)
+                                .map_err(|e| EngineError::invalid_input(e.to_string()))?,
+                        );
+                    }
+                }
+                ctx.selected_entities = ids;
+                Ok((
+                    json!({ "selected_count": ctx.selected_entities.len() }),
+                    None,
+                ))
+            }
+            "editor.undo" => {
+                ctx.sync_world_doc_from_ecs();
+                if let Some((label, prev)) = ctx.undo_stack.undo(&ctx.world_doc) {
+                    let mut restored = AurexWorld::new();
+                    prev.apply_to_aurex_world(&mut restored)?;
+                    ctx.world_doc = prev;
+                    ctx.ecs_world = restored;
+                    Ok((json!({ "undone": true, "label": label }), None))
+                } else {
+                    Ok((json!({ "undone": false }), None))
+                }
+            }
+            "editor.redo" => {
+                ctx.sync_world_doc_from_ecs();
+                if let Some((label, next_doc)) = ctx.undo_stack.redo(&ctx.world_doc) {
+                    let mut restored = AurexWorld::new();
+                    next_doc.apply_to_aurex_world(&mut restored)?;
+                    ctx.world_doc = next_doc;
+                    ctx.ecs_world = restored;
+                    Ok((json!({ "redone": true, "label": label }), None))
+                } else {
+                    Ok((json!({ "redone": false }), None))
+                }
+            }
+            "game.play" => {
+                if ctx.pie_session.is_none() {
+                    ctx.sync_world_doc_from_ecs();
+                    ctx.pie_session = Some(PieSession::start(&ctx.world_doc)?);
+                }
+                Ok((json!({ "playing": true }), None))
+            }
+            "game.stop" => {
+                if let Some(session) = ctx.pie_session.take() {
+                    let restored_doc = session.stop();
+                    let mut restored_world = AurexWorld::new();
+                    restored_doc.apply_to_aurex_world(&mut restored_world)?;
+                    ctx.world_doc = restored_doc;
+                    ctx.ecs_world = restored_world;
+                }
+                Ok((json!({ "playing": false }), None))
+            }
+            "performance.profile" => {
+                ctx.profiler.refresh_system_telemetry();
+                Ok((
+                    json!({
+                        "frame_summary": ctx.profiler.summarize(),
+                        "system": ctx.profiler.latest_system_telemetry(),
+                    }),
+                    None,
+                ))
+            }
+            other => Err(EngineError::new(
+                ErrorCode::UnsupportedOperation,
+                format!("Command {other} requires runtime/editor hook handler"),
+            )),
+        }
+    }
+}
+
+fn req_str(p: &Value, key: &str) -> EngineResult<String> {
+    p.get(key)
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned)
+        .ok_or_else(|| EngineError::invalid_input(format!("Missing string parameter '{key}'")))
+}
+
+fn parse_vec3(v: Option<&Value>) -> Option<[f32; 3]> {
+    let arr = v?.as_array()?;
+    if arr.len() != 3 {
+        return None;
+    }
+    Some([
+        arr[0].as_f64()? as f32,
+        arr[1].as_f64()? as f32,
+        arr[2].as_f64()? as f32,
+    ])
+}
+
+fn parse_template(s: &str) -> ProjectTemplateKind {
+    match s {
+        "first_person" => ProjectTemplateKind::FirstPerson,
+        "third_person" => ProjectTemplateKind::ThirdPerson,
+        "top_down" => ProjectTemplateKind::TopDown,
+        "open_world" => ProjectTemplateKind::OpenWorld,
+        "survival" => ProjectTemplateKind::Survival,
+        "rpg" => ProjectTemplateKind::Rpg,
+        "sandbox" => ProjectTemplateKind::Sandbox,
+        "simulation" => ProjectTemplateKind::Simulation,
+        "living_world" => ProjectTemplateKind::LivingWorld,
+        "multiplayer" => ProjectTemplateKind::Multiplayer,
+        "custom_template" => ProjectTemplateKind::CustomTemplate,
+        _ => ProjectTemplateKind::EmptyProject,
+    }
+}
+
+fn parse_fields_array(arr: &Value) -> EngineResult<Vec<FieldDescriptor>> {
+    let items = arr
+        .as_array()
+        .ok_or_else(|| EngineError::invalid_input("fields must be an array"))?;
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let name = item
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("value")
+            .to_string();
+        let display_name = item
+            .get("display_name")
+            .and_then(Value::as_str)
+            .unwrap_or(&name)
+            .to_string();
+        let kind_str = item.get("kind").and_then(Value::as_str).unwrap_or("float");
+        let (kind, default_value) = match kind_str {
+            "bool" => (PropertyKind::Bool, PropertyValue::Bool(false)),
+            "int" => (PropertyKind::Int, PropertyValue::Int(0)),
+            "string" => (PropertyKind::String, PropertyValue::String(String::new())),
+            "vec3" => (PropertyKind::Vec3, PropertyValue::Vec3([0.0, 0.0, 0.0])),
+            _ => (PropertyKind::Float, PropertyValue::Float(0.0)),
+        };
+        out.push(FieldDescriptor {
+            name,
+            display_name,
+            kind,
+            default_value,
+            tooltip: String::new(),
+            min: None,
+            max: None,
+            read_only: false,
+        });
+    }
+    Ok(out)
+}

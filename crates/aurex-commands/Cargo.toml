@@ -1,0 +1,25 @@
+[package]
+name = "aurex-commands"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+aurex-core = { workspace = true }
+aurex-ecs = { workspace = true }
+aurex-project = { workspace = true }
+aurex-assets = { workspace = true }
+aurex-scene = { workspace = true }
+aurex-persistence = { workspace = true }
+aurex-profiler = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

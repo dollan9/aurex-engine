@@ -5,6 +5,11 @@ members = [
     "crates/aurex-ecs",
     "crates/aurex-project",
     "crates/aurex-sdk",
+    "crates/aurex-assets",
+    "crates/aurex-persistence",
+    "crates/aurex-scene",
+    "crates/aurex-profiler",
+    "crates/aurex-commands",
 ]
 
 [workspace.package]
@@ -29,6 +34,11 @@ aurex-core = { path = "crates/aurex-core" }
 aurex-ecs = { path = "crates/aurex-ecs" }
 aurex-project = { path = "crates/aurex-project" }
 aurex-sdk = { path = "crates/aurex-sdk" }
+aurex-assets = { path = "crates/aurex-assets" }
+aurex-persistence = { path = "crates/aurex-persistence" }
+aurex-scene = { path = "crates/aurex-scene" }
+aurex-profiler = { path = "crates/aurex-profiler" }
+aurex-commands = { path = "crates/aurex-commands" }
 
 egui = { version = "0.37.0", features = ["serde", "bytemuck", "default_fonts"] }
 egui-wgpu = { version = "0.37.0", features = ["winit"] }
