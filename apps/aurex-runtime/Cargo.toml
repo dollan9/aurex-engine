@@ -13,7 +13,6 @@ aurex-ecs = { workspace = true }
 aurex-project = { workspace = true }
 aurex-assets = { workspace = true }
 aurex-scene = { workspace = true }
-aurex-persistence = { workspace = true }
 aurex-rendering = { workspace = true }
 aurex-physics = { workspace = true }
 aurex-audio = { workspace = true }

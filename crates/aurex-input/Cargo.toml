@@ -8,7 +8,5 @@ license.workspace = true
 workspace = true
 
 [dependencies]
-aurex-core = { workspace = true }
 glam = { workspace = true }
 serde = { workspace = true }
-thiserror = { workspace = true }

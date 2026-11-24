@@ -1,11 +1,11 @@
 # Aurex Engine - Native CLI Reference (`aurex`)
 
-`aurex` (`apps/aurex-cli`) exposes the full engine command layer, live editor control, diagnostics, and hardware benchmarking directly from the shell.
+`aurex` (`apps/aurex-cli`) exposes the full 60-command engine layer, live editor control, diagnostics, and hardware benchmarking directly from the shell.
 
 ## Subcommands
-- **`aurex exec <COMMAND_ID> [--params '<json>'] [--dry-run]`**: Execute any of the 50 registered `CommandEngine` commands and print structured JSON.
+- **`aurex exec <COMMAND_ID> [--params '<json>'] [--dry-run]`**: Execute any of the 60 registered `CommandEngine` commands (`project.*`, `entity.*`, `prefab.*`, `save.*`, `brain.*`, `blueprint.*`, `asset.*`, `simulation.*`) and print structured JSON.
 - **`aurex batch <FILE.json>`**: Execute an ordered JSON array of `CommandRequest` objects cleanly.
-- **`aurex list-commands`**: Emit all 50 registered commands, categories, permissions, and JSON schemas.
+- **`aurex list-commands`**: Emit all 60 registered commands, categories, permissions, and JSON schemas.
 - **`aurex doctor`**: Inspect host CPU, RAM, Vulkan GPU / VRAM telemetry, `rust-analyzer`, `blender`, and local knowledge DB connectivity.
 - **`aurex benchmark [--all] [--npcs <N>] [--creatures <N>]`**: Run deterministic CPU/RAM/disk persistence benchmarks and report measured timings in JSON.
 

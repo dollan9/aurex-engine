@@ -3,9 +3,15 @@
 //! Terrain sculpting, sparse voxel excavation, deterministic world generation,
 //! and hierarchical A* navigation for Aurex Engine.
 
+pub mod extras;
 pub mod navigation;
 pub mod terrain;
 pub mod worldgen;
+
+pub use extras::{
+    AtmosphereSystem, DungeonCorridor, DungeonDoor, DungeonGenerator, DungeonLayout, DungeonRoom,
+    Spline3D, SplineSystem, WeatherKind,
+};
 
 pub use navigation::{NavCellState, NavGridChunk, NavigationEngine};
 pub use terrain::{

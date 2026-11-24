@@ -129,12 +129,17 @@ impl SpatialHashGrid {
         self.entries.clear();
     }
 
-    /// Queries all entities within `radius` meters of `center`, sorted deterministically
-    /// by ascending distance and then `EntityUuid`.
-    #[must_use]
-    pub fn query_radius(&self, center: [f32; 3], radius: f32) -> Vec<(EntityUuid, f32)> {
+    /// Queries all entities within `radius` meters of `center`, writing sorted results into `out`
+    /// while reusing its existing heap capacity.
+    pub fn query_radius_into(
+        &self,
+        center: [f32; 3],
+        radius: f32,
+        out: &mut Vec<(EntityUuid, f32)>,
+    ) {
+        out.clear();
         if !radius.is_finite() || radius < 0.0 || self.entries.is_empty() {
-            return Vec::new();
+            return;
         }
         let radius_sq = radius * radius;
         let min_cell =
@@ -142,7 +147,6 @@ impl SpatialHashGrid {
         let max_cell =
             self.cell_coords([center[0] + radius, center[1] + radius, center[2] + radius]);
 
-        let mut results = Vec::new();
         for cx in min_cell.0..=max_cell.0 {
             for cy in min_cell.1..=max_cell.1 {
                 for cz in min_cell.2..=max_cell.2 {
@@ -155,7 +159,7 @@ impl SpatialHashGrid {
                                 let dz = pos[2] - center[2];
                                 let dist_sq = dx * dx + dy * dy + dz * dz;
                                 if dist_sq <= radius_sq {
-                                    results.push((id, dist_sq.sqrt()));
+                                    out.push((id, dist_sq.sqrt()));
                                 }
                             }
                         }
@@ -164,7 +168,17 @@ impl SpatialHashGrid {
             }
         }
 
-        results.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+        if out.len() > 1 {
+            out.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+        }
+    }
+
+    /// Queries all entities within `radius` meters of `center`, sorted deterministically
+    /// by ascending distance and then `EntityUuid`.
+    #[must_use]
+    pub fn query_radius(&self, center: [f32; 3], radius: f32) -> Vec<(EntityUuid, f32)> {
+        let mut results = Vec::new();
+        self.query_radius_into(center, radius, &mut results);
         results
     }
 

@@ -10,7 +10,7 @@ use aurex_living_world::{
     BuildingPopulationSlot, BuildingRecord, CustomBrainRegistry, EmergentWorldRules,
     EnvironmentFactors, FactionRecord, LivingWorldSimulation, NpcTemplate, PerceivedTarget,
     PerceptionEngine, PopulationGroup, SettlementRecord, SoundEmission, SpatialHashGrid,
-    SpeciesDefinition, make_npc_from_entity, randomize_npc,
+    SpeciesDefinition, TrustDeedKind, make_npc_from_entity, randomize_npc,
 };
 use aurex_scene::StructuralPartRecord;
 use std::collections::BTreeMap;
@@ -605,4 +605,114 @@ fn memory_decay_rumor_propagation_betrayal_and_offline_brain() {
     assert_eq!(trace.chosen_action, "betray");
     assert_eq!(trace.sim_tick, 12);
     assert!(!trace.reasoning_steps.is_empty());
+}
+
+#[test]
+fn companion_recruitment_partnership_offspring_succession_caravan_and_sleeper_awakening()
+-> EngineResult<()> {
+    let mut sim = LivingWorldSimulation::new(9090, EmergentWorldRules::default());
+    let tpl = NpcTemplate::default();
+    let actor = EntityUuid::from_seed_and_index(90, 1);
+    let survivor_a = EntityUuid::from_seed_and_index(90, 2);
+    let survivor_b = EntityUuid::from_seed_and_index(90, 3);
+    let faction_id = FactionId::new();
+
+    let mut f = FactionRecord::new(faction_id, "Freeholders", "Mutual defense");
+    f.leader = Some(survivor_a);
+    sim.add_faction(f);
+
+    let mut npc_a = make_npc_from_entity(
+        survivor_a,
+        "Ari",
+        SpeciesId::new("human"),
+        [0.0, 0.0, 0.0],
+        &tpl,
+    );
+    npc_a.faction = Some(faction_id);
+    npc_a.age = 24;
+    let mut npc_b = make_npc_from_entity(
+        survivor_b,
+        "Bram",
+        SpeciesId::new("human"),
+        [1.0, 0.0, 0.0],
+        &tpl,
+    );
+    npc_b.faction = Some(faction_id);
+    npc_b.age = 26;
+    sim.add_npc(npc_a);
+    sim.add_npc(npc_b);
+
+    // 1. Earned-trust companion recruitment
+    assert!(!sim.record_trust_interaction(actor, survivor_a, TrustDeedKind::Fed));
+    assert!(sim.record_trust_interaction(actor, survivor_a, TrustDeedKind::Rescued));
+    assert_eq!(
+        sim.npcs
+            .get(&survivor_a)
+            .and_then(|n| n.recruited_companion_of),
+        Some(actor)
+    );
+
+    // 2. Romance partnership, offspring, and aging
+    assert!(sim.form_partnership(survivor_a, survivor_b, 0.85));
+    let child_id = sim
+        .spawn_offspring(survivor_a, survivor_b, "Cora")
+        .ok_or_else(|| EngineError::validation("failed to spawn offspring"))?;
+    assert_eq!(sim.npcs.get(&child_id).map(|n| n.age), Some(0));
+    sim.advance_year_aging(3);
+    assert_eq!(sim.npcs.get(&child_id).map(|n| n.age), Some(3));
+
+    // 3. Faction succession when leader dies
+    if let Some(a) = sim.npcs.get_mut(&survivor_a) {
+        a.alive = false;
+    }
+    let next_leader = sim.resolve_faction_succession(faction_id);
+    assert_eq!(next_leader, Some(survivor_b));
+
+    // 4. Trade caravan movement and permanent wipeout if traders die
+    let s1 = EntityUuid::from_seed_and_index(90, 10);
+    let s2 = EntityUuid::from_seed_and_index(90, 11);
+    sim.add_settlement(SettlementRecord::new(
+        s1,
+        "North",
+        Some(faction_id),
+        [0.0, 0.0, 0.0],
+    ));
+    sim.add_settlement(SettlementRecord::new(
+        s2,
+        "South",
+        Some(faction_id),
+        [200.0, 0.0, 0.0],
+    ));
+    let caravan_id = sim.commission_caravan(
+        faction_id,
+        s1,
+        s2,
+        vec![survivor_b],
+        BTreeMap::from([("grain".into(), 12)]),
+    )?;
+    sim.step(1.0);
+    assert!(
+        sim.caravans
+            .get(&caravan_id)
+            .is_some_and(|c| c.alive && c.position[0] > 0.0)
+    );
+    if let Some(b) = sim.npcs.get_mut(&survivor_b) {
+        b.alive = false;
+    }
+    sim.step(1.0);
+    assert!(sim.caravans.get(&caravan_id).is_some_and(|c| !c.alive));
+
+    // 5. Dormant building sleeper awakening without breaking cleared permanence
+    let b_id = EntityUuid::from_seed_and_index(90, 20);
+    let mut b = BuildingRecord::new(b_id, "Substation", [50.0, 0.0, 50.0], Vec::new(), 3);
+    b.add_population_slot(BuildingPopulationSlot::new(SpeciesId::new("human"), 3, 5));
+    if let Some(st) = sim.settlements.get_mut(&s1) {
+        st.buildings.push(b);
+    }
+    let awakened = sim.awaken_dormant_in_building(s1, b_id, 2);
+    assert_eq!(awakened.len(), 2);
+    assert!(sim.clear_building_occupants(s1, b_id));
+    assert!(sim.awaken_dormant_in_building(s1, b_id, 5).is_empty());
+
+    Ok(())
 }

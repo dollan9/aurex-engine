@@ -20,11 +20,12 @@ pub use brain::{
 };
 pub use factions::{
     ActiveRaidState, BuildingPopulationSlot, BuildingRecord, DiplomacyState, FactionRecord,
-    OffscreenRaidEngine, RaidRoundOutcome, SettlementRecord,
+    OffscreenRaidEngine, RaidRoundOutcome, SettlementRecord, TradeCaravan,
 };
 pub use npc::{
     KnowledgeSet, KnownEntityInfo, MemoryEntry, NpcMemory, NpcNeeds, NpcRecord, NpcTemplate,
-    PersonalityTraits, RelationshipGraph, RelationshipRecord, make_npc_from_entity, randomize_npc,
+    PersonalityTraits, RelationshipGraph, RelationshipRecord, TrustDeedKind, make_npc_from_entity,
+    randomize_npc,
 };
 pub use perception::{
     EmergentWorldRules, EnvironmentFactors, PerceivedTarget, PerceptionEngine, PerceptionOutcome,

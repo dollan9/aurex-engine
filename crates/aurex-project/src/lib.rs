@@ -466,6 +466,61 @@ impl ProjectManager {
         Ok((dest_root, new_manifest))
     }
 
+    /// Safely deletes an existing project directory only when `confirm == true` and a manifest is present.
+    pub fn delete_project(&self, project_root: &Path, confirm: bool) -> EngineResult<()> {
+        if !confirm {
+            return Err(EngineError::validation(
+                "Project deletion requires explicit confirm=true flag",
+            ));
+        }
+        let manifest_path = project_root.join(PROJECT_MANIFEST_FILE);
+        if !manifest_path.exists() {
+            return Err(EngineError::not_found(format!(
+                "No {} found in {}",
+                PROJECT_MANIFEST_FILE,
+                project_root.display()
+            )));
+        }
+        let canonical =
+            fs::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf());
+        fs::remove_dir_all(project_root)?;
+        let mut index = self.load_registry()?;
+        index.recent.retain(|e| e.path != canonical);
+        self.save_registry(&index)?;
+        Ok(())
+    }
+
+    /// Validates project manifest, default world file, and required directory layout.
+    pub fn validate_project(&self, project_root: &Path) -> EngineResult<Vec<String>> {
+        let manifest_path = project_root.join(PROJECT_MANIFEST_FILE);
+        if !manifest_path.exists() {
+            return Err(EngineError::not_found(format!(
+                "Missing {}",
+                PROJECT_MANIFEST_FILE
+            )));
+        }
+        let text = fs::read_to_string(&manifest_path)?;
+        let manifest: ProjectManifest = toml::from_str(&text)
+            .map_err(|e| EngineError::validation(format!("Invalid manifest: {e}")))?;
+
+        let mut warnings = Vec::new();
+        if !project_root.join(&manifest.default_world).exists() {
+            warnings.push(format!(
+                "Missing default world file: {}",
+                manifest.default_world
+            ));
+        }
+        for dir in ["worlds", "assets"] {
+            if !project_root.join(dir).is_dir() {
+                warnings.push(format!("Missing standard directory: {dir}/"));
+            }
+        }
+        if manifest.modules.rust_scripting && !project_root.join("scripts/Cargo.toml").exists() {
+            warnings.push("rust_scripting enabled but scripts/Cargo.toml missing".to_string());
+        }
+        Ok(warnings)
+    }
+
     fn register_recent(&self, project_root: &Path, manifest: &ProjectManifest) -> EngineResult<()> {
         let mut index = self.load_registry()?;
         let canonical =

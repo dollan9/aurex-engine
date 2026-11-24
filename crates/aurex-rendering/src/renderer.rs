@@ -7,11 +7,11 @@ use crate::geometry::{
     transform_aabb,
 };
 use aurex_assets::{AssetDatabase, MeshData};
-use aurex_core::{EngineError, EngineResult, EntityUuid, ErrorCode};
+use aurex_core::{EngineError, EngineResult, EntityUuid, ErrorCode, RenderingProfile};
 use aurex_ecs::{AurexWorld, DynamicComponents, EntityMeta, Hierarchy, PropertyValue, Transform3D};
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::num::NonZeroU64;
 use std::path::Path;
 use std::sync::{Arc, mpsc};
@@ -34,10 +34,53 @@ struct CameraUniform {
 
 #[repr(C)]
 #[derive(Debug, Copy, Clone, Pod, Zeroable)]
-struct ObjectUniform {
+struct ObjectInstance {
     model: [[f32; 4]; 4],
     albedo: [f32; 4],
     pbr_params: [f32; 4],
+}
+
+impl ObjectInstance {
+    const ATTRS: [wgpu::VertexAttribute; 6] = [
+        wgpu::VertexAttribute {
+            offset: 0,
+            shader_location: 3,
+            format: wgpu::VertexFormat::Float32x4,
+        },
+        wgpu::VertexAttribute {
+            offset: 16,
+            shader_location: 4,
+            format: wgpu::VertexFormat::Float32x4,
+        },
+        wgpu::VertexAttribute {
+            offset: 32,
+            shader_location: 5,
+            format: wgpu::VertexFormat::Float32x4,
+        },
+        wgpu::VertexAttribute {
+            offset: 48,
+            shader_location: 6,
+            format: wgpu::VertexFormat::Float32x4,
+        },
+        wgpu::VertexAttribute {
+            offset: 64,
+            shader_location: 7,
+            format: wgpu::VertexFormat::Float32x4,
+        },
+        wgpu::VertexAttribute {
+            offset: 80,
+            shader_location: 8,
+            format: wgpu::VertexFormat::Float32x4,
+        },
+    ];
+
+    fn layout() -> wgpu::VertexBufferLayout<'static> {
+        wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<Self>() as u64,
+            step_mode: wgpu::VertexStepMode::Instance,
+            attributes: &Self::ATTRS,
+        }
+    }
 }
 
 #[repr(C)]
@@ -74,11 +117,13 @@ pub struct RenderStats {
     pub triangles: u32,
     pub uploaded_bytes: usize,
     pub culled_objects: u32,
+    pub instanced_batches: u32,
+    pub instances_drawn: u32,
 }
 
 struct DrawCommand {
     mesh_key: String,
-    uniform: ObjectUniform,
+    instance: ObjectInstance,
 }
 
 struct CachedTextureTarget {
@@ -100,6 +145,7 @@ pub struct AurexGpuRenderer {
     device: Arc<wgpu::Device>,
     queue: Arc<wgpu::Queue>,
     target_format: wgpu::TextureFormat,
+    pub rendering_profile: RenderingProfile,
 
     pbr_pipeline: wgpu::RenderPipeline,
     sky_pipeline: wgpu::RenderPipeline,
@@ -108,11 +154,12 @@ pub struct AurexGpuRenderer {
     camera_uniform_buffer: wgpu::Buffer,
     camera_bind_group: wgpu::BindGroup,
 
-    object_bind_group_layout: wgpu::BindGroupLayout,
-    object_uniform_buffer: wgpu::Buffer,
-    object_uniform_capacity: usize,
-    object_uniform_stride: usize,
-    object_bind_group: wgpu::BindGroup,
+    instance_buffer: wgpu::Buffer,
+    instance_capacity: usize,
+    instance_staging: Vec<ObjectInstance>,
+    draw_cmds: Vec<DrawCommand>,
+    draw_batches: Vec<(String, u32, u32)>,
+    line_staging: Vec<LineVertex>,
 
     sky_uniform_buffer: wgpu::Buffer,
     sky_bind_group: wgpu::BindGroup,
@@ -196,23 +243,6 @@ impl AurexGpuRenderer {
             }],
         });
 
-        let object_bind_group_layout =
-            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("aurex_object_bgl"),
-                entries: &[wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: true,
-                        min_binding_size: NonZeroU64::new(
-                            std::mem::size_of::<ObjectUniform>() as u64
-                        ),
-                    },
-                    count: None,
-                }],
-            });
-
         let sky_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("aurex_sky_bgl"),
             entries: &[wgpu::BindGroupLayoutEntry {
@@ -245,7 +275,7 @@ impl AurexGpuRenderer {
 
         let pbr_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("aurex_pbr_pipeline_layout"),
-            bind_group_layouts: &[Some(&camera_bgl), Some(&object_bind_group_layout)],
+            bind_group_layouts: &[Some(&camera_bgl)],
             immediate_size: 0,
         });
 
@@ -274,7 +304,7 @@ impl AurexGpuRenderer {
                 module: &pbr_shader,
                 entry_point: Some("vs_main"),
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
-                buffers: &[Some(GpuVertex::layout())],
+                buffers: &[Some(GpuVertex::layout()), Some(ObjectInstance::layout())],
             },
             primitive: wgpu::PrimitiveState {
                 topology: wgpu::PrimitiveTopology::TriangleList,
@@ -390,18 +420,13 @@ impl AurexGpuRenderer {
             }],
         });
 
-        let min_align = device.limits().min_uniform_buffer_offset_alignment.max(256) as usize;
-        let obj_size = std::mem::size_of::<ObjectUniform>();
-        let object_uniform_stride = obj_size.div_ceil(min_align) * min_align;
-        let object_uniform_capacity = 64_usize;
-        let object_uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("aurex_object_uniform_dyn"),
-            size: (object_uniform_capacity * object_uniform_stride) as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        let instance_capacity = 256_usize;
+        let instance_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("aurex_instance_vb"),
+            size: (instance_capacity * std::mem::size_of::<ObjectInstance>()) as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let object_bind_group =
-            create_object_bind_group(&device, &object_bind_group_layout, &object_uniform_buffer)?;
 
         let sky_uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("aurex_sky_uniform"),
@@ -437,16 +462,18 @@ impl AurexGpuRenderer {
             device,
             queue,
             target_format,
+            rendering_profile: RenderingProfile::Balanced,
             pbr_pipeline,
             sky_pipeline,
             lines_pipeline,
             camera_uniform_buffer,
             camera_bind_group,
-            object_bind_group_layout,
-            object_uniform_buffer,
-            object_uniform_capacity,
-            object_uniform_stride,
-            object_bind_group,
+            instance_buffer,
+            instance_capacity,
+            instance_staging: Vec::with_capacity(instance_capacity),
+            draw_cmds: Vec::with_capacity(instance_capacity),
+            draw_batches: Vec::with_capacity(32),
+            line_staging: Vec::with_capacity(512),
             sky_uniform_buffer,
             sky_bind_group,
             line_camera_uniform_buffer,
@@ -562,7 +589,6 @@ impl AurexGpuRenderer {
         let aspect = width as f32 / height as f32;
         let view_proj = camera.view_proj(aspect);
         let frustum = Frustum::from_view_proj(view_proj);
-        let selected_set: HashSet<EntityUuid> = selected.iter().copied().collect();
 
         let (sun_dir, sun_color) = extract_directional_light(world);
         let unlit_flag = if render_mode == RenderMode::Unlit {
@@ -614,8 +640,9 @@ impl AurexGpuRenderer {
             bytemuck::bytes_of(&line_cam),
         );
 
-        let mut draw_list: Vec<DrawCommand> = Vec::new();
-        let mut line_vertices: Vec<LineVertex> = build_grid_lines(16, 1.0, 4);
+        self.draw_cmds.clear();
+        self.line_staging.clear();
+        self.line_staging.extend(build_grid_lines(16, 1.0, 4));
         let mut culled_objects = 0_u32;
         let mut gizmo_origin: Option<[f32; 3]> = None;
 
@@ -627,7 +654,7 @@ impl AurexGpuRenderer {
                 continue;
             }
             let model = compute_world_model(world, meta.uuid);
-            let is_selected = selected_set.contains(&meta.uuid);
+            let is_selected = selected.contains(&meta.uuid);
             if is_selected && gizmo_origin.is_none() {
                 let pos = model.transform_point3(Vec3::ZERO);
                 gizmo_origin = Some(pos.to_array());
@@ -655,7 +682,8 @@ impl AurexGpuRenderer {
                     [0.22, 0.95, 0.38, 1.0]
                 };
                 let (wmin, wmax) = transform_aabb([-half[0], -half[1], -half[2]], half, model);
-                line_vertices.extend(build_aabb_lines(wmin, wmax, col_color));
+                self.line_staging
+                    .extend(build_aabb_lines(wmin, wmax, col_color));
             }
 
             let Some(mesh_comp) = dyn_comps.get("aurex.mesh_renderer") else {
@@ -680,8 +708,28 @@ impl AurexGpuRenderer {
                 continue;
             }
 
+            // Distance-based small-detail culling on LowSpec profile to protect weak GPUs.
+            if self.rendering_profile == RenderingProfile::LowSpec {
+                let center = Vec3::from_array([
+                    (world_min[0] + world_max[0]) * 0.5,
+                    (world_min[1] + world_max[1]) * 0.5,
+                    (world_min[2] + world_max[2]) * 0.5,
+                ]);
+                let ext = Vec3::from_array([
+                    world_max[0] - world_min[0],
+                    world_max[1] - world_min[1],
+                    world_max[2] - world_min[2],
+                ])
+                .length();
+                let dist = (center - cam_pos).length();
+                if dist > 180.0 && ext < 2.0 {
+                    culled_objects = culled_objects.saturating_add(1);
+                    continue;
+                }
+            }
+
             if is_selected {
-                line_vertices.extend(build_aabb_lines(
+                self.line_staging.extend(build_aabb_lines(
                     world_min,
                     world_max,
                     [0.98, 0.68, 0.15, 1.0],
@@ -689,7 +737,7 @@ impl AurexGpuRenderer {
             }
 
             if render_mode == RenderMode::NavigationView {
-                line_vertices.extend(build_aabb_lines(
+                self.line_staging.extend(build_aabb_lines(
                     world_min,
                     world_max,
                     [0.18, 0.88, 0.96, 0.95],
@@ -703,7 +751,8 @@ impl AurexGpuRenderer {
                     } else {
                         [0.82, 0.90, 0.98, 1.0]
                     };
-                    line_vertices.extend(build_wireframe_lines(cpu_mesh, model, wire_col));
+                    self.line_staging
+                        .extend(build_wireframe_lines(cpu_mesh, model, wire_col));
                 }
                 continue;
             }
@@ -725,9 +774,9 @@ impl AurexGpuRenderer {
                 _ => 0.0,
             };
 
-            draw_list.push(DrawCommand {
+            self.draw_cmds.push(DrawCommand {
                 mesh_key,
-                uniform: ObjectUniform {
+                instance: ObjectInstance {
                     model: model.to_cols_array_2d(),
                     albedo,
                     pbr_params: [
@@ -746,27 +795,47 @@ impl AurexGpuRenderer {
         {
             let dist = (cam_pos - Vec3::from_array(origin)).length().max(1.0);
             let gizmo_scale = (dist * 0.18).clamp(0.6, 8.0);
-            line_vertices.extend(build_gizmo_lines(origin, mode, gizmo_scale));
+            self.line_staging
+                .extend(build_gizmo_lines(origin, mode, gizmo_scale));
         }
 
-        if !draw_list.is_empty() {
-            self.ensure_object_uniform_capacity(draw_list.len())?;
-            let mut staging = vec![0_u8; draw_list.len() * self.object_uniform_stride];
-            for (idx, cmd) in draw_list.iter().enumerate() {
-                let offset = idx * self.object_uniform_stride;
-                let bytes = bytemuck::bytes_of(&cmd.uniform);
-                staging[offset..offset + bytes.len()].copy_from_slice(bytes);
+        self.instance_staging.clear();
+        self.draw_batches.clear();
+        if !self.draw_cmds.is_empty() {
+            self.draw_cmds.sort_by(|a, b| a.mesh_key.cmp(&b.mesh_key));
+            let needed = self.draw_cmds.len();
+            self.ensure_instance_capacity(needed);
+
+            let mut run_key = self.draw_cmds[0].mesh_key.clone();
+            let mut run_start = 0_u32;
+            for (idx, cmd) in self.draw_cmds.iter().enumerate() {
+                if cmd.mesh_key != run_key {
+                    let end = idx as u32;
+                    self.draw_batches.push((run_key, run_start, end));
+                    run_key = cmd.mesh_key.clone();
+                    run_start = end;
+                }
+                self.instance_staging.push(cmd.instance);
             }
-            self.queue
-                .write_buffer(&self.object_uniform_buffer, 0, &staging);
+            let total = self.draw_cmds.len() as u32;
+            self.draw_batches.push((run_key, run_start, total));
+            self.queue.write_buffer(
+                &self.instance_buffer,
+                0,
+                bytemuck::cast_slice::<ObjectInstance, u8>(&self.instance_staging),
+            );
         }
 
-        let line_count = line_vertices.len() as u32;
-        if !line_vertices.is_empty() {
-            let line_bytes = bytemuck::cast_slice::<LineVertex, u8>(&line_vertices);
-            self.ensure_line_vertex_capacity(line_bytes.len());
+        let line_count = self.line_staging.len() as u32;
+        if !self.line_staging.is_empty() {
+            let needed = self.line_staging.len() * std::mem::size_of::<LineVertex>();
+            self.ensure_line_vertex_capacity(needed);
             if let Some((buf, _)) = &self.line_vertex_buffer {
-                self.queue.write_buffer(buf, 0, line_bytes);
+                self.queue.write_buffer(
+                    buf,
+                    0,
+                    bytemuck::cast_slice::<LineVertex, u8>(&self.line_staging),
+                );
             }
         }
 
@@ -788,6 +857,8 @@ impl AurexGpuRenderer {
             triangles: 0,
             uploaded_bytes: self.frame_uploaded_bytes,
             culled_objects,
+            instanced_batches: 0,
+            instances_drawn: 0,
         };
 
         {
@@ -827,21 +898,25 @@ impl AurexGpuRenderer {
             stats.draw_calls = stats.draw_calls.saturating_add(1);
             stats.triangles = stats.triangles.saturating_add(1);
 
-            // 2. PBR meshes
-            if !draw_list.is_empty() {
+            // 2. Instanced PBR meshes (one draw call per unique mesh_key batch)
+            if !self.draw_batches.is_empty() {
                 pass.set_pipeline(&self.pbr_pipeline);
                 pass.set_bind_group(0, &self.camera_bind_group, &[]);
-                for (idx, cmd) in draw_list.iter().enumerate() {
-                    let Some(entry) = self.mesh_cache.get(&cmd.mesh_key) else {
+                pass.set_vertex_buffer(1, self.instance_buffer.slice(..));
+                for (mesh_key, start, end) in &self.draw_batches {
+                    let Some(entry) = self.mesh_cache.get(mesh_key) else {
                         continue;
                     };
-                    let dyn_offset = (idx * self.object_uniform_stride) as u32;
-                    pass.set_bind_group(1, &self.object_bind_group, &[dyn_offset]);
+                    let instance_count = end.saturating_sub(*start);
                     pass.set_vertex_buffer(0, entry.vertex_buffer.slice(..));
                     pass.set_index_buffer(entry.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-                    pass.draw_indexed(0..entry.index_count, 0, 0..1);
+                    pass.draw_indexed(0..entry.index_count, 0, *start..*end);
                     stats.draw_calls = stats.draw_calls.saturating_add(1);
-                    stats.triangles = stats.triangles.saturating_add(entry.index_count / 3);
+                    stats.instanced_batches = stats.instanced_batches.saturating_add(1);
+                    stats.instances_drawn = stats.instances_drawn.saturating_add(instance_count);
+                    stats.triangles = stats
+                        .triangles
+                        .saturating_add((entry.index_count / 3).saturating_mul(instance_count));
                 }
             }
 
@@ -1143,23 +1218,18 @@ impl AurexGpuRenderer {
         });
     }
 
-    fn ensure_object_uniform_capacity(&mut self, needed_slots: usize) -> EngineResult<()> {
-        if needed_slots <= self.object_uniform_capacity {
-            return Ok(());
+    fn ensure_instance_capacity(&mut self, needed_instances: usize) {
+        if needed_instances <= self.instance_capacity {
+            return;
         }
-        let new_capacity = needed_slots.max(64).next_power_of_two();
-        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("aurex_object_uniform_dyn"),
-            size: (new_capacity * self.object_uniform_stride) as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        let new_capacity = needed_instances.max(256).next_power_of_two();
+        self.instance_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("aurex_instance_vb"),
+            size: (new_capacity * std::mem::size_of::<ObjectInstance>()) as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let bind_group =
-            create_object_bind_group(&self.device, &self.object_bind_group_layout, &buffer)?;
-        self.object_uniform_buffer = buffer;
-        self.object_uniform_capacity = new_capacity;
-        self.object_bind_group = bind_group;
-        Ok(())
+        self.instance_capacity = new_capacity;
     }
 
     fn ensure_line_vertex_capacity(&mut self, needed_bytes: usize) {
@@ -1182,31 +1252,6 @@ impl AurexGpuRenderer {
     }
 }
 
-fn create_object_bind_group(
-    device: &wgpu::Device,
-    layout: &wgpu::BindGroupLayout,
-    buffer: &wgpu::Buffer,
-) -> EngineResult<wgpu::BindGroup> {
-    let size = NonZeroU64::new(std::mem::size_of::<ObjectUniform>() as u64).ok_or_else(|| {
-        EngineError::new(
-            ErrorCode::InternalError,
-            "ObjectUniform size cannot be zero",
-        )
-    })?;
-    Ok(device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("aurex_object_bg"),
-        layout,
-        entries: &[wgpu::BindGroupEntry {
-            binding: 0,
-            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                buffer,
-                offset: 0,
-                size: Some(size),
-            }),
-        }],
-    }))
-}
-
 fn align_up(value: usize, align: usize) -> usize {
     if align <= 1 {
         value
@@ -1216,28 +1261,30 @@ fn align_up(value: usize, align: usize) -> usize {
 }
 
 fn compute_world_model(world: &AurexWorld, uuid: EntityUuid) -> Mat4 {
-    let mut chain = Vec::new();
+    let mut chain = [Mat4::IDENTITY; 16];
+    let mut chain_uuids = [EntityUuid::from_seed_and_index(0, 0); 16];
+    let mut depth = 0_usize;
     let mut current = Some(uuid);
-    let mut visited = HashSet::new();
 
     while let Some(id) = current {
-        if chain.len() >= 16 || !visited.insert(id) {
+        if depth >= 16 || chain_uuids[..depth].contains(&id) {
             break;
         }
         let Some(entity) = world.identities.get_entity(id) else {
             break;
         };
-        let local = world
+        chain_uuids[depth] = id;
+        chain[depth] = world
             .world
             .get::<Transform3D>(entity)
             .map_or(Mat4::IDENTITY, Transform3D::model_matrix);
-        chain.push(local);
+        depth += 1;
         current = world.world.get::<Hierarchy>(entity).and_then(|h| h.parent);
     }
 
     let mut mat = Mat4::IDENTITY;
-    for local in chain.into_iter().rev() {
-        mat *= local;
+    for i in (0..depth).rev() {
+        mat *= chain[i];
     }
     mat
 }

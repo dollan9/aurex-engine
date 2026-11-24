@@ -258,13 +258,15 @@ fn run_benchmarks(all: bool, npcs: usize, creatures: u64) -> EngineResult<Value>
             let payload = vec![c as u8; 4096];
             save.save_chunk_delta(chunk, true, &payload)?;
         }
+        let mut batch_rows = Vec::with_capacity(1000);
         for e in 0..1000 {
-            save.upsert_entity(
+            batch_rows.push((
                 EntityUuid::from_seed_and_index(99, e),
                 ChunkCoord::new(0, 0),
-                b"{\"hp\":100}",
-            )?;
+                b"{\"hp\":100}".as_slice(),
+            ));
         }
+        save.upsert_entities_batch(&batch_rows)?;
     }
     let save_ms = t_save.elapsed().as_secs_f64() * 1000.0;
     let t_load = Instant::now();

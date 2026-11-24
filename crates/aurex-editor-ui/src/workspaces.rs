@@ -42,12 +42,13 @@ pub fn render_active_workspace(
         WorkspaceKind::World => render_world_workspace(ui, session, state),
         WorkspaceKind::Terrain => render_terrain_workspace(ui, session, state),
         WorkspaceKind::Assets => render_assets_workspace(ui, session, state),
-        WorkspaceKind::Materials => render_materials_workspace(ui, state),
-        WorkspaceKind::Animation => {
-            ui.label("Skeletal Animation, Blend Trees, State Machines & Two-Bone IK (IN DEVELOPMENT UI wrapper; runtime backend active in aurex-animation).");
+        WorkspaceKind::Materials => {
+            render_materials_workspace(ui, state);
+            crate::workspaces_media::render_material_graph_actions(ui, state);
         }
+        WorkspaceKind::Animation => crate::workspaces_media::render_animation_workspace(ui, state),
         WorkspaceKind::Characters => {
-            ui.label("Character Creator: rig validator, body variation, sockets & movement profile (IN DEVELOPMENT UI wrapper; backend active in aurex-animation).");
+            crate::workspaces_media::render_characters_workspace(ui, state)
         }
         WorkspaceKind::NpcEngine => render_npc_workspace(ui, session, state),
         WorkspaceKind::BrainEditor => render_brain_editor_workspace(ui, session, state),
@@ -59,14 +60,10 @@ pub fn render_active_workspace(
         WorkspaceKind::Gameplay => render_gameplay_workspace(ui, session, state),
         WorkspaceKind::VisualScripting => render_visual_scripting_workspace(ui, session, state),
         WorkspaceKind::UiDesigner => {
-            ui.label("UI Designer: anchors, widgets, localization & data binding (IN DEVELOPMENT UI wrapper; runtime canvas active in aurex-gameplay).");
+            crate::workspaces_media::render_ui_designer_workspace(ui, state)
         }
-        WorkspaceKind::Audio => {
-            ui.label("Audio Mixer: 2D/3D spatial emitters, dialogue ducking & occlusion (IN DEVELOPMENT UI wrapper; backend active in aurex-audio).");
-        }
-        WorkspaceKind::Effects => {
-            ui.label("Particle & Effects Graph: emitters & GPU billboards (IN DEVELOPMENT UI wrapper; runtime active in aurex-rendering).");
-        }
+        WorkspaceKind::Audio => crate::workspaces_media::render_audio_workspace(ui, state),
+        WorkspaceKind::Effects => crate::workspaces_media::render_effects_workspace(ui, state),
         WorkspaceKind::AiAgents => render_ai_control_center(ui, session),
         WorkspaceKind::Profiler => render_profiler_workspace(ui, session),
         WorkspaceKind::Debugger => render_debugger_workspace(ui, session),
@@ -211,7 +208,7 @@ fn render_assets_workspace(ui: &mut Ui, session: &mut EngineSession, state: &mut
 fn render_materials_workspace(ui: &mut Ui, state: &mut EditorUiState) {
     let params = state.material_graph.evaluate_pbr_params();
     ui.label(format!(
-        "Material Graph ({} nodes, {} connections) - IN DEVELOPMENT visual graph editor",
+        "Material Graph ({} nodes, {} connections) - Live PBR Graph Evaluator",
         state.material_graph.nodes.len(),
         state.material_graph.connections.len()
     ));
@@ -467,7 +464,9 @@ fn render_world_observer(ui: &mut Ui, session: &mut EngineSession, state: &mut E
         if ui.button("+1 Day").clicked() {
             session.simulation.living_world.advance_seconds(86_400.0);
         }
-        ui.checkbox(state.simulation_headless_dummy(), "Headless");
+        ui.checkbox(&mut session.simulation.headless_mode, "Headless");
+        ui.label("Zoom:");
+        ui.add(egui::Slider::new(&mut state.observer.zoom, 0.2..=4.0));
     });
 
     let (rect, resp) = ui.allocate_exact_size(
@@ -518,6 +517,16 @@ fn render_world_observer(ui: &mut Ui, session: &mut EngineSession, state: &mut E
         painter.circle_filled(p, 6.0, Color32::from_rgb(229, 153, 52));
     }
 
+    for caravan in session.simulation.living_world.caravans.values() {
+        let p = origin + Vec2::new(caravan.position[0] * scale, caravan.position[2] * scale);
+        let col = if caravan.alive {
+            Color32::from_rgb(168, 85, 247)
+        } else {
+            Color32::from_rgb(100, 116, 139)
+        };
+        painter.circle_filled(p, 5.0, col);
+    }
+
     if let Some(sel) = state.observer.selected_npc
         && let Some(npc) = session.simulation.living_world.npcs.get(&sel)
     {
@@ -527,14 +536,14 @@ fn render_world_observer(ui: &mut Ui, session: &mut EngineSession, state: &mut E
             npc.name, npc.position, npc.current_activity, npc.health
         ));
     }
-}
 
-trait SimDummyExt {
-    fn simulation_headless_dummy(&mut self) -> &mut bool;
-}
-impl SimDummyExt for EditorUiState {
-    fn simulation_headless_dummy(&mut self) -> &mut bool {
-        &mut self.grid_snap
+    let events = &session.simulation.living_world.event_history;
+    if !events.is_empty() {
+        ui.separator();
+        ui.label(RichText::new("Recent World Events").strong());
+        for ev in events.iter().rev().take(6) {
+            ui.label(format!("{ev:?}"));
+        }
     }
 }
 
@@ -566,7 +575,7 @@ fn render_visual_scripting_workspace(
     session: &mut EngineSession,
     state: &mut EditorUiState,
 ) {
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.text_edit_singleline(&mut state.new_blueprint_name);
         if ui.button("New Blueprint").clicked() {
             let resp = session.execute(CommandRequest {
@@ -582,20 +591,36 @@ fn render_visual_scripting_workspace(
                 state.node_canvas.active_blueprint = p.to_string();
             }
         }
-        if !state.node_canvas.active_blueprint.is_empty()
-            && ui.button("+ Add Branch Node").clicked()
-        {
-            let _ = session.execute(CommandRequest {
-                command_id: "blueprint.add_node".into(),
-                params: json!({
-                    "graph_path": state.node_canvas.active_blueprint,
-                    "node_kind": "Branch",
-                    "position": [220.0, 120.0]
-                }),
-                dry_run: false,
-                agent_id: None,
-                transaction_id: None,
-            });
+        if !state.node_canvas.active_blueprint.is_empty() {
+            for kind in [
+                "Branch",
+                "ForLoop",
+                "DoOnce",
+                "CheckAndSpendResource",
+                "TeleportEntity",
+                "PlaySoundEvent",
+                "SpawnParticleEffect",
+                "SendBlueprintMessage",
+            ] {
+                if ui.button(format!("+ {kind}")).clicked() {
+                    let count = session
+                        .simulation
+                        .blueprints
+                        .get(&state.node_canvas.active_blueprint)
+                        .map_or(0, |g| g.nodes.len());
+                    let _ = session.execute(CommandRequest {
+                        command_id: "blueprint.add_node".into(),
+                        params: json!({
+                            "graph_path": state.node_canvas.active_blueprint,
+                            "node_kind": kind,
+                            "position": [180.0 + (count as f32) * 35.0, 90.0 + ((count % 3) as f32) * 60.0]
+                        }),
+                        dry_run: false,
+                        agent_id: None,
+                        transaction_id: None,
+                    });
+                }
+            }
         }
     });
 

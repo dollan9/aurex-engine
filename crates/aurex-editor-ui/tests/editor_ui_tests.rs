@@ -52,6 +52,7 @@ fn editor_ui_renders_project_manager_and_all_26_workspaces_without_panic()
     }
 
     for ws in WorkspaceKind::all() {
+        assert_eq!(ws.backend_status(), aurex_core::FeatureStatus::Implemented);
         app.state.active_workspace = *ws;
         let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
             app.render_ui(ui);

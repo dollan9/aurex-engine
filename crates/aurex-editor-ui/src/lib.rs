@@ -8,6 +8,7 @@ pub mod project_manager;
 pub mod state;
 pub mod theme;
 pub mod workspaces;
+pub mod workspaces_media;
 
 use aurex_commands::IpcServer;
 use aurex_core::{EntityUuid, FactionId, SpeciesId};
@@ -305,6 +306,7 @@ impl AurexEditorApp {
                 if self.state.viewport_maximized {
                     render_viewport_panel(
                         ui,
+                        &mut self.session,
                         &mut self.state,
                         self.viewport_texture,
                         &mut self.viewport_size_px,
@@ -348,9 +350,13 @@ impl TabViewer for AurexDockViewer<'_> {
     fn ui(&mut self, ui: &mut Ui, tab: &mut Self::Tab) {
         match tab {
             DockTab::WorldOutliner => panels::render_world_outliner(ui, self.session, self.state),
-            DockTab::Viewport3D => {
-                render_viewport_panel(ui, self.state, self.viewport_texture, self.viewport_size_px)
-            }
+            DockTab::Viewport3D => render_viewport_panel(
+                ui,
+                self.session,
+                self.state,
+                self.viewport_texture,
+                self.viewport_size_px,
+            ),
             DockTab::WorkspaceCanvas => {
                 workspaces::render_active_workspace(ui, self.session, self.state);
             }
@@ -362,6 +368,7 @@ impl TabViewer for AurexDockViewer<'_> {
 
 fn render_viewport_panel(
     ui: &mut Ui,
+    session: &mut EngineSession,
     state: &mut EditorUiState,
     viewport_texture: Option<TextureId>,
     viewport_size_px: &mut [u32; 2],
@@ -373,24 +380,131 @@ fn render_viewport_panel(
     let h = (avail.y.max(96.0) as u32).clamp(96, 1440);
     *viewport_size_px = [w, h];
 
-    if let Some(tex_id) = viewport_texture {
+    let resp = if let Some(tex_id) = viewport_texture {
         let img = egui::Image::new(egui::load::SizedTexture::new(
             tex_id,
             egui::vec2(avail.x.max(64.0), avail.y.max(64.0)),
         ));
-        let resp = ui.add(img.sense(egui::Sense::drag()));
-        if resp.dragged() {
-            let d = resp.drag_delta();
-            state.viewport_camera.yaw_deg += d.x * 0.25;
-            state.viewport_camera.pitch_deg =
-                (state.viewport_camera.pitch_deg - d.y * 0.25).clamp(-89.0, 89.0);
-        }
+        ui.add(img.sense(egui::Sense::click_and_drag()))
     } else {
-        ui.centered_and_justified(|ui| {
-            ui.label(format!(
-                "3D Viewport ({w}x{h}) | {:?} | {:?} | Camera {:?}",
-                state.render_mode, state.gizmo_mode, state.camera_mode
-            ));
+        let (rect, resp) = ui.allocate_exact_size(
+            egui::vec2(avail.x.max(120.0), avail.y.max(120.0)),
+            egui::Sense::click_and_drag(),
+        );
+        ui.painter()
+            .rect_filled(rect, 4.0, egui::Color32::from_rgb(18, 22, 28));
+        ui.painter().text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            "3D PBR Viewport (Headless / Software Preview)",
+            egui::FontId::proportional(14.0),
+            egui::Color32::from_rgb(150, 175, 200),
+        );
+        resp
+    };
+
+    if resp.hovered() {
+        let scroll_y = ui.ctx().input(|i| i.smooth_scroll_delta.y);
+        if scroll_y.abs() > 0.01 {
+            let fwd = state.viewport_camera.forward();
+            let step = scroll_y * 0.05;
+            state.viewport_camera.position[0] += fwd.x * step;
+            state.viewport_camera.position[1] += fwd.y * step;
+            state.viewport_camera.position[2] += fwd.z * step;
+            state.viewport_camera.orbit_distance =
+                (state.viewport_camera.orbit_distance - step).clamp(1.0, 400.0);
+        }
+    }
+
+    if resp.dragged_by(egui::PointerButton::Secondary) {
+        let delta = resp.drag_delta();
+        state.viewport_camera.yaw_deg += delta.x * 0.25;
+        state.viewport_camera.pitch_deg =
+            (state.viewport_camera.pitch_deg - delta.y * 0.25).clamp(-89.0, 89.0);
+    } else if resp.dragged_by(egui::PointerButton::Middle) {
+        let delta = resp.drag_delta();
+        let right = state.viewport_camera.right();
+        let up = state.viewport_camera.up();
+        let scale = 0.02;
+        state.viewport_camera.position[0] -= right.x * delta.x * scale - up.x * delta.y * scale;
+        state.viewport_camera.position[1] -= right.y * delta.x * scale - up.y * delta.y * scale;
+        state.viewport_camera.position[2] -= right.z * delta.x * scale - up.z * delta.y * scale;
+    }
+
+    if resp.hovered() {
+        ui.ctx().input(|i| {
+            let mut move_dir = glam::Vec3::ZERO;
+            let fwd = state.viewport_camera.forward();
+            let right = state.viewport_camera.right();
+            if i.key_down(egui::Key::W) {
+                move_dir += fwd;
+            }
+            if i.key_down(egui::Key::S) {
+                move_dir -= fwd;
+            }
+            if i.key_down(egui::Key::D) {
+                move_dir += right;
+            }
+            if i.key_down(egui::Key::A) {
+                move_dir -= right;
+            }
+            if move_dir.length_squared() > 1e-5 {
+                let speed = 0.35;
+                let step = move_dir.normalize() * speed;
+                state.viewport_camera.position[0] += step.x;
+                state.viewport_camera.position[1] += step.y;
+                state.viewport_camera.position[2] += step.z;
+            }
         });
+    }
+
+    if resp.clicked_by(egui::PointerButton::Primary)
+        && let Some(pointer) = resp.interact_pointer_pos()
+    {
+        let rect = resp.rect;
+        if rect.width() > 1.0 && rect.height() > 1.0 {
+            let nx = ((pointer.x - rect.left()) / rect.width()) * 2.0 - 1.0;
+            let ny = 1.0 - ((pointer.y - rect.top()) / rect.height()) * 2.0;
+            let aspect = rect.width() / rect.height();
+            let (ray_o, ray_d) = state.viewport_camera.screen_ray(nx, ny, aspect);
+            let entities: Vec<(EntityUuid, String, Transform3D)> = session
+                .context
+                .ecs_world
+                .world
+                .iter_entities()
+                .filter_map(|e| {
+                    let meta = e.get::<aurex_ecs::EntityMeta>()?;
+                    let tr = e.get::<Transform3D>()?;
+                    Some((meta.uuid, meta.name.clone(), *tr))
+                })
+                .collect();
+            let mut best: Option<(f32, EntityUuid)> = None;
+            for (uuid, _name, tr) in entities {
+                let half = [
+                    (tr.scale[0].abs() * 0.5).max(0.4),
+                    (tr.scale[1].abs() * 0.5).max(0.4),
+                    (tr.scale[2].abs() * 0.5).max(0.4),
+                ];
+                let min = [
+                    tr.position[0] - half[0],
+                    tr.position[1] - half[1],
+                    tr.position[2] - half[2],
+                ];
+                let max = [
+                    tr.position[0] + half[0],
+                    tr.position[1] + half[1],
+                    tr.position[2] + half[2],
+                ];
+                if let Some(t) = aurex_rendering::ray_aabb_intersect(ray_o, ray_d, min, max)
+                    && best.is_none_or(|(best_t, _)| t < best_t)
+                {
+                    best = Some((t, uuid));
+                }
+            }
+            if let Some((_, picked)) = best {
+                state.outliner_selected = Some(picked);
+                state.status_banner = format!("Picked entity {picked}");
+            }
+        }
     }
 }

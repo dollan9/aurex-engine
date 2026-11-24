@@ -10,6 +10,8 @@ workspace = true
 [dependencies]
 aurex-core = { workspace = true }
 aurex-ecs = { workspace = true }
+aurex-animation = { workspace = true }
+aurex-audio = { workspace = true }
 aurex-project = { workspace = true }
 aurex-assets = { workspace = true }
 aurex-scene = { workspace = true }

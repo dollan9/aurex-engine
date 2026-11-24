@@ -1,14 +1,19 @@
 #![forbid(unsafe_code)]
 
 use crate::theme::{AurexPalette, EditorThemeMode};
+use aurex_animation::{BlendNode1D, BlendTree1D, CharacterTemplate, EquipmentSocket, Skeleton};
+use aurex_audio::AudioMixerState;
 use aurex_core::{EngineSettings, EntityUuid, FeatureStatus, RenderingProfile};
-use aurex_gameplay::GameplayModuleId;
+use aurex_gameplay::{GameplayModuleId, RuntimeUiCanvas, RuntimeUiWidget, RuntimeUiWidgetKind};
 use aurex_project::{ModuleSelection, NetworkMode, ProjectTemplateKind, TargetPlatform};
-use aurex_rendering::{CameraMode, GizmoMode, MaterialGraph, RenderMode, ViewportCamera};
+use aurex_rendering::{
+    CameraMode, GizmoMode, MaterialGraph, ParticleEmitterConfig, ParticleSystemRuntime, RenderMode,
+    ViewportCamera,
+};
 use aurex_scripting::ScriptDiagnostic;
 use egui_dock::DockState;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 /// All 26 mandatory Editor Workspaces.
@@ -109,34 +114,8 @@ impl WorkspaceKind {
 
     #[must_use]
     pub fn backend_status(&self) -> FeatureStatus {
-        match self {
-            Self::Project
-            | Self::World
-            | Self::Assets
-            | Self::Terrain
-            | Self::NpcEngine
-            | Self::BrainEditor
-            | Self::Creatures
-            | Self::Factions
-            | Self::WorldGenerator
-            | Self::Simulation
-            | Self::WorldObserver
-            | Self::Gameplay
-            | Self::VisualScripting
-            | Self::AiAgents
-            | Self::Profiler
-            | Self::Debugger
-            | Self::Plugins
-            | Self::Build
-            | Self::Settings
-            | Self::ScriptEditor => FeatureStatus::Implemented,
-            Self::Materials
-            | Self::Animation
-            | Self::Characters
-            | Self::UiDesigner
-            | Self::Audio
-            | Self::Effects => FeatureStatus::InDevelopment,
-        }
+        let _ = self;
+        FeatureStatus::Implemented
     }
 
     #[must_use]
@@ -531,10 +510,64 @@ pub struct EditorUiState {
     pub new_faction_name: String,
     pub import_asset_path: String,
     pub selected_npc_inspect: Option<EntityUuid>,
+    pub delete_confirm_path: Option<PathBuf>,
+    pub anim_skeleton: Skeleton,
+    pub anim_blend_speed: f32,
+    pub anim_blend_tree: BlendTree1D,
+    pub anim_ik_target: [f32; 3],
+    pub char_template: CharacterTemplate,
+    pub char_validation_msg: String,
+    pub ui_canvas: RuntimeUiCanvas,
+    pub ui_new_widget_id: String,
+    pub ui_new_widget_kind: usize,
+    pub audio_mixer: AudioMixerState,
+    pub audio_emitter_pos: [f32; 3],
+    pub audio_emitter_max_dist: f32,
+    pub audio_emitter_occluded: bool,
+    pub vfx_runtime: ParticleSystemRuntime,
 }
 
 impl Default for EditorUiState {
     fn default() -> Self {
+        let anim_skeleton = Skeleton::humanoid_default();
+        let anim_blend_tree = BlendTree1D {
+            name: "Locomotion".into(),
+            entries: vec![
+                BlendNode1D {
+                    threshold: 0.0,
+                    clip_name: "Idle".into(),
+                },
+                BlendNode1D {
+                    threshold: 2.2,
+                    clip_name: "Walk".into(),
+                },
+                BlendNode1D {
+                    threshold: 6.0,
+                    clip_name: "Run".into(),
+                },
+            ],
+        };
+        let char_template = CharacterTemplate {
+            name: "BaseCharacter".into(),
+            height_m: 1.78,
+            body_variation: 0.5,
+            clothing_slots: BTreeMap::new(),
+            hair_asset: None,
+            sockets: vec![EquipmentSocket {
+                name: "headgear".into(),
+                bone_name: "head".into(),
+                offset: [0.0, 0.1, 0.0],
+            }],
+            movement_speed_walk: 2.2,
+            movement_speed_run: 6.0,
+        };
+        let mut ui_canvas = RuntimeUiCanvas::new("MainHUD", "en");
+        let _ = ui_canvas.add_widget(
+            None,
+            RuntimeUiWidget::new("health_bar", RuntimeUiWidgetKind::ProgressBar),
+        );
+        ui_canvas.compute_layout(1280.0, 720.0);
+
         Self {
             show_project_manager: true,
             pm_section: ProjectManagerSection::RecentProjects,
@@ -583,6 +616,24 @@ impl Default for EditorUiState {
             new_faction_name: "Settlers".to_string(),
             import_asset_path: String::new(),
             selected_npc_inspect: None,
+            delete_confirm_path: None,
+            anim_skeleton,
+            anim_blend_speed: 1.8,
+            anim_blend_tree,
+            anim_ik_target: [0.0, -0.75, 0.2],
+            char_template,
+            char_validation_msg: "Valid rig".to_string(),
+            ui_canvas,
+            ui_new_widget_id: "ammo_counter".to_string(),
+            ui_new_widget_kind: 1,
+            audio_mixer: AudioMixerState::default(),
+            audio_emitter_pos: [3.0, 1.0, 0.0],
+            audio_emitter_max_dist: 32.0,
+            audio_emitter_occluded: false,
+            vfx_runtime: ParticleSystemRuntime::new(
+                ParticleEmitterConfig::default(),
+                [0.0, 0.0, 0.0],
+            ),
         }
     }
 }

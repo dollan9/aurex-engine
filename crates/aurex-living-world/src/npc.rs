@@ -589,6 +589,18 @@ impl RelationshipGraph {
     }
 }
 
+/// Relational deed affecting trust, friendship, loyalty, and companion recruitment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrustDeedKind {
+    Rescued,
+    Fed,
+    Healed,
+    GiftedItem,
+    DefendedInCombat,
+    Betrayed,
+}
+
 /// Complete 34-field Inspector-visible persistent NPC state record.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NpcRecord {
@@ -626,6 +638,27 @@ pub struct NpcRecord {
     pub brain_graph_id: String,
     pub current_activity: String,
     pub last_decision: Option<DecisionTrace>,
+    #[serde(default)]
+    pub recruited_companion_of: Option<EntityUuid>,
+    #[serde(default)]
+    pub partner: Option<EntityUuid>,
+    #[serde(default)]
+    pub parents: Vec<EntityUuid>,
+    #[serde(default)]
+    pub children: Vec<EntityUuid>,
+}
+
+impl NpcRecord {
+    #[must_use]
+    pub fn default_placeholder(id: EntityUuid) -> Self {
+        make_npc_from_entity(
+            id,
+            "Placeholder",
+            SpeciesId::new("human"),
+            [0.0, 0.0, 0.0],
+            &NpcTemplate::default(),
+        )
+    }
 }
 
 /// Data-driven NPC archetype template for spawning or randomizing any species/role.
@@ -744,6 +777,10 @@ pub fn make_npc_from_entity(
         brain_graph_id: template.brain_graph_id.clone(),
         current_activity: "idle".to_string(),
         last_decision: None,
+        recruited_companion_of: None,
+        partner: None,
+        parents: Vec::new(),
+        children: Vec::new(),
     }
 }
 

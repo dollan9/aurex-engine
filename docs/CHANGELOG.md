@@ -1,5 +1,13 @@
 # Aurex Engine - Changelog
 
+## [0.2.0] - 2026-11-25
+### Added & Changed
+- **100% Command & UI Parity**: Completed all 60 registered `CommandEngine` commands (removing every `UnsupportedOperation` stub across `asset.optimize`, `entity.duplicate`, `entity.reparent`, `entity.remove_component`, `prefab.create`, `prefab.instantiate`, `project.delete`, `project.validate`, `brain.connect_nodes`, `brain.inspect`, `save.snapshot`, `save.restore`).
+- **26 Functional Editor Workspaces**: Upgraded `Materials`, `Animation`, `Characters`, `UiDesigner`, `Audio`, and `Effects` with interactive controls backed by live engine crates (`aurex-animation`, `aurex-audio`, `aurex-rendering`, `aurex-gameplay`), wired `WorldObserver` to live `headless_mode`/caravans/events, wired Inspector Duplicate/Prefab/grid-snap/full property editors, added Project Manager Validate/Delete, and added 3D viewport zoom/pan/WASD/ray-AABB picking.
+- **Performance Optimization**: Added GPU `VertexStepMode::Instance` instanced batching in `aurex-rendering` + `shaders/pbr.wgsl`, LOD-staggered cadence (`1/4/16`) + deterministic `rayon` evaluation + streaming `state_hash()` in `aurex-living-world` (6.2x to 34.1x faster steps, 6 MB RSS at 50k SimLod2 NPCs), and transactional `upsert_entities_batch` SQLite+Zstd persistence (`4.55x` faster batch write).
+- **Future-Genre Expansion**: Added Universal Blueprints 2.0 (`ForLoop`, `DoOnce`, math/vec3/collections, resource/damage/teleport/sound/particle/message nodes), `ResourcePoolSet` + `AbilitySystem`, `SpatialZoneSystem` (`ZeroG`, `Directional`, `RadialPlanet`, `PortalLink`), `Spline3D`/`SplineSystem`, `DungeonGenerator`, `AtmosphereSystem`, and Living World depth (trust companion recruitment, partnerships/offspring/aging, faction leader succession, trade caravans, dormant sleeper awakening).
+- Added Acceptance Tests `I` and `J` plus clean verification across all 21 crates and 4 binaries.
+
 ## [0.1.0] - 2026-11-24
 ### Added
 - Initial architecture, workspace Cargo configuration, JSON schemas (`schemas/*.schema.json`), and shared core contracts (`aurex-core`, `aurex-ecs`, `aurex-project`, `aurex-sdk`).

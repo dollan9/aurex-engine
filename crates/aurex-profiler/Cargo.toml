@@ -12,4 +12,3 @@ aurex-core = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sysinfo = { workspace = true }
-tracing = { workspace = true }

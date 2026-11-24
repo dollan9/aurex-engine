@@ -85,12 +85,57 @@
           { "rule_id": "S-09", "status": "PASS", "evidence": "Immutable audit_log records agent_id, command_id, dry_run, success state, and error context." },
           { "rule_id": "S-10", "status": "N/A", "reason": "HTTP CSP headers do not apply because Electron/web frontend is explicitly forbidden and unused.", "evidence": "N/A - pure native winit + wgpu + egui application." }
         ]
+      },
+      {
+        "iteration": 2,
+        "summary": "v0.2.0 upgrade verification: full workspace fmt/clippy (-D warnings), all unit suites, Acceptance Tests A-J (60 commands, all 26 implemented workspaces, Blueprints 2.0, future-genre systems, Living World depth, GPU instancing), release benchmarks (6.2x-34.1x faster Living World step, 4.55x faster SQLite batch save), and visual screenshot audit passed cleanly.",
+        "results": [
+          { "rule_id": "R-01", "status": "PASS", "evidence": "Rust-only workspace builds and runs all 21 crates and 4 binaries; no non-Rust runtime tooling." },
+          { "rule_id": "R-02", "status": "PASS", "evidence": "cargo clippy --workspace --all-targets -- -D warnings passes with #![forbid(unsafe_code)] and denied unwrap/expect/panic." },
+          { "rule_id": "R-03", "status": "PASS", "evidence": "All 60 commands and EngineError/Result paths map cleanly without UnsupportedOperation stubs." },
+          { "rule_id": "R-04", "status": "PASS", "evidence": "Unified Cargo workspace with clean dependency layering verified via cargo tree." },
+          { "rule_id": "R-05", "status": "PASS", "evidence": "Zero game-specific or zombie logic in core/runtime crates verified across ResourcePoolSet, AbilitySystem, SpatialZoneSystem, Spline3D, DungeonGenerator, AtmosphereSystem." },
+          { "rule_id": "R-06", "status": "PASS", "evidence": "Single-authority EntityUuid transfer verified by core_tests and acceptance_e mid-raid promotion." },
+          { "rule_id": "R-07", "status": "PASS", "evidence": "Deterministic seed execution across 7 simulated days and rayon/LOD cadence verified bit-identical in acceptance_d." },
+          { "rule_id": "R-08", "status": "PASS", "evidence": "SQLite WAL + Zstd SaveEngine SHA-256 and transactional upsert_entities_batch verified in persistence_tests and acceptance_e/i." },
+          { "rule_id": "R-09", "status": "PASS", "evidence": "AssetDatabase SHA-256 deduplication and AssetStreamingCache LRU budget eviction verified in acceptance_h." },
+          { "rule_id": "R-10", "status": "PASS", "evidence": "All crates enforce cargo fmt --all -- --check." },
+          { "rule_id": "R-11", "status": "PASS", "evidence": "16 GB RAM safety enforced via .cargo/config.toml jobs=3 + mold + flock /tmp/aurex-cargo.lock." },
+          { "rule_id": "R-12", "status": "PASS", "evidence": "cargo tree -p aurex-runtime verified zero dependencies on aurex-editor, aurex-mcp, aurex-cli, egui, or drack." },
+          { "rule_id": "R-13", "status": "PASS", "evidence": "Real hardware measurements captured from target/release/aurex benchmark --all on RTX 3080 host." },
+          { "rule_id": "R-14", "status": "PASS", "evidence": "All documentation files + CHANGELOG.md updated cleanly in English." },
+          { "rule_id": "R-15", "status": "PASS", "evidence": "Vendor-neutral AI naming and English-only text confirmed via repo-wide ripgrep scan." },
+          { "rule_id": "R-16", "status": "PASS", "evidence": "Zero em dashes across workspace code, UI, and documentation verified via ripgrep." },
+          { "rule_id": "R-17", "status": "PASS", "evidence": "All unit tests, editor_ui_tests, and Acceptance Tests A-J ran cleanly after final edits." },
+          { "rule_id": "D-01", "status": "PASS", "evidence": "Native winit + wgpu + egui desktop editor rendered and verified via headless_screenshot." },
+          { "rule_id": "D-06", "status": "PASS", "evidence": "Consistent Industrial Dark & Studio Light palette tokens in crates/aurex-editor-ui/src/theme.rs." },
+          { "rule_id": "D-07", "status": "PASS", "evidence": "Dockable Project Manager, World Outliner, interactive 3D Viewport picking/nav, Inspector, Bottom Deck, and all 26 Workspaces verified in screenshots." },
+          { "rule_id": "D-09", "status": "PASS", "evidence": "Wrapped toolbars across Visual Scripting and UI Designer eliminate edge clipping at 1280x720." },
+          { "rule_id": "D-10", "status": "PASS", "evidence": "Contrast, gizmo visibility, and active node/radar legibility verified visually across v0.2.0 PNG screenshots." },
+          { "rule_id": "D-12", "status": "PASS", "evidence": "Zero placeholder or mocked FPS metrics or SimDummyExt stubs; telemetry reads live stats and simulation.headless_mode." },
+          { "rule_id": "D-20", "status": "PASS", "evidence": "No horizontal text clipping observed on re-rendered 1280x720 UI screenshots." },
+          { "rule_id": "D-22", "status": "PASS", "evidence": "All 26 workspaces are implemented cleanly with live engine crate backends and [IMPLEMENTED] status badges." },
+          { "rule_id": "D-24", "status": "PASS", "evidence": "Command Palette (Ctrl+P), workspace switcher, and focus_workspace tab routing verified." },
+          { "rule_id": "D-25", "status": "PASS", "evidence": "3D PBR viewport uses VertexStepMode::Instance GPU batching and supports zoom/pan/WASD/ray-AABB picking." },
+          { "rule_id": "D-27", "status": "PASS", "evidence": "Visual Scripting 2.0, World Observer, Materials, Characters, Animation, Audio, Effects, and UI Designer screenshots inspected." },
+          { "rule_id": "D-30", "status": "PASS", "evidence": "All v0.2.0 rendered PNG screenshots inspected directly via read_file." },
+          { "rule_id": "D-39", "status": "PASS", "evidence": "Native Linux desktop entry, SVG icon, and CLI/MCP/Runtime/Editor release binaries installed to ~/.local/bin and smoke-tested." },
+          { "rule_id": "S-01", "status": "PASS", "evidence": "All IPC binds strictly to 127.0.0.1 loopback with per-session UUID auth token in ~/.local/state/aurex-engine/ipc.json." },
+          { "rule_id": "S-02", "status": "PASS", "evidence": "SQLite queries use parameterized bindings via rusqlite; JSON-RPC validates tool schemas and permissions." },
+          { "rule_id": "S-03", "status": "PASS", "evidence": "Path canonicalization and directory traversal checks enforced on scripts, project deletion, and project files." },
+          { "rule_id": "S-04", "status": "PASS", "evidence": "Fuel step budget (max_steps_per_exec) prevents infinite Blueprint 2.0 ForLoop/execution loops." },
+          { "rule_id": "S-05", "status": "PASS", "evidence": "No hardcoded secrets; ephemeral session IPC tokens cleaned up cleanly on IpcServer Drop." },
+          { "rule_id": "S-06", "status": "N/A", "reason": "Web browser CSRF/CORS rules do not apply to native Rust desktop binary + localhost authenticated TCP IPC.", "evidence": "N/A - native desktop binary with stdio MCP and tokenized 127.0.0.1 IPC." },
+          { "rule_id": "S-08", "status": "PASS", "evidence": "CommandPermission scopes enforced cleanly before dry-run or command execution in CommandEngine." },
+          { "rule_id": "S-09", "status": "PASS", "evidence": "Immutable audit_log records agent_id, command_id, dry_run, success state, and error context." },
+          { "rule_id": "S-10", "status": "N/A", "reason": "HTTP CSP headers do not apply because Electron/web frontend is explicitly forbidden and unused.", "evidence": "N/A - pure native winit + wgpu + egui application." }
+        ]
       }
     ],
     "unresolved_blockers": []
   },
   "completion": {
     "claim_ready": true,
-    "summary": "Aurex Engine v0.1.0 implemented across 21 crates and 4 native binaries, verified cleanly with strict clippy, full workspace & Acceptance Tests A-H, RTX 3080 visual screenshot inspection, measured hardware benchmarks, 18 documentation files, Drack sync, and local desktop installation."
+    "summary": "Aurex Engine v0.2.0 implemented across 21 crates and 4 native binaries with 60 commands, 26 implemented UI workspaces, GPU instancing, LOD+Rayon Living World scaling, batched SQLite persistence, Universal Blueprints 2.0, future-genre gameplay/world systems, Acceptance Tests A-J, hardware benchmarks, visual screenshot audit, updated documentation, Drack sync, and local binary installation."
   }
 }

@@ -1,8 +1,10 @@
 #![forbid(unsafe_code)]
 
 use crate::brain::{BrainContext, BrainEvaluator, BrainGraph, CustomBrainRegistry};
-use crate::factions::{ActiveRaidState, FactionRecord, OffscreenRaidEngine, SettlementRecord};
-use crate::npc::NpcRecord;
+use crate::factions::{
+    ActiveRaidState, FactionRecord, OffscreenRaidEngine, SettlementRecord, TradeCaravan,
+};
+use crate::npc::{NpcRecord, TrustDeedKind, make_npc_from_entity};
 use crate::perception::{
     EmergentWorldRules, EnvironmentFactors, PerceivedTarget, PerceptionEngine, SoundEmission,
     TrailSignal,
@@ -10,12 +12,14 @@ use crate::perception::{
 use crate::population::{PopulationGroup, SpeciesDefinition};
 use crate::spatial::SpatialHashGrid;
 use aurex_core::{
-    AuthorityState, ChunkCoord, DeterministicRng, EngineResult, EntityUuid, FactionId,
+    AuthorityState, ChunkCoord, DeterministicRng, EngineError, EngineResult, EntityUuid, FactionId,
     LodHysteresisConfig, SimulationClock, SimulationLod, SpeciesId, StructuralPartId,
 };
 use aurex_ecs::{AurexWorld, PropertyValue, Transform3D};
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::io::Write;
 
 /// Structured event recorded in `LivingWorldSimulation::event_history`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -71,6 +75,33 @@ pub enum WorldSimEvent {
         npc_id: EntityUuid,
         transformed_to: Option<SpeciesId>,
     },
+    CompanionRecruited {
+        sim_tick: u64,
+        npc_id: EntityUuid,
+        leader_id: EntityUuid,
+    },
+    OffspringBorn {
+        sim_tick: u64,
+        child_id: EntityUuid,
+        parents: Vec<EntityUuid>,
+    },
+    FactionLeaderSucceeded {
+        sim_tick: u64,
+        faction_id: FactionId,
+        new_leader: Option<EntityUuid>,
+        splintered: bool,
+    },
+    CaravanWipedOut {
+        sim_tick: u64,
+        caravan_id: EntityUuid,
+        faction_id: FactionId,
+    },
+    DormantOccupantsAwakened {
+        sim_tick: u64,
+        settlement_id: EntityUuid,
+        building_id: EntityUuid,
+        awakened_ids: Vec<EntityUuid>,
+    },
 }
 
 #[derive(Serialize)]
@@ -85,6 +116,7 @@ struct DeterministicHashView<'a> {
     species_defs: &'a BTreeMap<SpeciesId, SpeciesDefinition>,
     population_groups: &'a BTreeMap<EntityUuid, PopulationGroup>,
     active_raids: &'a BTreeMap<EntityUuid, ActiveRaidState>,
+    caravans: &'a BTreeMap<EntityUuid, TradeCaravan>,
     event_history: &'a [WorldSimEvent],
 }
 
@@ -104,6 +136,8 @@ pub struct LivingWorldSimulation {
     pub species_defs: BTreeMap<SpeciesId, SpeciesDefinition>,
     pub population_groups: BTreeMap<EntityUuid, PopulationGroup>,
     pub active_raids: BTreeMap<EntityUuid, ActiveRaidState>,
+    #[serde(default)]
+    pub caravans: BTreeMap<EntityUuid, TradeCaravan>,
     pub brain_graphs: BTreeMap<String, BrainGraph>,
     pub perception_engine: PerceptionEngine,
     pub raid_engine: OffscreenRaidEngine,
@@ -111,8 +145,14 @@ pub struct LivingWorldSimulation {
     pub pending_sounds: Vec<SoundEmission>,
     pub active_trails: Vec<TrailSignal>,
     pub event_history: Vec<WorldSimEvent>,
+    #[serde(default = "default_enable_lod_cadence")]
+    pub enable_lod_cadence: bool,
     #[serde(skip)]
     pub custom_brain_registry: CustomBrainRegistry,
+}
+
+fn default_enable_lod_cadence() -> bool {
+    true
 }
 
 impl LivingWorldSimulation {
@@ -141,6 +181,7 @@ impl LivingWorldSimulation {
             species_defs,
             population_groups: BTreeMap::new(),
             active_raids: BTreeMap::new(),
+            caravans: BTreeMap::new(),
             brain_graphs,
             perception_engine: PerceptionEngine::default(),
             raid_engine: OffscreenRaidEngine,
@@ -148,6 +189,7 @@ impl LivingWorldSimulation {
             pending_sounds: Vec::new(),
             active_trails: Vec::new(),
             event_history: Vec::new(),
+            enable_lod_cadence: true,
             custom_brain_registry: CustomBrainRegistry::new(),
         }
     }
@@ -216,14 +258,12 @@ impl LivingWorldSimulation {
         let hour = self.clock.hour_of_day();
         let is_night = !(6.0..20.0).contains(&hour);
 
-        // 1. Update individual needs, memories, movement, and spatial grid.
-        let npc_ids: Vec<EntityUuid> = self.npcs.keys().copied().collect();
-        for &id in &npc_ids {
-            let Some(npc) = self.npcs.get_mut(&id) else {
-                continue;
-            };
+        // 1. Update individual needs, memories, movement, and spatial grid only if moved.
+        let mut npc_ids: Vec<EntityUuid> = Vec::with_capacity(self.npcs.len());
+        let mut moved_updates: Vec<(EntityUuid, [f32; 3])> = Vec::new();
+        for (&id, npc) in &mut self.npcs {
+            npc_ids.push(id);
             if !npc.alive {
-                self.spatial.remove(id);
                 continue;
             }
             npc.needs.apply_decay(dt_hours);
@@ -260,8 +300,11 @@ impl LivingWorldSimulation {
                         tag: format!("tracks:{}", npc.species),
                     });
                 }
+                moved_updates.push((id, npc.position));
             }
-            self.spatial.upsert(id, npc.position);
+        }
+        for (id, pos) in moved_updates {
+            self.spatial.upsert(id, pos);
         }
 
         // 2. Collect settlement building targets (concealed sites) without exposing them globally.
@@ -282,227 +325,129 @@ impl LivingWorldSimulation {
             }
         }
 
-        // 3. Spatial-grid-accelerated perception, rumor sharing, and offline BrainEvaluator.
+        // 3. Spatial-grid-accelerated parallel perception & offline BrainEvaluator with LOD cadence.
         let evaluator = BrainEvaluator;
         let default_graph = BrainGraph::default_autonomous("default_autonomous");
+        let step_base_seed = self.rng.next_u64();
+        let force_every_tick = !self.enable_lod_cadence
+            || !self.pending_sounds.is_empty()
+            || !concealed_buildings.is_empty()
+            || !self.active_raids.is_empty();
 
-        for &id in &npc_ids {
-            let Some(npc_snapshot) = self.npcs.get(&id).cloned() else {
-                continue;
-            };
-            if !npc_snapshot.alive || npc_snapshot.authority.lod == SimulationLod::Lod3GroupPool {
-                continue;
-            }
-
-            let sense_radius = npc_snapshot
-                .perception_vision_m
-                .max(npc_snapshot.perception_hearing_m)
-                .max(10.0);
-            let neighbors = self
-                .spatial
-                .query_radius(npc_snapshot.position, sense_radius);
-
-            let mut targets = Vec::new();
-            let mut nearby_ally_count = 0usize;
-            let mut nearby_hostile: Option<EntityUuid> = None;
-            let mut nearby_threat_level = 0.0_f32;
-            let mut social_candidates: Vec<EntityUuid> = Vec::new();
-
-            for (other_id, dist) in &neighbors {
-                if *other_id == id {
-                    continue;
+        let think_ids: Vec<EntityUuid> = npc_ids
+            .iter()
+            .copied()
+            .filter(|id| {
+                let Some(npc) = self.npcs.get(id) else {
+                    return false;
+                };
+                if !npc.alive || npc.authority.lod == SimulationLod::Lod3GroupPool {
+                    return false;
                 }
-                if let Some(other) = self.npcs.get(other_id) {
-                    if !other.alive {
-                        continue;
+                if force_every_tick
+                    || npc.authority.lod == SimulationLod::Lod0Full3D
+                    || npc.last_decision.is_none()
+                {
+                    return true;
+                }
+                let bucket = (id.0.as_u128() as u64) & 15;
+                match npc.authority.lod {
+                    SimulationLod::Lod0Full3D => true,
+                    SimulationLod::Lod1Reduced => sim_tick.wrapping_add(bucket).is_multiple_of(4),
+                    SimulationLod::Lod2AbstractData => {
+                        sim_tick.wrapping_add(bucket).is_multiple_of(16)
                     }
-                    targets.push(PerceivedTarget {
-                        id: other.id,
-                        position: other.position,
-                        is_concealed_base: false,
-                        stealth_factor: other.stealth_factor,
-                        noise_db: if other.destination.is_some() {
-                            42.0
-                        } else {
-                            20.0
-                        },
-                        occluded_by_terrain_or_walls: false,
-                        faction: other.faction,
-                    });
-
-                    let is_hostile = match (npc_snapshot.faction, other.faction) {
-                        (Some(f1), Some(f2)) if f1 != f2 => self
-                            .factions
-                            .get(&f1)
-                            .and_then(|f| f.diplomacy.get(&f2))
-                            .is_some_and(|d| d.at_war),
-                        _ => false,
-                    };
-
-                    if is_hostile {
-                        if nearby_hostile.is_none() {
-                            nearby_hostile = Some(other.id);
-                        }
-                        let prox = (1.0 - (*dist / sense_radius).clamp(0.0, 1.0)) * 0.8 + 0.2;
-                        nearby_threat_level = nearby_threat_level.max(prox);
-                    } else if npc_snapshot.faction.is_some()
-                        && npc_snapshot.faction == other.faction
-                    {
-                        nearby_ally_count += 1;
-                        if *dist <= 10.0 {
-                            social_candidates.push(other.id);
-                        }
-                    }
+                    SimulationLod::Lod3GroupPool => false,
                 }
-            }
+            })
+            .collect();
 
-            for cb in &concealed_buildings {
-                let dx = cb.position[0] - npc_snapshot.position[0];
-                let dy = cb.position[1] - npc_snapshot.position[1];
-                let dz = cb.position[2] - npc_snapshot.position[2];
-                if dx * dx + dy * dy + dz * dz <= sense_radius * sense_radius {
-                    targets.push(cb.clone());
-                }
-            }
+        let eval_ctx = NpcStepEvalCtx {
+            sim_tick,
+            dt_hours,
+            is_night,
+            step_base_seed,
+            npcs: &self.npcs,
+            spatial: &self.spatial,
+            factions: &self.factions,
+            species_defs: &self.species_defs,
+            brain_graphs: &self.brain_graphs,
+            default_graph: &default_graph,
+            evaluator: &evaluator,
+            perception_engine: &self.perception_engine,
+            pending_sounds: &self.pending_sounds,
+            active_trails: &self.active_trails,
+            concealed_buildings: &concealed_buildings,
+            environment: &self.environment,
+            rules: &self.rules,
+            custom_brain_registry: &self.custom_brain_registry,
+        };
 
-            let mut updated_npc = npc_snapshot;
-            let perception_outcome = self.perception_engine.evaluate_perception(
-                &mut updated_npc,
-                &targets,
-                &self.pending_sounds,
-                &self.active_trails,
-                &self.environment,
-                &self.rules,
-                sim_tick,
-            );
-            for base_id in perception_outcome.newly_discovered_bases {
+        let eval_results: Vec<NpcStepDelta> = if think_ids.len() >= 64 {
+            think_ids
+                .par_iter()
+                .map_init(
+                    || Vec::<(EntityUuid, f32)>::with_capacity(16),
+                    |neighbors_buf, &id| evaluate_npc_parallel(id, &eval_ctx, neighbors_buf),
+                )
+                .collect()
+        } else {
+            let mut neighbors_buf = Vec::<(EntityUuid, f32)>::with_capacity(16);
+            think_ids
+                .iter()
+                .map(|&id| evaluate_npc_parallel(id, &eval_ctx, &mut neighbors_buf))
+                .collect()
+        };
+
+        for res in eval_results {
+            for base_id in res.newly_discovered_bases {
                 self.event_history.push(WorldSimEvent::BaseDiscovered {
                     sim_tick,
-                    discoverer: id,
+                    discoverer: res.id,
                     base_id,
                 });
             }
-
-            // Emergent betrayal evaluation against faction leader if neglected/starved.
-            let mut betrayal_risk = 0.0_f32;
-            if let Some(f_id) = updated_npc.faction
-                && let Some(leader_id) = self.factions.get(&f_id).and_then(|f| f.leader)
-                && leader_id != id
-            {
-                betrayal_risk = updated_npc.relationships.evaluate_betrayal_risk(
-                    leader_id,
-                    &updated_npc.personality,
-                    &updated_npc.needs,
-                );
+            if let Some(betrayed_faction) = res.betrayed_faction {
+                if let Some(f) = self.factions.get_mut(&betrayed_faction) {
+                    f.remove_member(res.id);
+                }
+                self.event_history.push(WorldSimEvent::BetrayalTriggered {
+                    sim_tick,
+                    npc_id: res.id,
+                    former_faction: betrayed_faction,
+                    risk: res.betrayal_risk,
+                });
             }
-
-            let species_def = self.species_defs.get(&updated_npc.species);
-            let brain_ctx = BrainContext {
-                sim_tick,
-                nearby_threat_level,
-                nearby_ally_count,
-                nearby_hostile,
-                nearby_food_available: updated_npc.inventory.get("rations").copied().unwrap_or(0)
-                    > 0,
-                nearby_water_available: updated_npc.inventory.get("water").copied().unwrap_or(0)
-                    > 0,
-                nearby_trade_partner: !social_candidates.is_empty(),
-                is_night,
-                betrayal_risk,
-                species_pack_behavior: species_def.is_some_and(|s| s.pack_behavior),
-                species_nocturnal_boost: species_def.map_or(1.0, |s| s.nocturnal_boost),
-                species_can_use_tools: species_def.is_none_or(|s| s.can_use_tools),
+            let can_share_rumors =
+                self.rules.allow_rumor_sharing && res.updated_npc.current_activity == "communicate";
+            let partner_candidate = res.rumor_partner;
+            let mut speaker_snapshot = if can_share_rumors && partner_candidate.is_some() {
+                Some(res.updated_npc.clone())
+            } else {
+                None
             };
+            self.npcs.insert(res.id, res.updated_npc);
 
-            let graph = self
-                .brain_graphs
-                .get(&updated_npc.brain_graph_id)
-                .unwrap_or(&default_graph);
-            let trace = evaluator.evaluate(
-                graph,
-                &updated_npc,
-                &brain_ctx,
-                &mut self.rng,
-                Some(&self.custom_brain_registry),
-            );
-            updated_npc.current_activity = trace.chosen_action.clone();
-            updated_npc.last_decision = Some(trace.clone());
-
-            match trace.chosen_action.as_str() {
-                "eat" => {
-                    if let Some(qty) = updated_npc.inventory.get_mut("rations")
-                        && *qty > 0
-                    {
-                        *qty -= 1;
-                        updated_npc.needs.hunger =
-                            (updated_npc.needs.hunger + 0.45).clamp(0.0, 1.0);
-                    }
-                }
-                "drink" => {
-                    if let Some(qty) = updated_npc.inventory.get_mut("water")
-                        && *qty > 0
-                    {
-                        *qty -= 1;
-                        updated_npc.needs.thirst =
-                            (updated_npc.needs.thirst + 0.55).clamp(0.0, 1.0);
-                    }
-                }
-                "sleep" => {
-                    updated_npc.needs.fatigue =
-                        (updated_npc.needs.fatigue + 0.20 * dt_hours.max(0.25)).clamp(0.0, 1.0);
-                }
-                "wander" | "explore" => {
-                    if updated_npc.destination.is_none() {
-                        let ox = self.rng.range_f32(-24.0, 24.0);
-                        let oz = self.rng.range_f32(-24.0, 24.0);
-                        updated_npc.destination = Some([
-                            updated_npc.position[0] + ox,
-                            updated_npc.position[1],
-                            updated_npc.position[2] + oz,
-                        ]);
-                    }
-                }
-                "betray" => {
-                    if let Some(former_faction) = updated_npc.faction.take() {
-                        if let Some(f) = self.factions.get_mut(&former_faction) {
-                            f.remove_member(id);
-                        }
-                        self.event_history.push(WorldSimEvent::BetrayalTriggered {
-                            sim_tick,
-                            npc_id: id,
-                            former_faction,
-                            risk: betrayal_risk,
-                        });
-                    }
-                }
-                _ => {}
-            }
-
-            // Share rumors & knowledge deterministically with nearby allies.
-            if self.rules.allow_rumor_sharing
-                && updated_npc.current_activity == "communicate"
-                && let Some(&partner_id) = social_candidates.first()
+            if let (Some(speaker), Some(partner_id)) = (speaker_snapshot.take(), partner_candidate)
                 && let Some(partner) = self.npcs.get_mut(&partner_id)
             {
-                let shared_rumors = updated_npc.memory.share_rumor_with(
+                let shared_rumors = speaker.memory.share_rumor_with(
                     &mut partner.memory,
-                    updated_npc.personality.trust,
+                    speaker.personality.trust,
                     2,
                 );
-                let shared_knowledge = updated_npc
+                let shared_knowledge = speaker
                     .knowledge
                     .share_knowledge_with(&mut partner.knowledge, sim_tick);
                 if shared_rumors > 0 || shared_knowledge > 0 {
                     self.event_history.push(WorldSimEvent::RumorShared {
                         sim_tick,
-                        speaker: id,
+                        speaker: res.id,
                         listener: partner_id,
                         rumors_count: shared_rumors + shared_knowledge,
                     });
                 }
             }
-
-            self.npcs.insert(id, updated_npc);
         }
 
         // 4. Advance pooled migrating population groups and natural migration into buildings.
@@ -561,6 +506,60 @@ impl LivingWorldSimulation {
                     }
                 }
             }
+        }
+
+        // 6b. Step active trade caravans; wipe permanently if all traders die.
+        let caravan_ids: Vec<EntityUuid> = self.caravans.keys().copied().collect();
+        for caravan_id in caravan_ids {
+            let Some(mut caravan) = self.caravans.remove(&caravan_id) else {
+                continue;
+            };
+            if caravan.alive {
+                let any_trader_alive = caravan
+                    .trader_ids
+                    .iter()
+                    .any(|tid| self.npcs.get(tid).is_some_and(|n| n.alive));
+                if !any_trader_alive {
+                    caravan.alive = false;
+                    self.event_history.push(WorldSimEvent::CaravanWipedOut {
+                        sim_tick,
+                        caravan_id,
+                        faction_id: caravan.faction_id,
+                    });
+                } else {
+                    let origin = self
+                        .settlements
+                        .get(&caravan.origin_settlement)
+                        .map_or(caravan.position, |s| s.center);
+                    let dest = self
+                        .settlements
+                        .get(&caravan.destination_settlement)
+                        .map_or(caravan.position, |s| s.center);
+                    caravan.progress = (caravan.progress + dt_f32 * 0.005).min(1.0);
+                    caravan.position = [
+                        origin[0] + (dest[0] - origin[0]) * caravan.progress,
+                        origin[1] + (dest[1] - origin[1]) * caravan.progress,
+                        origin[2] + (dest[2] - origin[2]) * caravan.progress,
+                    ];
+                    if caravan.progress >= 1.0 {
+                        std::mem::swap(
+                            &mut caravan.origin_settlement,
+                            &mut caravan.destination_settlement,
+                        );
+                        caravan.progress = 0.0;
+                    }
+                    for &tid in &caravan.trader_ids {
+                        if let Some(npc) = self.npcs.get_mut(&tid)
+                            && npc.alive
+                        {
+                            npc.position = caravan.position;
+                            npc.current_activity = "caravan_trade".to_string();
+                            self.spatial.upsert(tid, npc.position);
+                        }
+                    }
+                }
+            }
+            self.caravans.insert(caravan_id, caravan);
         }
 
         // 7. Age and prune transient sounds and trails.
@@ -879,8 +878,8 @@ impl LivingWorldSimulation {
             .saturating_add(dormant_alive)
     }
 
-    /// Computes a deterministic 64-bit FNV-1a hash of the complete simulation state for
-    /// deterministic replay verification.
+    /// Computes a deterministic 64-bit FNV-1a hash of the complete simulation state via
+    /// zero-allocation streaming JSON serialization.
     #[must_use]
     pub fn state_hash(&self) -> u64 {
         let view = DeterministicHashView {
@@ -894,15 +893,627 @@ impl LivingWorldSimulation {
             species_defs: &self.species_defs,
             population_groups: &self.population_groups,
             active_raids: &self.active_raids,
+            caravans: &self.caravans,
             event_history: &self.event_history,
         };
-        let bytes = serde_json::to_vec(&view).unwrap_or_default();
-        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-        for byte in bytes {
+        let mut hasher = Fnv1aWriter(0xcbf2_9ce4_8422_2325);
+        let _ = serde_json::to_writer(&mut hasher, &view);
+        hasher.0
+    }
+
+    /// Records a relational trust/friendship deed toward `npc_id` and recruits companion when earned.
+    pub fn record_trust_interaction(
+        &mut self,
+        actor: EntityUuid,
+        npc_id: EntityUuid,
+        deed: TrustDeedKind,
+    ) -> bool {
+        let sim_tick = self.clock.tick;
+        let Some(npc) = self.npcs.get_mut(&npc_id) else {
+            return false;
+        };
+        if !npc.alive {
+            return false;
+        }
+        let rec = npc.relationships.get_or_insert_default(actor);
+        match deed {
+            TrustDeedKind::Rescued => {
+                rec.friendship += 0.30;
+                rec.trust += 0.35;
+                rec.loyalty += 0.30;
+                rec.hostility -= 0.30;
+                if !rec.shared_memories.contains(&"rescued".to_string()) {
+                    rec.shared_memories.push("rescued".to_string());
+                }
+            }
+            TrustDeedKind::Fed => {
+                rec.friendship += 0.18;
+                rec.trust += 0.20;
+                rec.loyalty += 0.15;
+                rec.hostility -= 0.10;
+                npc.needs.hunger = (npc.needs.hunger + 0.35).min(1.0);
+            }
+            TrustDeedKind::Healed => {
+                rec.friendship += 0.22;
+                rec.trust += 0.28;
+                rec.loyalty += 0.22;
+                rec.hostility -= 0.15;
+                npc.needs.health = (npc.needs.health + 0.35).min(1.0);
+                npc.health = (npc.health + npc.max_health * 0.25).min(npc.max_health);
+            }
+            TrustDeedKind::GiftedItem => {
+                rec.friendship += 0.15;
+                rec.trust += 0.15;
+                rec.loyalty += 0.10;
+                rec.hostility -= 0.10;
+            }
+            TrustDeedKind::DefendedInCombat => {
+                rec.friendship += 0.25;
+                rec.trust += 0.30;
+                rec.loyalty += 0.25;
+                rec.hostility -= 0.25;
+            }
+            TrustDeedKind::Betrayed => {
+                rec.friendship -= 0.50;
+                rec.trust -= 0.65;
+                rec.loyalty -= 0.60;
+                rec.hostility += 0.75;
+                if npc.recruited_companion_of == Some(actor) {
+                    npc.recruited_companion_of = None;
+                }
+            }
+        }
+        rec.clamp_all();
+        if rec.trust >= 0.80 && rec.loyalty >= 0.70 && npc.recruited_companion_of.is_none() {
+            npc.recruited_companion_of = Some(actor);
+            self.event_history.push(WorldSimEvent::CompanionRecruited {
+                sim_tick,
+                npc_id,
+                leader_id: actor,
+            });
+            return true;
+        }
+        npc.recruited_companion_of == Some(actor)
+    }
+
+    /// Deepens romance and commits two living NPCs as partners when mutual bond is strong.
+    pub fn form_partnership(&mut self, a: EntityUuid, b: EntityUuid, romance_boost: f32) -> bool {
+        if a == b {
+            return false;
+        }
+        let a_alive = self.npcs.get(&a).is_some_and(|n| n.alive);
+        let b_alive = self.npcs.get(&b).is_some_and(|n| n.alive);
+        if !a_alive || !b_alive {
+            return false;
+        }
+        let delta = romance_boost.max(0.0);
+        let mut a_rom = 0.0f32;
+        let mut b_rom = 0.0f32;
+        if let Some(npc_a) = self.npcs.get_mut(&a) {
+            let r = npc_a.relationships.get_or_insert_default(b);
+            r.romance += delta;
+            r.family_bond += delta * 0.5;
+            r.loyalty += delta * 0.4;
+            r.clamp_all();
+            a_rom = r.romance;
+        }
+        if let Some(npc_b) = self.npcs.get_mut(&b) {
+            let r = npc_b.relationships.get_or_insert_default(a);
+            r.romance += delta;
+            r.family_bond += delta * 0.5;
+            r.loyalty += delta * 0.4;
+            r.clamp_all();
+            b_rom = r.romance;
+        }
+        if a_rom >= 0.75 && b_rom >= 0.75 {
+            if let Some(npc_a) = self.npcs.get_mut(&a) {
+                npc_a.partner = Some(b);
+            }
+            if let Some(npc_b) = self.npcs.get_mut(&b) {
+                npc_b.partner = Some(a);
+            }
+            return true;
+        }
+        false
+    }
+
+    /// Spawns a new generation offspring NPC inheriting blended traits from two living parents.
+    pub fn spawn_offspring(
+        &mut self,
+        parent_a: EntityUuid,
+        parent_b: EntityUuid,
+        child_name: impl Into<String>,
+    ) -> Option<EntityUuid> {
+        let pa = self.npcs.get(&parent_a)?.clone();
+        let pb = self.npcs.get(&parent_b)?.clone();
+        if !pa.alive || !pb.alive {
+            return None;
+        }
+        let child_id = EntityUuid::from_seed_and_index(
+            self.rng.next_u64(),
+            (self.npcs.len() as u64).saturating_add(1),
+        );
+        let mut tpl = crate::npc::NpcTemplate {
+            species: pa.species.clone(),
+            ..Default::default()
+        };
+        tpl.personality_baseline.courage =
+            ((pa.personality.courage + pb.personality.courage) * 0.5).clamp(0.0, 1.0);
+        tpl.personality_baseline.empathy =
+            ((pa.personality.empathy + pb.personality.empathy) * 0.5).clamp(0.0, 1.0);
+        tpl.personality_baseline.loyalty =
+            ((pa.personality.loyalty + pb.personality.loyalty) * 0.5).clamp(0.0, 1.0);
+        tpl.personality_baseline.curiosity =
+            ((pa.personality.curiosity + pb.personality.curiosity) * 0.5).clamp(0.0, 1.0);
+        tpl.age_range = (0, 0);
+
+        let mut child =
+            make_npc_from_entity(child_id, child_name, pa.species.clone(), pa.position, &tpl);
+        child.age = 0;
+        child.faction = pa.faction;
+        child.home_settlement = pa.home_settlement;
+        child.parents = vec![parent_a, parent_b];
+        for p_id in [parent_a, parent_b] {
+            let r = child.relationships.get_or_insert_default(p_id);
+            r.family_bond = 0.9;
+            r.trust = 0.9;
+            r.loyalty = 0.9;
+            r.clamp_all();
+        }
+        if let Some(p) = self.npcs.get_mut(&parent_a) {
+            p.children.push(child_id);
+            p.relationships.get_or_insert_default(child_id).family_bond = 0.95;
+        }
+        if let Some(p) = self.npcs.get_mut(&parent_b) {
+            p.children.push(child_id);
+            p.relationships.get_or_insert_default(child_id).family_bond = 0.95;
+        }
+        self.add_npc(child);
+        self.event_history.push(WorldSimEvent::OffspringBorn {
+            sim_tick: self.clock.tick,
+            child_id,
+            parents: vec![parent_a, parent_b],
+        });
+        Some(child_id)
+    }
+
+    /// Advances chronological age for all living NPCs.
+    pub fn advance_year_aging(&mut self, years: u32) {
+        if years == 0 {
+            return;
+        }
+        for npc in self.npcs.values_mut() {
+            if npc.alive {
+                npc.age = npc.age.saturating_add(years);
+            }
+        }
+    }
+
+    /// Commissions a new organic trade caravan from living settlement/faction traders.
+    pub fn commission_caravan(
+        &mut self,
+        faction_id: FactionId,
+        origin_settlement: EntityUuid,
+        destination_settlement: EntityUuid,
+        trader_ids: Vec<EntityUuid>,
+        inventory: BTreeMap<String, u32>,
+    ) -> EngineResult<EntityUuid> {
+        let living: Vec<EntityUuid> = trader_ids
+            .into_iter()
+            .filter(|id| self.npcs.get(id).is_some_and(|n| n.alive))
+            .collect();
+        if living.is_empty() {
+            return Err(EngineError::validation(
+                "Cannot commission trade caravan without living traders",
+            ));
+        }
+        let origin_pos = self
+            .settlements
+            .get(&origin_settlement)
+            .map_or([0.0, 0.0, 0.0], |s| s.center);
+        let caravan_id = EntityUuid::from_seed_and_index(
+            self.rng.next_u64(),
+            (self.caravans.len() as u64).saturating_add(1),
+        );
+        self.caravans.insert(
+            caravan_id,
+            TradeCaravan::new(
+                caravan_id,
+                faction_id,
+                origin_settlement,
+                destination_settlement,
+                living,
+                origin_pos,
+                inventory,
+            ),
+        );
+        Ok(caravan_id)
+    }
+
+    /// Evaluates faction leadership and runs succession or splintering if leader is dead/missing.
+    pub fn resolve_faction_succession(&mut self, faction_id: FactionId) -> Option<EntityUuid> {
+        let sim_tick = self.clock.tick;
+        let faction = self.factions.get(&faction_id)?;
+        if let Some(cur_leader) = faction.leader
+            && self.npcs.get(&cur_leader).is_some_and(|n| n.alive)
+        {
+            return Some(cur_leader);
+        }
+
+        let mut best: Option<(EntityUuid, f32)> = None;
+        let mut morale_sum = 0.0f32;
+        let mut living_count = 0usize;
+        for &member_id in &faction.members {
+            if let Some(npc) = self.npcs.get(&member_id)
+                && npc.alive
+            {
+                living_count += 1;
+                morale_sum += npc.needs.morale;
+                let score = npc.personality.loyalty + npc.personality.courage + npc.needs.morale;
+                if best.is_none_or(|(_, s)| score > s) {
+                    best = Some((member_id, score));
+                }
+            }
+        }
+
+        let avg_morale = if living_count > 0 {
+            morale_sum / living_count as f32
+        } else {
+            0.0
+        };
+        let splintered = living_count >= 2 && avg_morale < 0.25;
+        let new_leader = if splintered {
+            None
+        } else {
+            best.map(|(id, _)| id)
+        };
+        if let Some(f) = self.factions.get_mut(&faction_id) {
+            f.leader = new_leader;
+        }
+        self.event_history
+            .push(WorldSimEvent::FactionLeaderSucceeded {
+                sim_tick,
+                faction_id,
+                new_leader,
+                splintered,
+            });
+        new_leader
+    }
+
+    /// Converts dormant occupants inside an uncleared building into active persistent `NpcRecord`s.
+    pub fn awaken_dormant_in_building(
+        &mut self,
+        settlement_id: EntityUuid,
+        building_id: EntityUuid,
+        max_awaken: u32,
+    ) -> Vec<EntityUuid> {
+        if max_awaken == 0 {
+            return Vec::new();
+        }
+        let sim_tick = self.clock.tick;
+        let mut requests: Vec<(SpeciesId, u32, [f32; 3])> = Vec::new();
+        if let Some(settlement) = self.settlements.get_mut(&settlement_id)
+            && let Some(building) = settlement
+                .buildings
+                .iter_mut()
+                .find(|b| b.building_id == building_id)
+        {
+            if building.cleared || building.dormant_occupants_remaining == 0 {
+                return Vec::new();
+            }
+            let mut remaining_budget = max_awaken;
+            if building.population_slots.is_empty() {
+                let take = building.dormant_occupants_remaining.min(remaining_budget);
+                building.dormant_occupants_remaining -= take;
+                building.cleared = building.dormant_occupants_remaining == 0;
+                if take > 0 {
+                    requests.push((SpeciesId::new("human"), take, building.position));
+                }
+            } else {
+                for slot in &mut building.population_slots {
+                    if remaining_budget == 0 {
+                        break;
+                    }
+                    let take = slot.dormant_count.min(remaining_budget);
+                    if take > 0 {
+                        slot.dormant_count -= take;
+                        remaining_budget -= take;
+                        if slot.dormant_count == 0 {
+                            slot.cleared = true;
+                            slot.cleared_at_tick = Some(sim_tick);
+                        }
+                        requests.push((slot.species.clone(), take, building.position));
+                    }
+                }
+                building.sync_dormant_totals();
+            }
+        }
+
+        let mut awakened_ids = Vec::new();
+        for (species, count, base_pos) in requests {
+            let mut tpl = crate::npc::NpcTemplate {
+                species: species.clone(),
+                ..Default::default()
+            };
+            if let Some(def) = self.species_defs.get(&species) {
+                tpl.base_health = def.base_health;
+                tpl.base_speed_mps = def.base_speed_mps;
+                tpl.brain_graph_id = def.default_brain_graph_id.clone();
+            }
+            for i in 0..count {
+                let npc_id = EntityUuid::from_seed_and_index(
+                    self.rng.next_u64(),
+                    (self.npcs.len() as u64).saturating_add(u64::from(i) + 1),
+                );
+                let pos = [base_pos[0] + (i as f32) * 1.2, base_pos[1], base_pos[2]];
+                let mut npc = make_npc_from_entity(
+                    npc_id,
+                    format!(
+                        "Awakened_{}",
+                        npc_id.to_string().chars().take(6).collect::<String>()
+                    ),
+                    species.clone(),
+                    pos,
+                    &tpl,
+                );
+                npc.home_settlement = Some(settlement_id);
+                npc.current_activity = "awakened_investigate".to_string();
+                self.add_npc(npc);
+                awakened_ids.push(npc_id);
+            }
+        }
+        if !awakened_ids.is_empty() {
+            self.event_history
+                .push(WorldSimEvent::DormantOccupantsAwakened {
+                    sim_tick,
+                    settlement_id,
+                    building_id,
+                    awakened_ids: awakened_ids.clone(),
+                });
+        }
+        awakened_ids
+    }
+}
+
+struct Fnv1aWriter(u64);
+
+impl Write for Fnv1aWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let mut hash = self.0;
+        for &byte in buf {
             hash ^= u64::from(byte);
             hash = hash.wrapping_mul(0x0100_0000_01b3);
         }
-        hash
+        self.0 = hash;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+struct NpcStepEvalCtx<'a> {
+    sim_tick: u64,
+    dt_hours: f32,
+    is_night: bool,
+    step_base_seed: u64,
+    npcs: &'a BTreeMap<EntityUuid, NpcRecord>,
+    spatial: &'a SpatialHashGrid,
+    factions: &'a BTreeMap<FactionId, FactionRecord>,
+    species_defs: &'a BTreeMap<SpeciesId, SpeciesDefinition>,
+    brain_graphs: &'a BTreeMap<String, BrainGraph>,
+    default_graph: &'a BrainGraph,
+    evaluator: &'a BrainEvaluator,
+    perception_engine: &'a PerceptionEngine,
+    pending_sounds: &'a [SoundEmission],
+    active_trails: &'a [TrailSignal],
+    concealed_buildings: &'a [PerceivedTarget],
+    environment: &'a EnvironmentFactors,
+    rules: &'a EmergentWorldRules,
+    custom_brain_registry: &'a CustomBrainRegistry,
+}
+
+struct NpcStepDelta {
+    id: EntityUuid,
+    updated_npc: NpcRecord,
+    newly_discovered_bases: Vec<EntityUuid>,
+    betrayed_faction: Option<FactionId>,
+    betrayal_risk: f32,
+    rumor_partner: Option<EntityUuid>,
+}
+
+fn evaluate_npc_parallel(
+    id: EntityUuid,
+    ctx: &NpcStepEvalCtx<'_>,
+    neighbors_buf: &mut Vec<(EntityUuid, f32)>,
+) -> NpcStepDelta {
+    let npc_snapshot = match ctx.npcs.get(&id) {
+        Some(n) => n.clone(),
+        None => {
+            return NpcStepDelta {
+                id,
+                updated_npc: NpcRecord::default_placeholder(id),
+                newly_discovered_bases: Vec::new(),
+                betrayed_faction: None,
+                betrayal_risk: 0.0,
+                rumor_partner: None,
+            };
+        }
+    };
+
+    let sense_radius = npc_snapshot
+        .perception_vision_m
+        .max(npc_snapshot.perception_hearing_m)
+        .max(10.0);
+    ctx.spatial
+        .query_radius_into(npc_snapshot.position, sense_radius, neighbors_buf);
+
+    let mut targets = Vec::new();
+    let mut nearby_ally_count = 0usize;
+    let mut nearby_hostile: Option<EntityUuid> = None;
+    let mut nearby_threat_level = 0.0_f32;
+    let mut rumor_partner: Option<EntityUuid> = None;
+
+    for &(other_id, dist) in neighbors_buf.iter() {
+        if other_id == id {
+            continue;
+        }
+        if let Some(other) = ctx.npcs.get(&other_id) {
+            if !other.alive {
+                continue;
+            }
+            targets.push(PerceivedTarget {
+                id: other.id,
+                position: other.position,
+                is_concealed_base: false,
+                stealth_factor: other.stealth_factor,
+                noise_db: if other.destination.is_some() {
+                    42.0
+                } else {
+                    20.0
+                },
+                occluded_by_terrain_or_walls: false,
+                faction: other.faction,
+            });
+
+            let is_hostile = match (npc_snapshot.faction, other.faction) {
+                (Some(f1), Some(f2)) if f1 != f2 => ctx
+                    .factions
+                    .get(&f1)
+                    .and_then(|f| f.diplomacy.get(&f2))
+                    .is_some_and(|d| d.at_war),
+                _ => false,
+            };
+
+            if is_hostile {
+                if nearby_hostile.is_none() {
+                    nearby_hostile = Some(other.id);
+                }
+                let prox = (1.0 - (dist / sense_radius).clamp(0.0, 1.0)) * 0.8 + 0.2;
+                nearby_threat_level = nearby_threat_level.max(prox);
+            } else if npc_snapshot.faction.is_some() && npc_snapshot.faction == other.faction {
+                nearby_ally_count += 1;
+                if dist <= 10.0 && rumor_partner.is_none() {
+                    rumor_partner = Some(other.id);
+                }
+            }
+        }
+    }
+
+    for cb in ctx.concealed_buildings {
+        let dx = cb.position[0] - npc_snapshot.position[0];
+        let dy = cb.position[1] - npc_snapshot.position[1];
+        let dz = cb.position[2] - npc_snapshot.position[2];
+        if dx * dx + dy * dy + dz * dz <= sense_radius * sense_radius {
+            targets.push(cb.clone());
+        }
+    }
+
+    let mut updated_npc = npc_snapshot;
+    let perception_outcome = ctx.perception_engine.evaluate_perception(
+        &mut updated_npc,
+        &targets,
+        ctx.pending_sounds,
+        ctx.active_trails,
+        ctx.environment,
+        ctx.rules,
+        ctx.sim_tick,
+    );
+
+    let mut betrayal_risk = 0.0_f32;
+    if let Some(f_id) = updated_npc.faction
+        && let Some(leader_id) = ctx.factions.get(&f_id).and_then(|f| f.leader)
+        && leader_id != id
+    {
+        betrayal_risk = updated_npc.relationships.evaluate_betrayal_risk(
+            leader_id,
+            &updated_npc.personality,
+            &updated_npc.needs,
+        );
+    }
+
+    let species_def = ctx.species_defs.get(&updated_npc.species);
+    let brain_ctx = BrainContext {
+        sim_tick: ctx.sim_tick,
+        nearby_threat_level,
+        nearby_ally_count,
+        nearby_hostile,
+        nearby_food_available: updated_npc.inventory.get("rations").copied().unwrap_or(0) > 0,
+        nearby_water_available: updated_npc.inventory.get("water").copied().unwrap_or(0) > 0,
+        nearby_trade_partner: rumor_partner.is_some(),
+        is_night: ctx.is_night,
+        betrayal_risk,
+        species_pack_behavior: species_def.is_some_and(|s| s.pack_behavior),
+        species_nocturnal_boost: species_def.map_or(1.0, |s| s.nocturnal_boost),
+        species_can_use_tools: species_def.is_none_or(|s| s.can_use_tools),
+    };
+
+    let npc_seed = ctx.step_base_seed
+        ^ ctx.sim_tick.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ (id.0.as_u128() as u64);
+    let mut local_rng = DeterministicRng::from_seed(npc_seed.max(1));
+
+    let graph = ctx
+        .brain_graphs
+        .get(&updated_npc.brain_graph_id)
+        .unwrap_or(ctx.default_graph);
+    let trace = ctx.evaluator.evaluate(
+        graph,
+        &updated_npc,
+        &brain_ctx,
+        &mut local_rng,
+        Some(ctx.custom_brain_registry),
+    );
+    updated_npc.current_activity = trace.chosen_action.clone();
+    updated_npc.last_decision = Some(trace);
+
+    let mut betrayed_faction = None;
+    match updated_npc.current_activity.as_str() {
+        "eat" => {
+            if let Some(qty) = updated_npc.inventory.get_mut("rations")
+                && *qty > 0
+            {
+                *qty -= 1;
+                updated_npc.needs.hunger = (updated_npc.needs.hunger + 0.45).clamp(0.0, 1.0);
+            }
+        }
+        "drink" => {
+            if let Some(qty) = updated_npc.inventory.get_mut("water")
+                && *qty > 0
+            {
+                *qty -= 1;
+                updated_npc.needs.thirst = (updated_npc.needs.thirst + 0.55).clamp(0.0, 1.0);
+            }
+        }
+        "sleep" => {
+            updated_npc.needs.fatigue =
+                (updated_npc.needs.fatigue + 0.20 * ctx.dt_hours.max(0.25)).clamp(0.0, 1.0);
+        }
+        "wander" | "explore" => {
+            if updated_npc.destination.is_none() {
+                let ox = local_rng.range_f32(-24.0, 24.0);
+                let oz = local_rng.range_f32(-24.0, 24.0);
+                updated_npc.destination = Some([
+                    updated_npc.position[0] + ox,
+                    updated_npc.position[1],
+                    updated_npc.position[2] + oz,
+                ]);
+            }
+        }
+        "betray" => {
+            betrayed_faction = updated_npc.faction.take();
+        }
+        _ => {}
+    }
+
+    NpcStepDelta {
+        id,
+        updated_npc,
+        newly_discovered_bases: perception_outcome.newly_discovered_bases,
+        betrayed_faction,
+        betrayal_risk,
+        rumor_partner,
     }
 }
 

@@ -2,7 +2,7 @@
 
 use crate::state::{BottomTabKind, EditorUiState, WorkspaceKind};
 use aurex_commands::CommandRequest;
-use aurex_core::EntityUuid;
+use aurex_core::{AssetId, EntityUuid};
 use aurex_ecs::{DynamicComponents, EntityMeta, PropertyValue, Transform3D};
 use aurex_rendering::{CameraMode, GizmoMode, RenderMode};
 use aurex_session::EngineSession;
@@ -668,17 +668,19 @@ pub fn render_inspector(ui: &mut Ui, session: &mut EngineSession, state: &mut Ed
 
         ui.separator();
         ui.label(RichText::new("Transform").strong());
+        let pos_speed = if state.grid_snap { 0.5 } else { 0.1 };
+        let rot_speed = if state.rotation_snap { 15.0 } else { 0.5 };
         if let Some(mut tr) = session.context.ecs_world.world.get_mut::<Transform3D>(entity) {
             egui::Grid::new("tr_grid").num_columns(4).show(ui, |ui| {
                 ui.label("Pos");
-                ui.add(egui::DragValue::new(&mut tr.position[0]).speed(0.1));
-                ui.add(egui::DragValue::new(&mut tr.position[1]).speed(0.1));
-                ui.add(egui::DragValue::new(&mut tr.position[2]).speed(0.1));
+                ui.add(egui::DragValue::new(&mut tr.position[0]).speed(pos_speed));
+                ui.add(egui::DragValue::new(&mut tr.position[1]).speed(pos_speed));
+                ui.add(egui::DragValue::new(&mut tr.position[2]).speed(pos_speed));
                 ui.end_row();
                 ui.label("Rot");
-                ui.add(egui::DragValue::new(&mut tr.rotation_deg[0]).speed(0.5));
-                ui.add(egui::DragValue::new(&mut tr.rotation_deg[1]).speed(0.5));
-                ui.add(egui::DragValue::new(&mut tr.rotation_deg[2]).speed(0.5));
+                ui.add(egui::DragValue::new(&mut tr.rotation_deg[0]).speed(rot_speed));
+                ui.add(egui::DragValue::new(&mut tr.rotation_deg[1]).speed(rot_speed));
+                ui.add(egui::DragValue::new(&mut tr.rotation_deg[2]).speed(rot_speed));
                 ui.end_row();
                 ui.label("Scale");
                 ui.add(egui::DragValue::new(&mut tr.scale[0]).speed(0.05));
@@ -689,18 +691,44 @@ pub fn render_inspector(ui: &mut Ui, session: &mut EngineSession, state: &mut Ed
         }
 
         ui.separator();
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if ui.button("Make NPC").clicked() {
                 handle_outliner_context_action(session, state, selected, "make_npc");
             }
             if ui.button("Duplicate").clicked() {
-                let _ = session.execute(CommandRequest {
-                    command_id: "entity.create".into(),
-                    params: json!({ "name": "DuplicatedEntity", "position": [1.0, 0.5, 0.0], "primitive": "cube" }),
+                let resp = session.execute(CommandRequest {
+                    command_id: "entity.duplicate".into(),
+                    params: json!({ "entity_uuid": selected.to_string() }),
                     dry_run: false,
                     agent_id: None,
                     transaction_id: None,
                 });
+                if resp.ok
+                    && let Some(new_id_str) = resp.data.get("entity_uuid").and_then(|v| v.as_str())
+                    && let Ok(new_id) = EntityUuid::parse(new_id_str)
+                {
+                    state.outliner_selected = Some(new_id);
+                    state.status_banner = format!("Duplicated entity -> {new_id}");
+                }
+            }
+            if ui.button("Create Prefab").clicked() {
+                let resp = session.execute(CommandRequest {
+                    command_id: "prefab.create".into(),
+                    params: json!({
+                        "name": format!("Prefab_{}", selected.to_string().chars().take(6).collect::<String>()),
+                        "entity_uuid": selected.to_string(),
+                    }),
+                    dry_run: false,
+                    agent_id: None,
+                    transaction_id: None,
+                });
+                if resp.ok {
+                    state.status_banner = "Saved prefab from selected entity.".into();
+                } else {
+                    state.status_banner = resp
+                        .error
+                        .map_or_else(|| "Prefab save failed".to_string(), |e| e.message);
+                }
             }
             if ui.button("Delete").clicked() {
                 let _ = session.execute(CommandRequest {
@@ -777,6 +805,57 @@ pub fn render_inspector(ui: &mut Ui, session: &mut EngineSession, state: &mut Ed
                                                 }
                                             }
                                         });
+                                }
+                                PropertyValue::Vec2(v) => {
+                                    let mut arr = *v;
+                                    let c0 = ui.add(egui::DragValue::new(&mut arr[0]).speed(0.05)).changed();
+                                    let c1 = ui.add(egui::DragValue::new(&mut arr[1]).speed(0.05)).changed();
+                                    if c0 || c1 {
+                                        prop_updates.push((tid.clone(), fname.clone(), PropertyValue::Vec2(arr)));
+                                    }
+                                }
+                                PropertyValue::Vec3(v) => {
+                                    let mut arr = *v;
+                                    let c0 = ui.add(egui::DragValue::new(&mut arr[0]).speed(0.05)).changed();
+                                    let c1 = ui.add(egui::DragValue::new(&mut arr[1]).speed(0.05)).changed();
+                                    let c2 = ui.add(egui::DragValue::new(&mut arr[2]).speed(0.05)).changed();
+                                    if c0 || c1 || c2 {
+                                        prop_updates.push((tid.clone(), fname.clone(), PropertyValue::Vec3(arr)));
+                                    }
+                                }
+                                PropertyValue::Vec4(v) => {
+                                    let mut arr = *v;
+                                    let c0 = ui.add(egui::DragValue::new(&mut arr[0]).speed(0.05)).changed();
+                                    let c1 = ui.add(egui::DragValue::new(&mut arr[1]).speed(0.05)).changed();
+                                    let c2 = ui.add(egui::DragValue::new(&mut arr[2]).speed(0.05)).changed();
+                                    let c3 = ui.add(egui::DragValue::new(&mut arr[3]).speed(0.05)).changed();
+                                    if c0 || c1 || c2 || c3 {
+                                        prop_updates.push((tid.clone(), fname.clone(), PropertyValue::Vec4(arr)));
+                                    }
+                                }
+                                PropertyValue::EntityRef(er) => {
+                                    let mut s = er.map_or_else(String::new, |id| id.to_string());
+                                    if ui.text_edit_singleline(&mut s).changed() {
+                                        if s.trim().is_empty() {
+                                            prop_updates.push((tid.clone(), fname.clone(), PropertyValue::EntityRef(None)));
+                                        } else if let Ok(parsed) = EntityUuid::parse(s.trim()) {
+                                            prop_updates.push((tid.clone(), fname.clone(), PropertyValue::EntityRef(Some(parsed))));
+                                        }
+                                    }
+                                }
+                                PropertyValue::AssetRef(ar) => {
+                                    let mut s = ar.map_or_else(String::new, |id| id.0.to_string());
+                                    if ui.text_edit_singleline(&mut s).changed() {
+                                        if s.trim().is_empty() {
+                                            prop_updates.push((tid.clone(), fname.clone(), PropertyValue::AssetRef(None)));
+                                        } else {
+                                            prop_updates.push((
+                                                tid.clone(),
+                                                fname.clone(),
+                                                PropertyValue::AssetRef(Some(AssetId::from_relative_path(s.trim()))),
+                                            ));
+                                        }
+                                    }
                                 }
                                 other => {
                                     ui.label(format!("{other:?}"));

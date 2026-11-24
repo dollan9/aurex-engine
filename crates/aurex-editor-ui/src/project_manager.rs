@@ -439,6 +439,53 @@ fn render_recent_projects(ui: &mut Ui, session: &mut EngineSession, state: &mut 
                             }
                         }
                     }
+                    if ui.button("Validate").clicked() {
+                        match session
+                            .context
+                            .project_manager
+                            .validate_project(&entry.path)
+                        {
+                            Ok(issues) => {
+                                if issues.is_empty() {
+                                    state.status_banner =
+                                        format!("Project '{}' validated cleanly.", entry.name);
+                                } else {
+                                    state.status_banner =
+                                        format!("Validation notes: {}", issues.join("; "));
+                                }
+                            }
+                            Err(err) => {
+                                state.status_banner = format!("Validate error: {err}");
+                            }
+                        }
+                    }
+                    let confirming = state.delete_confirm_path.as_ref() == Some(&entry.path);
+                    if confirming {
+                        if ui.button("Confirm Delete").clicked() {
+                            let resp = session.execute(aurex_commands::CommandRequest {
+                                command_id: "project.delete".into(),
+                                params: serde_json::json!({
+                                    "path": entry.path.display().to_string(),
+                                    "confirm": true,
+                                }),
+                                dry_run: false,
+                                agent_id: None,
+                                transaction_id: None,
+                            });
+                            state.delete_confirm_path = None;
+                            state.status_banner = if resp.ok {
+                                format!("Deleted project '{}'", entry.name)
+                            } else {
+                                resp.error
+                                    .map_or_else(|| "Delete failed".to_string(), |e| e.message)
+                            };
+                        }
+                        if ui.button("Cancel").clicked() {
+                            state.delete_confirm_path = None;
+                        }
+                    } else if ui.button("Delete").clicked() {
+                        state.delete_confirm_path = Some(entry.path.clone());
+                    }
                 });
             });
         });

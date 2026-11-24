@@ -4,14 +4,15 @@ use crate::registry::{CommandPermission, CommandRegistry};
 use aurex_assets::AssetDatabase;
 use aurex_core::{EngineError, EngineResult, EntityUuid, ErrorCode};
 use aurex_ecs::{
-    AurexWorld, ComponentDescriptor, FieldDescriptor, PropertyKind, PropertyValue, Transform3D,
+    AurexWorld, ComponentDescriptor, EntityMeta, FieldDescriptor, PropertyKind, PropertyValue,
+    Transform3D,
 };
 use aurex_profiler::ProfilerRecorder;
 use aurex_project::{
     CreateProjectRequest, ModuleSelection, NetworkMode, ProjectManager, ProjectManifest,
     ProjectTemplateKind, TargetPlatform,
 };
-use aurex_scene::{PieSession, UndoRedoStack, WorldDocument};
+use aurex_scene::{PieSession, PrefabDefinition, UndoRedoStack, WorldDocument};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -191,11 +192,16 @@ impl CommandContext {
     }
 
     pub fn sync_world_doc_from_ecs(&mut self) {
-        self.world_doc = WorldDocument::from_aurex_world(
+        let prev_id = self.world_doc.world_id;
+        let prev_prefabs = std::mem::take(&mut self.world_doc.prefabs);
+        let mut next = WorldDocument::from_aurex_world(
             &self.ecs_world,
             self.world_doc.world_name.clone(),
             self.world_doc.seed,
         );
+        next.world_id = prev_id;
+        next.prefabs = prev_prefabs;
+        self.world_doc = next;
     }
 }
 
@@ -495,6 +501,37 @@ impl CommandEngine {
                 let manifest = ctx.project_manager.rename_project(&path, &new_name)?;
                 Ok((json!({ "name": manifest.name }), None))
             }
+            "project.delete" => {
+                let path = PathBuf::from(req_str(p, "path")?);
+                let confirm = p.get("confirm").and_then(Value::as_bool).unwrap_or(false);
+                ctx.project_manager.delete_project(&path, confirm)?;
+                if ctx.active_project_root.as_deref() == Some(path.as_path()) {
+                    ctx.active_project_root = None;
+                    ctx.active_manifest = None;
+                    ctx.active_world_path = None;
+                    ctx.ecs_world = AurexWorld::new();
+                    ctx.world_doc = WorldDocument::new_empty("Main");
+                }
+                Ok((json!({ "deleted": true }), None))
+            }
+            "project.validate" => {
+                let path = if let Some(raw) = p.get("path").and_then(Value::as_str) {
+                    PathBuf::from(raw)
+                } else {
+                    ctx.active_project_root
+                        .clone()
+                        .ok_or_else(|| EngineError::validation("No project path supplied"))?
+                };
+                let warnings = ctx.project_manager.validate_project(&path)?;
+                Ok((
+                    json!({
+                        "valid": warnings.is_empty(),
+                        "warnings": warnings,
+                        "path": path
+                    }),
+                    None,
+                ))
+            }
             "world.create" => {
                 let root = ctx
                     .active_project_root
@@ -592,6 +629,26 @@ impl CommandEngine {
                 Ok((json!({ "metadata": asset }), None))
             }
             "asset.list" => Ok((json!({ "assets": ctx.asset_db.list_all() }), None)),
+            "asset.optimize" => {
+                let id_str = req_str(p, "asset_id")?;
+                let uuid = uuid::Uuid::parse_str(&id_str)
+                    .map_err(|e| EngineError::invalid_input(e.to_string()))?;
+                let aid = aurex_core::AssetId(uuid);
+                let root = ctx
+                    .active_project_root
+                    .clone()
+                    .ok_or_else(|| EngineError::validation("No active project"))?;
+                let updated = ctx.asset_db.reimport(&root, aid)?;
+                Ok((
+                    json!({
+                        "optimized": true,
+                        "asset_id": updated.id,
+                        "byte_size": updated.byte_size,
+                        "compressed_cache_path": updated.compressed_cache_path
+                    }),
+                    None,
+                ))
+            }
             "entity.create" => {
                 let name = req_str(p, "name")?;
                 let pos = parse_vec3(p.get("position")).unwrap_or([0.0, 0.0, 0.0]);
@@ -686,6 +743,123 @@ impl CommandEngine {
                 ctx.ecs_world.add_component(uuid, &type_id)?;
                 ctx.sync_world_doc_from_ecs();
                 Ok((json!({ "attached": true }), Some(Uuid::now_v7())))
+            }
+            "entity.remove_component" => {
+                let uuid = EntityUuid::parse(&req_str(p, "entity_uuid")?)
+                    .map_err(|e| EngineError::invalid_input(e.to_string()))?;
+                let type_id = req_str(p, "type_id")?;
+                let removed = ctx.ecs_world.remove_component(uuid, &type_id)?;
+                ctx.sync_world_doc_from_ecs();
+                Ok((json!({ "removed": removed }), Some(Uuid::now_v7())))
+            }
+            "entity.duplicate" => {
+                let src_uuid = EntityUuid::parse(&req_str(p, "entity_uuid")?)
+                    .map_err(|e| EngineError::invalid_input(e.to_string()))?;
+                let offset = parse_vec3(p.get("offset")).unwrap_or([0.5, 0.0, 0.5]);
+                ctx.sync_world_doc_from_ecs();
+                let src_ser = ctx
+                    .world_doc
+                    .entities
+                    .iter()
+                    .find(|e| e.uuid == src_uuid)
+                    .cloned()
+                    .ok_or_else(|| EngineError::not_found("Source entity not found"))?;
+                let new_uuid = EntityUuid::new();
+                let mut tf = src_ser.transform;
+                tf.position[0] += offset[0];
+                tf.position[1] += offset[1];
+                tf.position[2] += offset[2];
+                let new_ent = ctx.ecs_world.spawn_with_uuid(
+                    new_uuid,
+                    format!("{}_Copy", src_ser.name),
+                    tf,
+                )?;
+                if let Some(mut meta) = ctx.ecs_world.world.get_mut::<EntityMeta>(new_ent) {
+                    meta.enabled = src_ser.enabled;
+                    meta.tags = src_ser.tags;
+                    meta.layer = src_ser.layer;
+                }
+                if let Some(mut dc) = ctx
+                    .ecs_world
+                    .world
+                    .get_mut::<aurex_ecs::DynamicComponents>(new_ent)
+                {
+                    dc.components = src_ser.components;
+                }
+                ctx.sync_world_doc_from_ecs();
+                Ok((json!({ "entity_uuid": new_uuid }), Some(Uuid::now_v7())))
+            }
+            "entity.reparent" => {
+                let child_uuid = EntityUuid::parse(&req_str(p, "entity_uuid")?)
+                    .map_err(|e| EngineError::invalid_input(e.to_string()))?;
+                let parent_uuid = p
+                    .get("parent_uuid")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(EntityUuid::parse)
+                    .transpose()
+                    .map_err(|e| EngineError::invalid_input(e.to_string()))?;
+                ctx.ecs_world.set_parent(child_uuid, parent_uuid)?;
+                ctx.sync_world_doc_from_ecs();
+                Ok((
+                    json!({ "reparented": true, "parent_uuid": parent_uuid }),
+                    Some(Uuid::now_v7()),
+                ))
+            }
+            "prefab.create" => {
+                let root = ctx
+                    .active_project_root
+                    .clone()
+                    .ok_or_else(|| EngineError::validation("No active project"))?;
+                let name = req_str(p, "name")?;
+                let entity_uuid = EntityUuid::parse(&req_str(p, "entity_uuid")?)
+                    .map_err(|e| EngineError::invalid_input(e.to_string()))?;
+                ctx.sync_world_doc_from_ecs();
+                let ent = ctx
+                    .world_doc
+                    .entities
+                    .iter()
+                    .find(|e| e.uuid == entity_uuid)
+                    .cloned()
+                    .ok_or_else(|| EngineError::not_found("Entity not found"))?;
+                let prefab_id = name.to_lowercase().replace(' ', "_");
+                let def = PrefabDefinition {
+                    id: prefab_id.clone(),
+                    name: name.clone(),
+                    root_entities: vec![ent],
+                    nested_prefabs: Vec::new(),
+                    destructible: true,
+                    tags: vec!["prefab".to_string()],
+                };
+                ctx.world_doc.prefabs.insert(prefab_id.clone(), def.clone());
+                let prefab_dir = root.join("prefabs");
+                fs::create_dir_all(&prefab_dir)?;
+                fs::write(
+                    prefab_dir.join(format!("{prefab_id}.aurex_prefab.json")),
+                    serde_json::to_string_pretty(&def)?,
+                )?;
+                Ok((json!({ "prefab_id": prefab_id }), Some(Uuid::now_v7())))
+            }
+            "prefab.instantiate" => {
+                let prefab_id = req_str(p, "prefab_id")?;
+                let pos = parse_vec3(p.get("position")).unwrap_or([0.0, 0.0, 0.0]);
+                ctx.sync_world_doc_from_ecs();
+                if !ctx.world_doc.prefabs.contains_key(&prefab_id)
+                    && let Some(root) = &ctx.active_project_root
+                {
+                    let prefab_path = root
+                        .join("prefabs")
+                        .join(format!("{prefab_id}.aurex_prefab.json"));
+                    if prefab_path.exists()
+                        && let Ok(text) = fs::read_to_string(&prefab_path)
+                        && let Ok(def) = serde_json::from_str::<PrefabDefinition>(&text)
+                    {
+                        ctx.world_doc.prefabs.insert(prefab_id.clone(), def);
+                    }
+                }
+                let spawned = ctx.world_doc.instantiate_prefab(&prefab_id, pos)?;
+                ctx.world_doc.apply_to_aurex_world(&mut ctx.ecs_world)?;
+                Ok((json!({ "spawned_uuids": spawned }), Some(Uuid::now_v7())))
             }
             "entity.set_property" => {
                 let uuid = EntityUuid::parse(&req_str(p, "entity_uuid")?)

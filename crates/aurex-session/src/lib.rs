@@ -12,8 +12,8 @@ use aurex_core::{EngineError, EngineResult, EntityUuid, FactionId, SpeciesId};
 use aurex_ecs::{PropertyValue, Transform3D};
 use aurex_gameplay::{GameplayModuleId, GameplayModuleRegistry};
 use aurex_living_world::{
-    BrainGraph, BrainNode, BrainNodeKind, EmergentWorldRules, FactionRecord, LivingWorldSimulation,
-    NpcTemplate, make_npc_from_entity, randomize_npc,
+    BrainEdge, BrainGraph, BrainNode, BrainNodeKind, EmergentWorldRules, FactionRecord,
+    LivingWorldSimulation, NpcTemplate, make_npc_from_entity, randomize_npc,
 };
 use aurex_persistence::SaveEngine;
 use aurex_project::ProjectManager;
@@ -86,6 +86,10 @@ impl LiveCommandHooks for LiveSimulationState {
             "npc.inspect" => Some(self.cmd_npc_inspect(&req.params)),
             "brain.create_graph" => Some(self.cmd_brain_create(ctx, &req.params)),
             "brain.add_node" => Some(self.cmd_brain_add_node(ctx, &req.params)),
+            "brain.connect_nodes" => Some(self.cmd_brain_connect_nodes(ctx, &req.params)),
+            "brain.inspect" => Some(self.cmd_brain_inspect(ctx, &req.params)),
+            "save.snapshot" => Some(self.cmd_save_snapshot(ctx, &req.params)),
+            "save.restore" => Some(self.cmd_save_restore(ctx, &req.params)),
             "faction.create" => Some(self.cmd_faction_create(&req.params)),
             "simulation.start" => {
                 self.sim_running = true;
@@ -549,6 +553,155 @@ impl LiveSimulationState {
         Ok(json!({ "node_id": node_id }))
     }
 
+    fn cmd_brain_connect_nodes(
+        &mut self,
+        ctx: &CommandContext,
+        params: &Value,
+    ) -> EngineResult<Value> {
+        let root = ctx
+            .active_project_root
+            .as_ref()
+            .ok_or_else(|| EngineError::validation("No active project"))?;
+        let rel = params
+            .get("graph_path")
+            .and_then(Value::as_str)
+            .ok_or_else(|| EngineError::invalid_input("Missing 'graph_path'"))?
+            .to_string();
+        let from_node = params
+            .get("from_node")
+            .and_then(Value::as_str)
+            .ok_or_else(|| EngineError::invalid_input("Missing 'from_node'"))?
+            .to_string();
+        let to_node = params
+            .get("to_node")
+            .and_then(Value::as_str)
+            .ok_or_else(|| EngineError::invalid_input("Missing 'to_node'"))?
+            .to_string();
+        let weight = params.get("weight").and_then(Value::as_f64).unwrap_or(1.0) as f32;
+
+        let full = root.join(&rel);
+        let mut graph: BrainGraph = if let Some(existing) = self.brains.get(&rel) {
+            existing.clone()
+        } else if full.exists() {
+            serde_json::from_str(&fs::read_to_string(&full)?)?
+        } else {
+            return Err(EngineError::not_found(format!(
+                "Brain graph {rel} not found"
+            )));
+        };
+
+        if !graph.nodes.iter().any(|n| n.id == from_node) {
+            return Err(EngineError::not_found(format!(
+                "Source brain node '{from_node}' not found"
+            )));
+        }
+        if !graph.nodes.iter().any(|n| n.id == to_node) {
+            return Err(EngineError::not_found(format!(
+                "Target brain node '{to_node}' not found"
+            )));
+        }
+        graph.edges.push(BrainEdge {
+            from_node,
+            to_node,
+            weight,
+            condition: None,
+        });
+        fs::write(&full, serde_json::to_string_pretty(&graph)?)?;
+        self.living_world
+            .brain_graphs
+            .insert(graph.name.clone(), graph.clone());
+        self.brains.insert(rel, graph);
+        Ok(json!({ "connected": true }))
+    }
+
+    fn cmd_brain_inspect(&mut self, ctx: &CommandContext, params: &Value) -> EngineResult<Value> {
+        let root = ctx
+            .active_project_root
+            .as_ref()
+            .ok_or_else(|| EngineError::validation("No active project"))?;
+        let rel = params
+            .get("graph_path")
+            .and_then(Value::as_str)
+            .ok_or_else(|| EngineError::invalid_input("Missing 'graph_path'"))?;
+        let full = root.join(rel);
+        let graph: BrainGraph = if let Some(existing) = self.brains.get(rel) {
+            existing.clone()
+        } else if full.exists() {
+            serde_json::from_str(&fs::read_to_string(&full)?)?
+        } else {
+            return Err(EngineError::not_found(format!(
+                "Brain graph {rel} not found"
+            )));
+        };
+        Ok(json!({ "graph": graph }))
+    }
+
+    fn cmd_save_snapshot(&self, ctx: &mut CommandContext, params: &Value) -> EngineResult<Value> {
+        let root = ctx
+            .active_project_root
+            .clone()
+            .ok_or_else(|| EngineError::validation("No active project"))?;
+        let snap_id = params
+            .get("snapshot_id")
+            .and_then(Value::as_str)
+            .unwrap_or("manual_snapshot")
+            .to_string();
+        ctx.sync_world_doc_from_ecs();
+        let db_path = root.join("saves/world.aurex_save.db");
+        let mut save = SaveEngine::open_or_create(&db_path)?;
+        let meta = aurex_persistence::WorldSaveMeta {
+            save_format_version: aurex_persistence::CURRENT_SAVE_VERSION,
+            world_id: ctx.world_doc.world_id,
+            world_seed: ctx.world_doc.seed,
+            generator_version: ctx.world_doc.generator_version,
+            sim_tick: self.living_world.clock.tick,
+            sim_seconds: self.living_world.clock.elapsed_sim_seconds,
+            rng_state_json: serde_json::to_string(&self.living_world.rng)?,
+            sha256: String::new(),
+        };
+        save.save_world_meta(&meta)?;
+        for ent in &ctx.world_doc.entities {
+            let chunk = aurex_core::ChunkCoord::from_world_pos(
+                ent.transform.position[0],
+                ent.transform.position[2],
+                aurex_core::ChunkCoord::DEFAULT_CHUNK_SIZE_METERS,
+            );
+            let bytes = serde_json::to_vec(ent)?;
+            save.upsert_entity(ent.uuid, chunk, &bytes)?;
+        }
+        let info = save.create_snapshot(&snap_id, self.living_world.clock.tick)?;
+        Ok(json!({ "snapshot": info, "db_path": db_path }))
+    }
+
+    fn cmd_save_restore(&self, ctx: &mut CommandContext, params: &Value) -> EngineResult<Value> {
+        let root = ctx
+            .active_project_root
+            .as_ref()
+            .ok_or_else(|| EngineError::validation("No active project"))?;
+        let snap_id = params
+            .get("snapshot_id")
+            .and_then(Value::as_str)
+            .unwrap_or("manual_snapshot");
+        let db_path = root.join("saves/world.aurex_save.db");
+        if !db_path.exists() {
+            return Err(EngineError::not_found("Save database does not exist"));
+        }
+        let mut save = SaveEngine::open_or_create(&db_path)?;
+        save.restore_snapshot(snap_id)?;
+        let rows = save.load_all_entities()?;
+        let mut restored_entities = Vec::with_capacity(rows.len());
+        for (_, _, bytes) in rows {
+            if let Ok(ent) = serde_json::from_slice::<aurex_scene::SerializedEntity>(&bytes) {
+                restored_entities.push(ent);
+            }
+        }
+        ctx.world_doc.entities = restored_entities;
+        let mut new_ecs = aurex_ecs::AurexWorld::new();
+        ctx.world_doc.apply_to_aurex_world(&mut new_ecs)?;
+        ctx.ecs_world = new_ecs;
+        Ok(json!({ "restored": true, "entity_count": ctx.ecs_world.entity_count() }))
+    }
+
     fn cmd_faction_create(&mut self, params: &Value) -> EngineResult<Value> {
         let name = params
             .get("name")
@@ -738,6 +891,83 @@ fn build_blueprint_node_spec(kind_str: &str) -> (BlueprintNodeKind, Vec<Blueprin
                     default_value: None,
                 },
             ],
+        ),
+        "ForLoop" => (
+            BlueprintNodeKind::ForLoop,
+            vec![
+                exec_in,
+                BlueprintPin {
+                    name: "first_index".into(),
+                    direction: PinDirection::Input,
+                    pin_type: PinType::Int,
+                    default_value: Some(BlueprintValue::Int(0)),
+                },
+                BlueprintPin {
+                    name: "last_index".into(),
+                    direction: PinDirection::Input,
+                    pin_type: PinType::Int,
+                    default_value: Some(BlueprintValue::Int(2)),
+                },
+                BlueprintPin {
+                    name: "loop_body".into(),
+                    direction: PinDirection::Output,
+                    pin_type: PinType::Exec,
+                    default_value: None,
+                },
+                BlueprintPin {
+                    name: "index".into(),
+                    direction: PinDirection::Output,
+                    pin_type: PinType::Int,
+                    default_value: None,
+                },
+                BlueprintPin {
+                    name: "completed".into(),
+                    direction: PinDirection::Output,
+                    pin_type: PinType::Exec,
+                    default_value: None,
+                },
+            ],
+        ),
+        "DoOnce" => (BlueprintNodeKind::DoOnce, vec![exec_in, exec_out]),
+        "TeleportEntity" => (
+            BlueprintNodeKind::TeleportEntity,
+            vec![
+                exec_in,
+                exec_out,
+                BlueprintPin {
+                    name: "position".into(),
+                    direction: PinDirection::Input,
+                    pin_type: PinType::Vec3,
+                    default_value: Some(BlueprintValue::Vec3([0.0, 0.0, 0.0])),
+                },
+            ],
+        ),
+        "CheckAndSpendResource" => (
+            BlueprintNodeKind::CheckAndSpendResource,
+            vec![
+                exec_in,
+                BlueprintPin {
+                    name: "true".into(),
+                    direction: PinDirection::Output,
+                    pin_type: PinType::Exec,
+                    default_value: None,
+                },
+                BlueprintPin {
+                    name: "false".into(),
+                    direction: PinDirection::Output,
+                    pin_type: PinType::Exec,
+                    default_value: None,
+                },
+            ],
+        ),
+        "PlaySoundEvent" => (BlueprintNodeKind::PlaySoundEvent, vec![exec_in, exec_out]),
+        "SpawnParticleEffect" => (
+            BlueprintNodeKind::SpawnParticleEffect,
+            vec![exec_in, exec_out],
+        ),
+        "SendBlueprintMessage" => (
+            BlueprintNodeKind::SendBlueprintMessage,
+            vec![exec_in, exec_out],
         ),
         other => (
             BlueprintNodeKind::CustomRust(other.to_string()),

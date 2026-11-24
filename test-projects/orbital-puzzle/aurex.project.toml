@@ -15,7 +15,7 @@ git_integration = true
 ai_integration = true
 default_world = "worlds/main.aurex_world.json"
 created_unix_secs = 1795550000
-last_opened_unix_secs = 1795558083
+last_opened_unix_secs = 1795564351
 
 [modules]
 rust_scripting = true

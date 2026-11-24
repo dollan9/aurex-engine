@@ -267,6 +267,39 @@ impl SaveEngine {
         Ok(())
     }
 
+    /// Batch insert/update multiple entities inside a single SQLite transaction for high throughput.
+    pub fn upsert_entities_batch(
+        &mut self,
+        rows: &[(EntityUuid, ChunkCoord, &[u8])],
+    ) -> EngineResult<usize> {
+        if rows.is_empty() {
+            return Ok(0);
+        }
+        let mut prepared_rows = Vec::with_capacity(rows.len());
+        for &(uuid, chunk, payload) in rows {
+            prepared_rows.push((uuid.to_string(), chunk.x, chunk.z, compress_zstd(payload)?));
+        }
+        let tx = self.db.connection_mut().transaction().map_err(db_err)?;
+        {
+            let mut stmt = tx
+                .prepare(
+                    "INSERT INTO entities (entity_uuid, chunk_x, chunk_z, payload_zstd)
+                     VALUES (?1, ?2, ?3, ?4)
+                     ON CONFLICT(entity_uuid) DO UPDATE SET
+                        chunk_x = excluded.chunk_x,
+                        chunk_z = excluded.chunk_z,
+                        payload_zstd = excluded.payload_zstd",
+                )
+                .map_err(db_err)?;
+            for (uuid_str, cx, cz, compressed) in &prepared_rows {
+                stmt.execute(params![uuid_str, cx, cz, compressed])
+                    .map_err(db_err)?;
+            }
+        }
+        tx.commit().map_err(db_err)?;
+        Ok(prepared_rows.len())
+    }
+
     /// Load all persisted entities currently assigned to `chunk`.
     pub fn load_entities_in_chunk(
         &self,

@@ -23,8 +23,10 @@ aurex-living-world = { workspace = true }
 aurex-persistence = { workspace = true }
 aurex-physics = { workspace = true }
 aurex-project = { workspace = true }
+aurex-rendering = { workspace = true }
 aurex-scene = { workspace = true }
 aurex-scripting = { workspace = true }
 aurex-session = { workspace = true }
+aurex-world = { workspace = true }
 egui = { workspace = true }
 tempfile = { workspace = true }

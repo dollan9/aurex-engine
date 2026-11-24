@@ -243,3 +243,186 @@ fn mod_manager_topological_load_order_and_script_symbol_indexing() {
     let syms = ScriptManager::index_symbols(dir.path());
     assert_eq!(syms.len(), 2);
 }
+
+#[test]
+fn blueprint_2_0_for_loop_do_once_math_collections_and_gameplay_nodes() {
+    let mut world = AurexWorld::new();
+    let entity = world.spawn_named("Caster", Transform3D::default());
+    let mut vm = BlueprintVm::new();
+    let mut graph = BlueprintGraph::new("Blueprints2Test");
+    graph
+        .variables
+        .insert("mana".into(), BlueprintValue::Float(50.0));
+    graph
+        .variables
+        .insert("hits".into(), BlueprintValue::Float(0.0));
+
+    graph.add_node(BlueprintNode {
+        id: "start".into(),
+        title: "BeginPlay".into(),
+        kind: BlueprintNodeKind::EventBeginPlay,
+        position: [0.0, 0.0],
+        pins: vec![BlueprintPin {
+            name: "exec_out".into(),
+            direction: PinDirection::Output,
+            pin_type: PinType::Exec,
+            default_value: None,
+        }],
+        config: BTreeMap::new(),
+    });
+    graph.add_node(BlueprintNode {
+        id: "loop".into(),
+        title: "ForLoop".into(),
+        kind: BlueprintNodeKind::ForLoop,
+        position: [150.0, 0.0],
+        pins: vec![
+            BlueprintPin {
+                name: "exec_in".into(),
+                direction: PinDirection::Input,
+                pin_type: PinType::Exec,
+                default_value: None,
+            },
+            BlueprintPin {
+                name: "loop_body".into(),
+                direction: PinDirection::Output,
+                pin_type: PinType::Exec,
+                default_value: None,
+            },
+            BlueprintPin {
+                name: "completed".into(),
+                direction: PinDirection::Output,
+                pin_type: PinType::Exec,
+                default_value: None,
+            },
+        ],
+        config: BTreeMap::from([
+            ("first_index".into(), BlueprintValue::Int(0)),
+            ("last_index".into(), BlueprintValue::Int(2)),
+        ]),
+    });
+    graph.add_node(BlueprintNode {
+        id: "spend".into(),
+        title: "SpendMana".into(),
+        kind: BlueprintNodeKind::CheckAndSpendResource,
+        position: [320.0, -40.0],
+        pins: vec![
+            BlueprintPin {
+                name: "exec_in".into(),
+                direction: PinDirection::Input,
+                pin_type: PinType::Exec,
+                default_value: None,
+            },
+            BlueprintPin {
+                name: "true".into(),
+                direction: PinDirection::Output,
+                pin_type: PinType::Exec,
+                default_value: None,
+            },
+        ],
+        config: BTreeMap::from([
+            ("resource".into(), BlueprintValue::String("mana".into())),
+            ("amount".into(), BlueprintValue::Float(10.0)),
+        ]),
+    });
+    graph.add_node(BlueprintNode {
+        id: "once".into(),
+        title: "DoOnce".into(),
+        kind: BlueprintNodeKind::DoOnce,
+        position: [500.0, -40.0],
+        pins: vec![
+            BlueprintPin {
+                name: "exec_in".into(),
+                direction: PinDirection::Input,
+                pin_type: PinType::Exec,
+                default_value: None,
+            },
+            BlueprintPin {
+                name: "exec_out".into(),
+                direction: PinDirection::Output,
+                pin_type: PinType::Exec,
+                default_value: None,
+            },
+        ],
+        config: BTreeMap::new(),
+    });
+    graph.add_node(BlueprintNode {
+        id: "msg".into(),
+        title: "SendMsg".into(),
+        kind: BlueprintNodeKind::SendBlueprintMessage,
+        position: [660.0, -40.0],
+        pins: vec![
+            BlueprintPin {
+                name: "exec_in".into(),
+                direction: PinDirection::Input,
+                pin_type: PinType::Exec,
+                default_value: None,
+            },
+            BlueprintPin {
+                name: "exec_out".into(),
+                direction: PinDirection::Output,
+                pin_type: PinType::Exec,
+                default_value: None,
+            },
+        ],
+        config: BTreeMap::from([("channel".into(), BlueprintValue::String("cast_once".into()))]),
+    });
+    graph.add_node(BlueprintNode {
+        id: "teleport".into(),
+        title: "Teleport".into(),
+        kind: BlueprintNodeKind::TeleportEntity,
+        position: [340.0, 90.0],
+        pins: vec![
+            BlueprintPin {
+                name: "exec_in".into(),
+                direction: PinDirection::Input,
+                pin_type: PinType::Exec,
+                default_value: None,
+            },
+            BlueprintPin {
+                name: "exec_out".into(),
+                direction: PinDirection::Output,
+                pin_type: PinType::Exec,
+                default_value: None,
+            },
+        ],
+        config: BTreeMap::from([("position".into(), BlueprintValue::Vec3([12.0, 3.0, -8.0]))]),
+    });
+
+    assert!(
+        graph
+            .connect("start", "exec_out", "loop", "exec_in")
+            .is_ok()
+    );
+    assert!(
+        graph
+            .connect("loop", "loop_body", "spend", "exec_in")
+            .is_ok()
+    );
+    assert!(graph.connect("spend", "true", "once", "exec_in").is_ok());
+    assert!(graph.connect("once", "exec_out", "msg", "exec_in").is_ok());
+    assert!(
+        graph
+            .connect("loop", "completed", "teleport", "exec_in")
+            .is_ok()
+    );
+
+    let steps = vm.execute_event(
+        &mut graph,
+        &BlueprintNodeKind::EventBeginPlay,
+        Some(entity),
+        &mut world,
+    );
+    assert!(steps.is_ok());
+    assert_eq!(
+        graph.variables.get("mana"),
+        Some(&BlueprintValue::Float(20.0))
+    );
+    assert_eq!(vm.message_queue.len(), 1);
+    assert_eq!(vm.message_queue[0].0, "cast_once");
+    assert_eq!(vm.pending_effects.len(), 3);
+    if let Some(e) = world.identities.get_entity(entity)
+        && let Some(tf) = world.world.get::<Transform3D>(e)
+    {
+        assert_eq!(tf.position, [12.0, 3.0, -8.0]);
+    }
+}

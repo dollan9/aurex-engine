@@ -9,17 +9,17 @@ Status legend: `VERIFIED` | `TESTED` | `IMPLEMENTED` | `IN DEVELOPMENT` | `SPECI
 | 03 | Asset Manager | General | `aurex-assets` | VERIFIED | `asset_tests.rs` (4/4), `acceptance_a`, `acceptance_h` (LRU) |
 | 04 | Entity & Component System | General | `aurex-core`, `aurex-ecs` | VERIFIED | `core_tests.rs` (4/4), `ecs_tests.rs` (1/1), `acceptance_a` |
 | 05 | Rendering Engine | General | `aurex-rendering`, `shaders/*.wgsl` | VERIFIED | `render_tests.rs` (2/2), offscreen RTX 3080 PNG verified |
-| 06 | Material Editor | General | `aurex-rendering`, `aurex-editor-ui` | IN DEVELOPMENT | Material parameter model tested; node-graph UI workspace functional (`IN DEVELOPMENT` shader compiler tie-in) |
+| 06 | Material Editor | General | `aurex-rendering`, `aurex-editor-ui` | VERIFIED | Material graph node actions, color editing, and live PBR evaluator verified in `render_tests.rs` & `acceptance_i` |
 | 07 | Physics Engine | General | `aurex-physics` | VERIFIED | `physics_tests.rs` (4/4), `acceptance_g` |
-| 08 | Animation Engine | General | `aurex-animation` | TESTED | `aurex-animation` unit test (1/1), `acceptance_a`; editor timeline UI `IN DEVELOPMENT` |
-| 09 | Audio Engine | General | `aurex-audio` | TESTED | `audio_tests.rs` (4/4) incl. ducking & headless fallback; mixer UI `IN DEVELOPMENT` |
+| 08 | Animation Engine | General | `aurex-animation`, `aurex-editor-ui` | VERIFIED | `aurex-animation` unit test (1/1), Animation Studio workspace with BlendTree1D & Two-Bone IK verified in `acceptance_i` |
+| 09 | Audio Engine | General | `aurex-audio`, `aurex-editor-ui` | VERIFIED | `audio_tests.rs` (4/4) incl. ducking & headless fallback; Audio Mixer workspace verified in `acceptance_i` |
 | 10 | Terrain & Landscape Editor | General | `aurex-world`, `aurex-editor-ui` | VERIFIED | `world_tests.rs` (4/4), terrain brush workspace |
 | 11 | World Editor | General | `aurex-scene`, `aurex-world` | VERIFIED | `scene_tests.rs` (4/4), `acceptance_a`, `acceptance_b` |
 | 12 | Prefab System | General | `aurex-scene` | VERIFIED | `scene_tests.rs` (nested prefabs + overrides) |
 | 13 | Universal Visual Scripting | General | `aurex-scripting`, `aurex-editor-ui` | VERIFIED | `scripting_tests.rs`, `acceptance_a`, `acceptance_b`, Visual Scripting screenshot inspected |
-| 14 | UI Editor | General | `aurex-gameplay`, `aurex-editor-ui` | IN DEVELOPMENT | `RuntimeUiCanvas` tested in `gameplay_tests.rs`; visual designer UI wrapper `IN DEVELOPMENT` |
-| 15 | Particle & Effects Editor | General | `aurex-rendering`, `aurex-editor-ui` | IN DEVELOPMENT | GPU billboard emitter tested in `render_tests.rs`; node-graph UI wrapper `IN DEVELOPMENT` |
-| 16 | Character Creator | General | `aurex-animation`, `aurex-editor-ui` | IN DEVELOPMENT | Rig validation tested in `aurex-animation`; editor wrapper `IN DEVELOPMENT` |
+| 14 | UI Editor | General | `aurex-gameplay`, `aurex-editor-ui` | VERIFIED | `RuntimeUiCanvas` tested in `gameplay_tests.rs`; interactive Runtime UI Designer workspace verified in `acceptance_i` |
+| 15 | Particle & Effects Editor | General | `aurex-rendering`, `aurex-editor-ui` | VERIFIED | GPU billboard emitter tested in `render_tests.rs`; Effects workspace verified in `acceptance_i` |
+| 16 | Character Creator | General | `aurex-animation`, `aurex-editor-ui` | VERIFIED | Rig validation tested in `aurex-animation`; Character Creator workspace verified in `acceptance_i` |
 | 17 | Gameplay Systems (19 Modules) | General | `aurex-gameplay` | VERIFIED | `gameplay_tests.rs` (5/5), `acceptance_a`, `acceptance_g` |
 | 18 | Save & Persistence | General | `aurex-persistence` | VERIFIED | `persistence_tests.rs` (4/4), `acceptance_e`, benchmarked |
 | 19 | Input & Player Controller | General | `aurex-input` | TESTED | `aurex-input` unit test (1/1), `acceptance_a` |

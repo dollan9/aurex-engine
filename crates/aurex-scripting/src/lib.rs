@@ -9,9 +9,9 @@ pub mod mods;
 pub mod plugins;
 
 pub use blueprint::{
-    BlueprintDebugger, BlueprintExecTrace, BlueprintGraph, BlueprintNode, BlueprintNodeKind,
-    BlueprintPin, BlueprintValue, BlueprintVm, BlueprintWire, CustomBlueprintNodeFn,
-    CustomNodeRegistry, PinDirection, PinType,
+    BlueprintDebugger, BlueprintEffect, BlueprintExecTrace, BlueprintGraph, BlueprintNode,
+    BlueprintNodeKind, BlueprintPin, BlueprintValue, BlueprintVm, BlueprintWire,
+    CustomBlueprintNodeFn, CustomNodeRegistry, PinDirection, PinType,
 };
 pub use compiler::{DiagnosticSeverity, ScriptDiagnostic, ScriptManager, SymbolLocation};
 pub use mods::{ModDependency, ModLoadPlan, ModManager, ModManifest};

@@ -1573,3 +1573,294 @@ impl PowerGrid {
         }
     }
 }
+
+// ============================================================================
+// 20. Resource Pools & Abilities (Mana / Stamina / Energy / Shield / Cooldowns)
+// ============================================================================
+
+/// Generic resource pool usable for mana, stamina, shield, oxygen, or sci-fi energy.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ResourcePoolSpec {
+    pub id: String,
+    pub current: f32,
+    pub max: f32,
+    pub regen_per_sec: f32,
+}
+
+impl ResourcePoolSpec {
+    #[must_use]
+    pub fn new(id: impl Into<String>, current: f32, max: f32, regen_per_sec: f32) -> Self {
+        let cap = max.max(0.0);
+        Self {
+            id: id.into(),
+            current: current.clamp(0.0, cap),
+            max: cap,
+            regen_per_sec,
+        }
+    }
+}
+
+/// Multi-resource component attached to characters, vehicles, or devices.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ResourcePoolSet {
+    pub pools: BTreeMap<String, ResourcePoolSpec>,
+}
+
+impl ResourcePoolSet {
+    pub fn define_pool(&mut self, pool: ResourcePoolSpec) {
+        self.pools.insert(pool.id.clone(), pool);
+    }
+
+    #[must_use]
+    pub fn can_afford(&self, id: &str, amount: f32) -> bool {
+        self.pools
+            .get(id)
+            .is_some_and(|p| amount >= 0.0 && p.current >= amount)
+    }
+
+    pub fn spend(&mut self, id: &str, amount: f32) -> EngineResult<f32> {
+        if !amount.is_finite() || amount < 0.0 {
+            return Err(EngineError::invalid_input("Spend amount must be >= 0"));
+        }
+        let pool = self
+            .pools
+            .get_mut(id)
+            .ok_or_else(|| EngineError::not_found(format!("Resource pool '{id}' not found")))?;
+        if pool.current < amount {
+            return Err(EngineError::validation(format!(
+                "Insufficient resource '{id}': have {:.2}, need {:.2}",
+                pool.current, amount
+            )));
+        }
+        pool.current = (pool.current - amount).max(0.0);
+        Ok(pool.current)
+    }
+
+    pub fn restore(&mut self, id: &str, amount: f32) -> EngineResult<f32> {
+        if !amount.is_finite() || amount < 0.0 {
+            return Err(EngineError::invalid_input("Restore amount must be >= 0"));
+        }
+        let pool = self
+            .pools
+            .get_mut(id)
+            .ok_or_else(|| EngineError::not_found(format!("Resource pool '{id}' not found")))?;
+        pool.current = (pool.current + amount).min(pool.max);
+        Ok(pool.current)
+    }
+
+    pub fn tick_regen(&mut self, dt_seconds: f32) {
+        if !dt_seconds.is_finite() || dt_seconds <= 0.0 {
+            return;
+        }
+        for pool in self.pools.values_mut() {
+            pool.current = (pool.current + pool.regen_per_sec * dt_seconds).clamp(0.0, pool.max);
+        }
+    }
+}
+
+/// Data-driven ability definition usable across RPG spells, sci-fi gadgets, and combat skills.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AbilitySpec {
+    pub id: String,
+    pub name: String,
+    pub resource_id: String,
+    pub cost: f32,
+    pub cooldown_secs: f32,
+    pub power: f32,
+    pub range_m: f32,
+}
+
+/// Manages registered abilities and per-entity activation cooldowns.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct AbilitySystem {
+    pub abilities: BTreeMap<String, AbilitySpec>,
+    pub cooldown_remaining: BTreeMap<(EntityUuid, String), f32>,
+}
+
+impl AbilitySystem {
+    pub fn register_ability(&mut self, spec: AbilitySpec) {
+        self.abilities.insert(spec.id.clone(), spec);
+    }
+
+    #[must_use]
+    pub fn remaining_cooldown(&self, caster: EntityUuid, ability_id: &str) -> f32 {
+        self.cooldown_remaining
+            .get(&(caster, ability_id.to_string()))
+            .copied()
+            .unwrap_or(0.0)
+    }
+
+    pub fn try_activate(
+        &mut self,
+        caster: EntityUuid,
+        ability_id: &str,
+        pools: &mut ResourcePoolSet,
+    ) -> EngineResult<f32> {
+        let spec = self
+            .abilities
+            .get(ability_id)
+            .ok_or_else(|| EngineError::not_found(format!("Ability '{ability_id}' not found")))?
+            .clone();
+        let cd = self.remaining_cooldown(caster, ability_id);
+        if cd > 0.0 {
+            return Err(EngineError::validation(format!(
+                "Ability '{ability_id}' on cooldown ({cd:.2}s remaining)"
+            )));
+        }
+        if spec.cost > 0.0 && !spec.resource_id.is_empty() {
+            pools.spend(&spec.resource_id, spec.cost)?;
+        }
+        if spec.cooldown_secs > 0.0 {
+            self.cooldown_remaining
+                .insert((caster, ability_id.to_string()), spec.cooldown_secs);
+        }
+        Ok(spec.power)
+    }
+
+    pub fn tick_cooldowns(&mut self, dt_seconds: f32) {
+        if !dt_seconds.is_finite() || dt_seconds <= 0.0 {
+            return;
+        }
+        for rem in self.cooldown_remaining.values_mut() {
+            *rem = (*rem - dt_seconds).max(0.0);
+        }
+        self.cooldown_remaining.retain(|_, v| *v > 0.0);
+    }
+}
+
+// ============================================================================
+// 21. Spatial Zones (Portals & Dynamic Gravity Volumes)
+// ============================================================================
+
+/// Spatial teleporter volume connecting two world positions and facing yaw.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PortalLink {
+    pub id: String,
+    pub source_pos: [f32; 3],
+    pub source_radius: f32,
+    pub dest_pos: [f32; 3],
+    pub dest_yaw_deg: f32,
+    pub bidirectional: bool,
+}
+
+/// Gravity evaluation rule inside a spatial zone.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum GravityMode {
+    Directional {
+        vector: [f32; 3],
+    },
+    ZeroG,
+    RadialPlanet {
+        center: [f32; 3],
+        surface_gravity: f32,
+    },
+}
+
+/// Axis-aligned volume overriding world gravity with priority resolution.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GravityZone {
+    pub id: String,
+    pub min: [f32; 3],
+    pub max: [f32; 3],
+    pub priority: i32,
+    pub mode: GravityMode,
+}
+
+impl GravityZone {
+    #[must_use]
+    pub fn contains(&self, pos: [f32; 3]) -> bool {
+        pos[0] >= self.min[0]
+            && pos[0] <= self.max[0]
+            && pos[1] >= self.min[1]
+            && pos[1] <= self.max[1]
+            && pos[2] >= self.min[2]
+            && pos[2] <= self.max[2]
+    }
+}
+
+/// Registry of teleporter portals and custom gravity volumes (zero-G, directional, planetary).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SpatialZoneSystem {
+    pub portals: Vec<PortalLink>,
+    pub gravity_zones: Vec<GravityZone>,
+    pub default_gravity: [f32; 3],
+}
+
+impl Default for SpatialZoneSystem {
+    fn default() -> Self {
+        Self {
+            portals: Vec::new(),
+            gravity_zones: Vec::new(),
+            default_gravity: [0.0, -9.81, 0.0],
+        }
+    }
+}
+
+impl SpatialZoneSystem {
+    pub fn add_portal(&mut self, portal: PortalLink) {
+        self.portals.push(portal);
+    }
+
+    pub fn add_gravity_zone(&mut self, zone: GravityZone) {
+        self.gravity_zones.push(zone);
+    }
+
+    #[must_use]
+    pub fn evaluate_gravity_at(&self, pos: [f32; 3]) -> [f32; 3] {
+        let best = self
+            .gravity_zones
+            .iter()
+            .filter(|z| z.contains(pos))
+            .max_by_key(|z| z.priority);
+
+        let Some(zone) = best else {
+            return self.default_gravity;
+        };
+
+        match zone.mode {
+            GravityMode::Directional { vector } => vector,
+            GravityMode::ZeroG => [0.0, 0.0, 0.0],
+            GravityMode::RadialPlanet {
+                center,
+                surface_gravity,
+            } => {
+                let dx = center[0] - pos[0];
+                let dy = center[1] - pos[1];
+                let dz = center[2] - pos[2];
+                let len = (dx * dx + dy * dy + dz * dz).sqrt();
+                if len > 1e-5 {
+                    [
+                        dx / len * surface_gravity,
+                        dy / len * surface_gravity,
+                        dz / len * surface_gravity,
+                    ]
+                } else {
+                    [0.0, 0.0, 0.0]
+                }
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn try_traverse_portal(&self, pos: [f32; 3]) -> Option<([f32; 3], f32)> {
+        for portal in &self.portals {
+            let r_sq = portal.source_radius.max(0.1) * portal.source_radius.max(0.1);
+            let d_src = dist_sq(pos, portal.source_pos);
+            if d_src <= r_sq {
+                return Some((portal.dest_pos, portal.dest_yaw_deg));
+            }
+            if portal.bidirectional && dist_sq(pos, portal.dest_pos) <= r_sq {
+                return Some((portal.source_pos, portal.dest_yaw_deg + 180.0));
+            }
+        }
+        None
+    }
+}
+
+fn dist_sq(a: [f32; 3], b: [f32; 3]) -> f32 {
+    let dx = a[0] - b[0];
+    let dy = a[1] - b[1];
+    let dz = a[2] - b[2];
+    dx * dx + dy * dy + dz * dz
+}

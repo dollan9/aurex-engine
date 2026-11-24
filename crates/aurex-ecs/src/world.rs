@@ -139,6 +139,78 @@ impl AurexWorld {
         Ok(())
     }
 
+    /// Detaches a registered component from `uuid`, returning whether it was present.
+    pub fn remove_component(&mut self, uuid: EntityUuid, type_id: &str) -> EngineResult<bool> {
+        let entity = self
+            .identities
+            .get_entity(uuid)
+            .ok_or_else(|| EngineError::not_found(format!("Entity {uuid} not found")))?;
+        let mut dyn_comps = self
+            .world
+            .get_mut::<DynamicComponents>(entity)
+            .ok_or_else(|| EngineError::not_found("DynamicComponents missing on entity"))?;
+        Ok(dyn_comps.remove(type_id).is_some())
+    }
+
+    /// Assigns `parent_uuid` (`None` detaches to root) and maintains bidirectional Hierarchy links while blocking cycles.
+    pub fn set_parent(
+        &mut self,
+        child_uuid: EntityUuid,
+        parent_uuid: Option<EntityUuid>,
+    ) -> EngineResult<()> {
+        if parent_uuid == Some(child_uuid) {
+            return Err(EngineError::validation("Entity cannot parent itself"));
+        }
+        let child_ent = self.identities.get_entity(child_uuid).ok_or_else(|| {
+            EngineError::not_found(format!("Child entity {child_uuid} not found"))
+        })?;
+        if let Some(p_uuid) = parent_uuid {
+            if self.identities.get_entity(p_uuid).is_none() {
+                return Err(EngineError::not_found(format!(
+                    "Parent entity {p_uuid} not found"
+                )));
+            }
+            let mut cursor = Some(p_uuid);
+            let mut steps = 0usize;
+            while let Some(curr) = cursor {
+                if curr == child_uuid {
+                    return Err(EngineError::validation("Hierarchy cycle detected"));
+                }
+                if steps > 1024 {
+                    break;
+                }
+                steps += 1;
+                cursor = self
+                    .identities
+                    .get_entity(curr)
+                    .and_then(|e| self.world.get::<Hierarchy>(e))
+                    .and_then(|h| h.parent);
+            }
+        }
+
+        let old_parent = self
+            .world
+            .get::<Hierarchy>(child_ent)
+            .and_then(|h| h.parent);
+        if let Some(old_p) = old_parent
+            && let Some(old_p_ent) = self.identities.get_entity(old_p)
+            && let Some(mut h) = self.world.get_mut::<Hierarchy>(old_p_ent)
+        {
+            h.children.retain(|id| *id != child_uuid);
+        }
+        if let Some(mut child_h) = self.world.get_mut::<Hierarchy>(child_ent) {
+            child_h.parent = parent_uuid;
+        }
+        if let Some(new_p) = parent_uuid
+            && let Some(new_p_ent) = self.identities.get_entity(new_p)
+            && let Some(mut new_h) = self.world.get_mut::<Hierarchy>(new_p_ent)
+            && !new_h.children.contains(&child_uuid)
+        {
+            new_h.children.push(child_uuid);
+        }
+        Ok(())
+    }
+
     pub fn set_property(
         &mut self,
         uuid: EntityUuid,

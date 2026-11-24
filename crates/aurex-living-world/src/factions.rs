@@ -608,3 +608,42 @@ impl OffscreenRaidEngine {
         Ok(promoted)
     }
 }
+
+/// Persistent autonomous trade caravan connecting two settlements along a regional route.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TradeCaravan {
+    pub caravan_id: EntityUuid,
+    pub faction_id: FactionId,
+    pub origin_settlement: EntityUuid,
+    pub destination_settlement: EntityUuid,
+    pub trader_ids: Vec<EntityUuid>,
+    pub position: [f32; 3],
+    pub progress: f32,
+    pub inventory: BTreeMap<String, u32>,
+    pub alive: bool,
+}
+
+impl TradeCaravan {
+    #[must_use]
+    pub fn new(
+        caravan_id: EntityUuid,
+        faction_id: FactionId,
+        origin_settlement: EntityUuid,
+        destination_settlement: EntityUuid,
+        trader_ids: Vec<EntityUuid>,
+        position: [f32; 3],
+        inventory: BTreeMap<String, u32>,
+    ) -> Self {
+        Self {
+            caravan_id,
+            faction_id,
+            origin_settlement,
+            destination_settlement,
+            trader_ids,
+            position,
+            progress: 0.0,
+            inventory,
+            alive: true,
+        }
+    }
+}

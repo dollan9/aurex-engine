@@ -327,9 +327,11 @@ dependencies = [
  "aurex-persistence",
  "aurex-physics",
  "aurex-project",
+ "aurex-rendering",
  "aurex-scene",
  "aurex-scripting",
  "aurex-session",
+ "aurex-world",
  "egui",
  "serde_json",
  "tempfile",
@@ -383,7 +385,6 @@ dependencies = [
  "aurex-assets",
  "aurex-core",
  "aurex-ecs",
- "aurex-persistence",
  "aurex-profiler",
  "aurex-project",
  "aurex-scene",
@@ -417,7 +418,6 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.21",
- "tracing",
 ]
 
 [[package]]
@@ -445,7 +445,9 @@ dependencies = [
 name = "aurex-editor-ui"
 version = "0.1.0"
 dependencies = [
+ "aurex-animation",
  "aurex-assets",
+ "aurex-audio",
  "aurex-commands",
  "aurex-core",
  "aurex-ecs",
@@ -487,10 +489,8 @@ dependencies = [
 name = "aurex-input"
 version = "0.1.0"
 dependencies = [
- "aurex-core",
  "glam 0.34.3",
  "serde",
- "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -499,14 +499,12 @@ version = "0.1.0"
 dependencies = [
  "aurex-core",
  "aurex-ecs",
- "aurex-persistence",
  "aurex-scene",
  "glam 0.34.3",
  "rayon",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
- "tracing",
  "uuid",
 ]
 
@@ -535,7 +533,6 @@ dependencies = [
  "sha2",
  "tempfile",
  "thiserror 2.0.21",
- "tracing",
  "zstd",
 ]
 
@@ -549,7 +546,6 @@ dependencies = [
  "rapier3d",
  "serde",
  "thiserror 2.0.21",
- "tracing",
 ]
 
 [[package]]
@@ -560,7 +556,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sysinfo",
- "tracing",
 ]
 
 [[package]]
@@ -573,7 +568,6 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "toml",
- "tracing",
  "uuid",
 ]
 
@@ -605,7 +599,6 @@ dependencies = [
  "aurex-core",
  "aurex-ecs",
  "aurex-living-world",
- "aurex-persistence",
  "aurex-physics",
  "aurex-project",
  "aurex-rendering",
@@ -629,7 +622,6 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
- "tracing",
 ]
 
 [[package]]
@@ -643,7 +635,6 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
- "tracing",
  "uuid",
 ]
 
@@ -687,7 +678,6 @@ name = "aurex-world"
 version = "0.1.0"
 dependencies = [
  "aurex-core",
- "glam 0.34.3",
  "image",
  "serde",
  "serde_json",
