@@ -1,0 +1,36 @@
+[package]
+name = "aurex-editor-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+aurex-core = { workspace = true }
+aurex-ecs = { workspace = true }
+aurex-project = { workspace = true }
+aurex-assets = { workspace = true }
+aurex-scene = { workspace = true }
+aurex-persistence = { workspace = true }
+aurex-profiler = { workspace = true }
+aurex-commands = { workspace = true }
+aurex-rendering = { workspace = true }
+aurex-scripting = { workspace = true }
+aurex-living-world = { workspace = true }
+aurex-world = { workspace = true }
+aurex-gameplay = { workspace = true }
+aurex-session = { workspace = true }
+egui = { workspace = true }
+egui_dock = { workspace = true }
+rfd = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+syntect = { workspace = true }
+glam = { workspace = true }
+wgpu = { workspace = true }
+
+[dev-dependencies]
+egui_kittest = { workspace = true }
+tempfile = { workspace = true }

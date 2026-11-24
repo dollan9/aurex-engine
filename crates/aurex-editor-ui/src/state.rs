@@ -1,0 +1,595 @@
+#![forbid(unsafe_code)]
+
+use crate::theme::{AurexPalette, EditorThemeMode};
+use aurex_core::{EngineSettings, EntityUuid, FeatureStatus, RenderingProfile};
+use aurex_gameplay::GameplayModuleId;
+use aurex_project::{ModuleSelection, NetworkMode, ProjectTemplateKind, TargetPlatform};
+use aurex_rendering::{CameraMode, GizmoMode, MaterialGraph, RenderMode, ViewportCamera};
+use aurex_scripting::ScriptDiagnostic;
+use egui_dock::DockState;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+use std::path::PathBuf;
+
+/// All 26 mandatory Editor Workspaces.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum WorkspaceKind {
+    Project,
+    World,
+    Terrain,
+    Assets,
+    Materials,
+    Animation,
+    Characters,
+    NpcEngine,
+    BrainEditor,
+    Creatures,
+    Factions,
+    WorldGenerator,
+    Simulation,
+    WorldObserver,
+    Gameplay,
+    VisualScripting,
+    UiDesigner,
+    Audio,
+    Effects,
+    AiAgents,
+    Profiler,
+    Debugger,
+    Plugins,
+    Build,
+    Settings,
+    ScriptEditor,
+}
+
+impl WorkspaceKind {
+    #[must_use]
+    pub fn all() -> &'static [Self] {
+        &[
+            Self::Project,
+            Self::World,
+            Self::Terrain,
+            Self::Assets,
+            Self::Materials,
+            Self::Animation,
+            Self::Characters,
+            Self::NpcEngine,
+            Self::BrainEditor,
+            Self::Creatures,
+            Self::Factions,
+            Self::WorldGenerator,
+            Self::Simulation,
+            Self::WorldObserver,
+            Self::Gameplay,
+            Self::VisualScripting,
+            Self::UiDesigner,
+            Self::Audio,
+            Self::Effects,
+            Self::AiAgents,
+            Self::Profiler,
+            Self::Debugger,
+            Self::Plugins,
+            Self::Build,
+            Self::Settings,
+            Self::ScriptEditor,
+        ]
+    }
+
+    #[must_use]
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Project => "Project",
+            Self::World => "World",
+            Self::Terrain => "Terrain",
+            Self::Assets => "Assets",
+            Self::Materials => "Materials",
+            Self::Animation => "Animation",
+            Self::Characters => "Characters",
+            Self::NpcEngine => "NPC Engine",
+            Self::BrainEditor => "Brain Editor",
+            Self::Creatures => "Creatures",
+            Self::Factions => "Factions",
+            Self::WorldGenerator => "World Generator",
+            Self::Simulation => "Simulation",
+            Self::WorldObserver => "World Observer",
+            Self::Gameplay => "Gameplay",
+            Self::VisualScripting => "Visual Scripting",
+            Self::UiDesigner => "UI Designer",
+            Self::Audio => "Audio",
+            Self::Effects => "Effects",
+            Self::AiAgents => "AI Agents",
+            Self::Profiler => "Profiler",
+            Self::Debugger => "Debugger",
+            Self::Plugins => "Plugins",
+            Self::Build => "Build",
+            Self::Settings => "Settings",
+            Self::ScriptEditor => "Script Editor",
+        }
+    }
+
+    #[must_use]
+    pub fn backend_status(&self) -> FeatureStatus {
+        match self {
+            Self::Project
+            | Self::World
+            | Self::Assets
+            | Self::Terrain
+            | Self::NpcEngine
+            | Self::BrainEditor
+            | Self::Creatures
+            | Self::Factions
+            | Self::WorldGenerator
+            | Self::Simulation
+            | Self::WorldObserver
+            | Self::Gameplay
+            | Self::VisualScripting
+            | Self::AiAgents
+            | Self::Profiler
+            | Self::Debugger
+            | Self::Plugins
+            | Self::Build
+            | Self::Settings
+            | Self::ScriptEditor => FeatureStatus::Implemented,
+            Self::Materials
+            | Self::Animation
+            | Self::Characters
+            | Self::UiDesigner
+            | Self::Audio
+            | Self::Effects => FeatureStatus::InDevelopment,
+        }
+    }
+
+    #[must_use]
+    pub fn from_cli_name(name: &str) -> Option<Self> {
+        let low = name
+            .trim()
+            .to_ascii_lowercase()
+            .replace(['_', ' ', '-'], "");
+        Self::all()
+            .iter()
+            .copied()
+            .find(|w| w.label().to_ascii_lowercase().replace(' ', "") == low)
+    }
+}
+
+/// All 10 specialized sub-editors inside Gameplay / Domain views.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SpecializedEditorKind {
+    Relationships,
+    Economy,
+    Inventory,
+    Crafting,
+    Skills,
+    Weapons,
+    Vehicles,
+    Physics,
+    Saves,
+    Networking,
+}
+
+impl SpecializedEditorKind {
+    #[must_use]
+    pub fn all() -> &'static [Self] {
+        &[
+            Self::Relationships,
+            Self::Economy,
+            Self::Inventory,
+            Self::Crafting,
+            Self::Skills,
+            Self::Weapons,
+            Self::Vehicles,
+            Self::Physics,
+            Self::Saves,
+            Self::Networking,
+        ]
+    }
+
+    #[must_use]
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Relationships => "Relationships",
+            Self::Economy => "Economy",
+            Self::Inventory => "Inventory",
+            Self::Crafting => "Crafting",
+            Self::Skills => "Skills",
+            Self::Weapons => "Weapons",
+            Self::Vehicles => "Vehicles",
+            Self::Physics => "Physics",
+            Self::Saves => "Saves",
+            Self::Networking => "Networking",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum BottomTabKind {
+    AssetBrowser,
+    Console,
+    OutputLog,
+    Problems,
+    Terminal,
+    BuildOutput,
+    AiActivity,
+    Profiler,
+    Timeline,
+    Debugger,
+}
+
+impl BottomTabKind {
+    #[must_use]
+    pub fn all() -> &'static [Self] {
+        &[
+            Self::AssetBrowser,
+            Self::Console,
+            Self::OutputLog,
+            Self::Problems,
+            Self::Terminal,
+            Self::BuildOutput,
+            Self::AiActivity,
+            Self::Profiler,
+            Self::Timeline,
+            Self::Debugger,
+        ]
+    }
+
+    #[must_use]
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::AssetBrowser => "Asset Browser",
+            Self::Console => "Console",
+            Self::OutputLog => "Output Log",
+            Self::Problems => "Problems",
+            Self::Terminal => "Terminal",
+            Self::BuildOutput => "Build Output",
+            Self::AiActivity => "AI Activity",
+            Self::Profiler => "Profiler",
+            Self::Timeline => "Timeline",
+            Self::Debugger => "Debugger",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProjectManagerSection {
+    NewGame,
+    OpenGame,
+    RecentProjects,
+    AllProjects,
+    ImportProject,
+    DuplicateProject,
+    RenameProject,
+    ProjectTemplates,
+    AssetLibrary,
+    PluginManager,
+    EngineSettings,
+    AiConnections,
+    Documentation,
+}
+
+impl ProjectManagerSection {
+    #[must_use]
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::NewGame => "New Game",
+            Self::OpenGame => "Open Game",
+            Self::RecentProjects => "Recent Projects",
+            Self::AllProjects => "All Projects",
+            Self::ImportProject => "Import Project",
+            Self::DuplicateProject => "Duplicate Project",
+            Self::RenameProject => "Rename Project",
+            Self::ProjectTemplates => "Project Templates",
+            Self::AssetLibrary => "Asset Library",
+            Self::PluginManager => "Plugin Manager",
+            Self::EngineSettings => "Engine Settings",
+            Self::AiConnections => "AI Connections",
+            Self::Documentation => "Documentation",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct NewGameWizardState {
+    pub template: ProjectTemplateKind,
+    pub game_name: String,
+    pub location: String,
+    pub description: String,
+    pub icon_path: String,
+    pub target_linux: bool,
+    pub target_windows: bool,
+    pub rendering_profile: RenderingProfile,
+    pub network_mode: NetworkMode,
+    pub rust_scripting: bool,
+    pub visual_scripting: bool,
+    pub living_world: bool,
+    pub npc_engine: bool,
+    pub terrain_worldgen: bool,
+    pub starter_content: bool,
+    pub git_integration: bool,
+    pub ai_integration: bool,
+    pub enabled_gameplay: BTreeSet<GameplayModuleId>,
+}
+
+impl Default for NewGameWizardState {
+    fn default() -> Self {
+        Self {
+            template: ProjectTemplateKind::EmptyProject,
+            game_name: "Untitled Game".to_string(),
+            location: "/home/dollan/Workspace/AurexProjects".to_string(),
+            description: String::new(),
+            icon_path: String::new(),
+            target_linux: true,
+            target_windows: true,
+            rendering_profile: RenderingProfile::Balanced,
+            network_mode: NetworkMode::Singleplayer,
+            rust_scripting: true,
+            visual_scripting: true,
+            living_world: false,
+            npc_engine: false,
+            terrain_worldgen: false,
+            starter_content: false,
+            git_integration: true,
+            ai_integration: true,
+            enabled_gameplay: BTreeSet::new(),
+        }
+    }
+}
+
+impl NewGameWizardState {
+    #[must_use]
+    pub fn to_modules(&self) -> ModuleSelection {
+        ModuleSelection {
+            rust_scripting: self.rust_scripting,
+            visual_scripting: self.visual_scripting,
+            living_world: self.living_world,
+            npc_engine: self.npc_engine,
+            terrain_and_worldgen: self.terrain_worldgen,
+            physics: true,
+            audio: true,
+            networking: self.network_mode == NetworkMode::Multiplayer,
+            modding: false,
+            gameplay_modules: self
+                .enabled_gameplay
+                .iter()
+                .map(|m| m.id_str().to_string())
+                .collect(),
+        }
+    }
+
+    #[must_use]
+    pub fn to_platforms(&self) -> Vec<TargetPlatform> {
+        let mut p = Vec::new();
+        if self.target_linux {
+            p.push(TargetPlatform::LinuxX64);
+        }
+        if self.target_windows {
+            p.push(TargetPlatform::WindowsX64);
+        }
+        if p.is_empty() {
+            p.push(TargetPlatform::LinuxX64);
+        }
+        p
+    }
+}
+
+/// Docked panel identifiers inside the Main Editor `DockArea`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum DockTab {
+    WorldOutliner,
+    Viewport3D,
+    WorkspaceCanvas,
+    Inspector,
+    BottomDeck,
+}
+
+impl DockTab {
+    #[must_use]
+    pub fn title(&self) -> &'static str {
+        match self {
+            Self::WorldOutliner => "World Outliner",
+            Self::Viewport3D => "3D Viewport",
+            Self::WorkspaceCanvas => "Active Workspace",
+            Self::Inspector => "Inspector",
+            Self::BottomDeck => "Bottom Panel",
+        }
+    }
+}
+
+#[must_use]
+pub fn default_dock_state() -> DockState<DockTab> {
+    let mut dock = DockState::new(vec![DockTab::Viewport3D, DockTab::WorkspaceCanvas]);
+    let surface = dock.main_surface_mut();
+    let [center, _right] =
+        surface.split_right(egui_dock::NodeIndex::root(), 0.77, vec![DockTab::Inspector]);
+    let [center_main, _left] = surface.split_left(center, 0.23, vec![DockTab::WorldOutliner]);
+    let [_top, _bottom] = surface.split_below(center_main, 0.72, vec![DockTab::BottomDeck]);
+    dock
+}
+
+#[derive(Debug, Clone)]
+pub struct ScriptEditorState {
+    pub active_file: Option<PathBuf>,
+    pub buffer: String,
+    pub diagnostics: Vec<ScriptDiagnostic>,
+    pub find_query: String,
+    pub replace_query: String,
+    pub show_line_numbers: bool,
+    pub last_compile_output: String,
+}
+
+impl Default for ScriptEditorState {
+    fn default() -> Self {
+        Self {
+            active_file: None,
+            buffer: "#![forbid(unsafe_code)]\n\n// Open or create a Rust script file from the project tree.\n".to_string(),
+            diagnostics: Vec::new(),
+            find_query: String::new(),
+            replace_query: String::new(),
+            show_line_numbers: true,
+            last_compile_output: String::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct NodeCanvasState {
+    pub pan: [f32; 2],
+    pub zoom: f32,
+    pub active_blueprint: String,
+    pub active_brain: String,
+    pub selected_node_id: Option<String>,
+    pub wire_source_node: Option<String>,
+    pub search_query: String,
+}
+
+impl Default for NodeCanvasState {
+    fn default() -> Self {
+        Self {
+            pan: [0.0, 0.0],
+            zoom: 1.0,
+            active_blueprint: String::new(),
+            active_brain: String::new(),
+            selected_node_id: None,
+            wire_source_node: None,
+            search_query: String::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct WorldObserverState {
+    pub pan: [f32; 2],
+    pub zoom: f32,
+    pub selected_npc: Option<EntityUuid>,
+    pub show_chunks: bool,
+    pub show_routes: bool,
+    pub show_settlements: bool,
+    pub show_groups: bool,
+    pub sim_speed: f64,
+}
+
+impl Default for WorldObserverState {
+    fn default() -> Self {
+        Self {
+            pan: [0.0, 0.0],
+            zoom: 1.0,
+            selected_npc: None,
+            show_chunks: true,
+            show_routes: true,
+            show_settlements: true,
+            show_groups: true,
+            sim_speed: 1.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct EditorUiState {
+    pub show_project_manager: bool,
+    pub pm_section: ProjectManagerSection,
+    pub wizard: NewGameWizardState,
+    pub open_path_input: String,
+    pub duplicate_source_input: String,
+    pub duplicate_dest_input: String,
+    pub duplicate_name_input: String,
+    pub rename_path_input: String,
+    pub rename_name_input: String,
+    pub theme_mode: EditorThemeMode,
+    pub settings: EngineSettings,
+    pub active_workspace: WorkspaceKind,
+    pub active_specialized: SpecializedEditorKind,
+    pub active_bottom_tab: BottomTabKind,
+    pub outliner_search: String,
+    pub outliner_selected: Option<EntityUuid>,
+    pub viewport_camera: ViewportCamera,
+    pub camera_mode: CameraMode,
+    pub render_mode: RenderMode,
+    pub gizmo_mode: GizmoMode,
+    pub local_space: bool,
+    pub pivot_center: bool,
+    pub grid_snap: bool,
+    pub rotation_snap: bool,
+    pub viewport_maximized: bool,
+    pub command_palette_open: bool,
+    pub command_palette_query: String,
+    pub console_input: String,
+    pub console_logs: Vec<String>,
+    pub build_output_logs: Vec<String>,
+    pub status_banner: String,
+    pub dirty: bool,
+    pub script_editor: ScriptEditorState,
+    pub node_canvas: NodeCanvasState,
+    pub observer: WorldObserverState,
+    pub material_graph: MaterialGraph,
+    pub terrain_brush_radius: f32,
+    pub terrain_brush_strength: f32,
+    pub terrain_brush_kind: usize,
+    pub new_component_id: String,
+    pub new_component_name: String,
+    pub new_script_name: String,
+    pub new_blueprint_name: String,
+    pub new_brain_name: String,
+    pub new_faction_name: String,
+    pub import_asset_path: String,
+    pub selected_npc_inspect: Option<EntityUuid>,
+}
+
+impl Default for EditorUiState {
+    fn default() -> Self {
+        Self {
+            show_project_manager: true,
+            pm_section: ProjectManagerSection::RecentProjects,
+            wizard: NewGameWizardState::default(),
+            open_path_input: String::new(),
+            duplicate_source_input: String::new(),
+            duplicate_dest_input: "/home/dollan/Workspace/AurexProjects".to_string(),
+            duplicate_name_input: String::new(),
+            rename_path_input: String::new(),
+            rename_name_input: String::new(),
+            theme_mode: EditorThemeMode::IndustrialDark,
+            settings: EngineSettings::default(),
+            active_workspace: WorkspaceKind::World,
+            active_specialized: SpecializedEditorKind::Inventory,
+            active_bottom_tab: BottomTabKind::AssetBrowser,
+            outliner_search: String::new(),
+            outliner_selected: None,
+            viewport_camera: ViewportCamera::default(),
+            camera_mode: CameraMode::FreeFly,
+            render_mode: RenderMode::Lit,
+            gizmo_mode: GizmoMode::Move,
+            local_space: false,
+            pivot_center: true,
+            grid_snap: true,
+            rotation_snap: true,
+            viewport_maximized: false,
+            command_palette_open: false,
+            command_palette_query: String::new(),
+            console_input: String::new(),
+            console_logs: vec!["Aurex Engine initialized cleanly.".to_string()],
+            build_output_logs: Vec::new(),
+            status_banner: "Ready".to_string(),
+            dirty: false,
+            script_editor: ScriptEditorState::default(),
+            node_canvas: NodeCanvasState::default(),
+            observer: WorldObserverState::default(),
+            material_graph: MaterialGraph::default(),
+            terrain_brush_radius: 4.0,
+            terrain_brush_strength: 0.4,
+            terrain_brush_kind: 0,
+            new_component_id: "game.custom_component".to_string(),
+            new_component_name: "Custom Component".to_string(),
+            new_script_name: "custom_behavior".to_string(),
+            new_blueprint_name: "NewBlueprint".to_string(),
+            new_brain_name: "DefaultNpcBrain".to_string(),
+            new_faction_name: "Settlers".to_string(),
+            import_asset_path: String::new(),
+            selected_npc_inspect: None,
+        }
+    }
+}
+
+impl EditorUiState {
+    #[must_use]
+    pub fn palette(&self) -> AurexPalette {
+        AurexPalette::for_mode(self.theme_mode)
+    }
+}
