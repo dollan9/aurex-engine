@@ -10,11 +10,9 @@ workspace = true
 [dependencies]
 aurex-core = { workspace = true }
 aurex-project = { workspace = true }
-aurex-commands = { workspace = true }
 aurex-rendering = { workspace = true }
 aurex-session = { workspace = true }
 aurex-editor-ui = { workspace = true }
-serde_json = { workspace = true }
 clap = { workspace = true }
 egui = { workspace = true }
 egui-wgpu = { workspace = true }

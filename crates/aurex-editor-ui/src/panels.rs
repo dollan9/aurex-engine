@@ -518,7 +518,9 @@ pub fn render_world_outliner(ui: &mut Ui, session: &mut EngineSession, state: &m
 
     ScrollArea::vertical().show(ui, |ui| {
         if rows.is_empty() {
-            ui.label("Scene is empty. Spawn an entity or import a 3D model.");
+            ui.add(
+                egui::Label::new("Scene is empty. Spawn an entity or import a 3D model.").wrap(),
+            );
             return;
         }
         for (uuid, name, enabled) in rows {

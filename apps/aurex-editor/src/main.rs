@@ -4,7 +4,6 @@
 //! Supports full native winit + wgpu + egui desktop windowing as well as deterministic
 //! `--smoke-test` and `--headless-screenshot <out.png>` verification modes.
 
-use aurex_commands::CommandRequest;
 use aurex_core::EngineResult;
 use aurex_editor_ui::{AurexEditorApp, WorkspaceKind};
 use aurex_project::ProjectManager;
@@ -79,34 +78,12 @@ fn render_headless_editor_screenshot(args: &EditorArgs, out_path: &Path) -> Engi
         app.session.context.open_project_at(proj)?;
         app.state.show_project_manager = false;
     } else if args.demo_scene || args.workspace.is_some() {
-        app.state.show_project_manager = false;
-        let _ = app.session.execute(CommandRequest {
-            command_id: "entity.create".into(),
-            params: serde_json::json!({ "name": "GroundPlane", "position": [0.0, 0.0, 0.0], "scale": [20.0, 1.0, 20.0], "primitive": "plane" }),
-            dry_run: false,
-            agent_id: None,
-            transaction_id: None,
-        });
-        let _ = app.session.execute(CommandRequest {
-            command_id: "entity.create".into(),
-            params: serde_json::json!({ "name": "HeroCube", "position": [0.0, 1.0, 0.0], "primitive": "cube" }),
-            dry_run: false,
-            agent_id: None,
-            transaction_id: None,
-        });
-        let _ = app.session.execute(CommandRequest {
-            command_id: "entity.create".into(),
-            params: serde_json::json!({ "name": "OrbSphere", "position": [2.2, 1.2, -1.0], "primitive": "sphere" }),
-            dry_run: false,
-            agent_id: None,
-            transaction_id: None,
-        });
+        app.load_demo_showcase();
     }
     if let Some(ws_name) = &args.workspace
         && let Some(ws) = WorkspaceKind::from_cli_name(ws_name)
     {
-        app.state.show_project_manager = false;
-        app.state.active_workspace = ws;
+        app.focus_workspace(ws);
     }
 
     // Create offscreen 3D viewport texture and render the 3D scene into it.
@@ -582,12 +559,13 @@ fn run() -> EngineResult<()> {
     if let Some(proj) = &args.project {
         app.session.context.open_project_at(proj)?;
         app.state.show_project_manager = false;
+    } else if args.demo_scene {
+        app.load_demo_showcase();
     }
     if let Some(ws_name) = &args.workspace
         && let Some(ws) = WorkspaceKind::from_cli_name(ws_name)
     {
-        app.state.show_project_manager = false;
-        app.state.active_workspace = ws;
+        app.focus_workspace(ws);
     }
 
     let event_loop = EventLoop::new().map_err(|e| {

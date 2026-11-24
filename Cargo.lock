@@ -424,7 +424,6 @@ dependencies = [
 name = "aurex-editor"
 version = "0.1.0"
 dependencies = [
- "aurex-commands",
  "aurex-core",
  "aurex-editor-ui",
  "aurex-project",
@@ -436,7 +435,6 @@ dependencies = [
  "egui-winit",
  "image",
  "pollster",
- "serde_json",
  "tracing",
  "tracing-subscriber",
  "wgpu",
