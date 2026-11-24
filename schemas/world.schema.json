@@ -1,0 +1,15 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "AurexWorldDocument",
+  "type": "object",
+  "required": ["schema_version", "world_name", "seed", "entities"],
+  "properties": {
+    "schema_version": { "type": "integer", "minimum": 1 },
+    "world_id": { "type": "string", "format": "uuid" },
+    "world_name": { "type": "string" },
+    "seed": { "type": "integer", "minimum": 0 },
+    "generator_version": { "type": "integer", "minimum": 1 },
+    "is_empty_template": { "type": "boolean" },
+    "entities": { "type": "array" }
+  }
+}

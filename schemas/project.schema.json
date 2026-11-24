@@ -1,0 +1,25 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "AurexProjectManifest",
+  "type": "object",
+  "required": ["schema_version", "id", "name", "template", "default_world", "modules"],
+  "properties": {
+    "schema_version": { "type": "integer", "minimum": 1 },
+    "id": { "type": "string", "format": "uuid" },
+    "name": { "type": "string", "minLength": 1 },
+    "description": { "type": "string" },
+    "template": {
+      "type": "string",
+      "enum": [
+        "empty_project", "first_person", "third_person", "top_down",
+        "open_world", "survival", "rpg", "sandbox",
+        "simulation", "living_world", "multiplayer", "custom_template"
+      ]
+    },
+    "rendering_profile": {
+      "type": "string",
+      "enum": ["low_spec", "balanced", "high", "ultra", "headless"]
+    },
+    "default_world": { "type": "string" }
+  }
+}

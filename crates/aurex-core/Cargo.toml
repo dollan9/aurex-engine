@@ -1,0 +1,18 @@
+[package]
+name = "aurex-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+uuid = { workspace = true }
+glam = { workspace = true }
+sha2 = { workspace = true }
+crc32fast = { workspace = true }
+tracing = { workspace = true }

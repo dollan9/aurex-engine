@@ -1,0 +1,14 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-11/schema",
+  "title": "AurexBlueprintGraph",
+  "type": "object",
+  "required": ["schema_version", "id", "name", "nodes", "wires"],
+  "properties": {
+    "schema_version": { "type": "integer", "minimum": 1 },
+    "id": { "type": "string" },
+    "name": { "type": "string" },
+    "variables": { "type": "array" },
+    "nodes": { "type": "array" },
+    "wires": { "type": "array" }
+  }
+}

@@ -1,0 +1,15 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "AurexSaveMetadata",
+  "type": "object",
+  "required": ["save_format_version", "world_id", "world_seed", "generator_version", "sim_tick", "sha256"],
+  "properties": {
+    "save_format_version": { "type": "integer", "minimum": 1 },
+    "world_id": { "type": "string", "format": "uuid" },
+    "world_seed": { "type": "integer", "minimum": 0 },
+    "generator_version": { "type": "integer", "minimum": 1 },
+    "sim_tick": { "type": "integer", "minimum": 0 },
+    "sim_seconds": { "type": "number" },
+    "sha256": { "type": "string" }
+  }
+}

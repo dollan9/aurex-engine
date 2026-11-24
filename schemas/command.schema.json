@@ -1,0 +1,13 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "AurexCommandRequest",
+  "type": "object",
+  "required": ["command_id", "params"],
+  "properties": {
+    "command_id": { "type": "string" },
+    "params": { "type": "object" },
+    "dry_run": { "type": "boolean", "default": false },
+    "agent_id": { "type": ["string", "null"] },
+    "transaction_id": { "type": ["string", "null"], "format": "uuid" }
+  }
+}

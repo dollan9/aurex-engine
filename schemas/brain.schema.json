@@ -1,0 +1,14 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "AurexNpcBrainGraph",
+  "type": "object",
+  "required": ["schema_version", "id", "name", "nodes", "edges"],
+  "properties": {
+    "schema_version": { "type": "integer", "minimum": 1 },
+    "id": { "type": "string" },
+    "name": { "type": "string" },
+    "blackboard_defaults": { "type": "object" },
+    "nodes": { "type": "array" },
+    "edges": { "type": "array" }
+  }
+}

@@ -1,0 +1,36 @@
+{
+  "task_id": "TASK-20261124-AUREX-ENGINE",
+  "mode": "mixed",
+  "preflight": {
+    "rule_files_read": [
+      "/home/dollan/.local/share/drack/vault/AI_RULES/POLICY_LEVELS.md",
+      "/home/dollan/.local/share/drack/vault/AI_RULES/rust/RUST_ENGINEERING_STANDARD.md",
+      "/home/dollan/.local/share/drack/vault/AI_RULES/design/20_UX_PRINCIPLES.md",
+      "/home/dollan/.local/share/drack/vault/AI_RULES/design/TYPOGRAPHY_LAYOUT.md",
+      "/home/dollan/.local/share/drack/vault/AI_RULES/security/WEB_SECURITY.md",
+      "/home/dollan/.local/share/drack/vault/AI-MEMORY/GLOBAL-REJECTED-PATTERNS.md"
+    ],
+    "relevant_rule_ids": [
+      "R-01", "R-02", "R-03", "R-04", "R-05", "R-06", "R-07", "R-08",
+      "R-09", "R-10", "R-11", "R-12", "R-13", "R-14", "R-15", "R-16", "R-17",
+      "D-01", "D-06", "D-07", "D-09", "D-10", "D-12", "D-20", "D-22", "D-24", "D-25", "D-27", "D-30", "D-39",
+      "S-01", "S-02", "S-03", "S-04", "S-05", "S-06", "S-08", "S-09", "S-10"
+    ],
+    "sources_consulted": [
+      "/home/dollan/Documents/Dokument files/Zombiespelet_och_spelmotorn_Samtalsarkiv.docx",
+      "/home/dollan/.local/share/drack/vault/03 - Kunskapsbank/20 UX Principles & Design System.md"
+    ],
+    "plan_written": true
+  },
+  "checkpoints": [],
+  "verification": {
+    "iterations": [],
+    "unresolved_blockers": [
+      "Milestone 0 bootstrap in progress"
+    ]
+  },
+  "completion": {
+    "claim_ready": false,
+    "summary": "Initial preflight initialized before Phase 0 implementation."
+  }
+}
