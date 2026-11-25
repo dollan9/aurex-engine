@@ -3,13 +3,18 @@
 use aurex_core::{EntityUuid, FeatureStatus};
 use aurex_editor_ui::icons::Icon;
 use aurex_editor_ui::ui_kit::{
-    icon_button, lerp_color, panel_section, primary_button, rounded_gradient_shape,
-    rounded_gradient_shape_corners, secondary_button, sidebar_nav_item, surface_panel,
+    ControlOptions, ControlState, SemanticTone, danger_button_with_state, ghost_button_with_state,
+    icon_button, icon_button_with_state, lerp_color, mini_icon_button_with_state, panel_section,
+    primary_button, primary_button_with_state, resolve_control_state, rounded_gradient_shape,
+    rounded_gradient_shape_corners, scalar_drag_f64_with_state, scalar_drag_i64_with_state,
+    search_field_with_state, secondary_button, secondary_button_with_state, sidebar_nav_item,
+    sidebar_nav_item_with_state, surface_panel, tab_button_with_state, toggle_switch_with_state,
+    vec3_input_with_state,
 };
 use aurex_editor_ui::{
     AurexEditorApp, AurexPalette, EditorThemeMode, ProjectManagerSection, WorkspaceKind,
-    format_fps_readout, mcp_status_display, sync_selection_to_session, wcag_contrast_ratio,
-    wcag_relative_luminance,
+    alpha_over, format_fps_readout, mcp_status_display, sync_selection_to_session,
+    wcag_contrast_ratio, wcag_relative_luminance,
 };
 use aurex_profiler::FrameMetricsSummary;
 use aurex_project::ProjectManager;
@@ -713,4 +718,814 @@ fn studio_light_theme_parity_gradients_and_surfaces_avoid_dark_fills()
     }
 
     Ok(())
+}
+
+fn collect_stroke_rects(shape: &egui::Shape, out: &mut Vec<(Rect, egui::Stroke)>) {
+    match shape {
+        egui::Shape::Rect(r) if r.stroke.width > 0.0 && r.stroke.color != Color32::TRANSPARENT => {
+            out.push((r.rect, r.stroke));
+        }
+        egui::Shape::Vec(list) => {
+            for s in list {
+                collect_stroke_rects(s, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_all_rects(shape: &egui::Shape, out: &mut Vec<(Rect, Color32)>) {
+    match shape {
+        egui::Shape::Rect(r) if r.fill != Color32::TRANSPARENT => {
+            out.push((r.rect, r.fill));
+        }
+        egui::Shape::Vec(list) => {
+            for s in list {
+                collect_all_rects(s, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_line_stroke_widths(shape: &egui::Shape, out: &mut Vec<f32>) {
+    match shape {
+        egui::Shape::LineSegment { stroke, .. } => out.push(stroke.width),
+        egui::Shape::Path(p) => out.push(p.stroke.width),
+        egui::Shape::Vec(list) => {
+            for s in list {
+                collect_line_stroke_widths(s, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+struct SixStateFrame {
+    out: egui::FullOutput,
+    btn_rect: Rect,
+    disabled_btn_rect: Rect,
+    loading_btn_rect: Rect,
+    disabled_toggle_rect: Rect,
+    primary_id: Option<egui::Id>,
+    secondary_id: Option<egui::Id>,
+    toggle_id: Option<egui::Id>,
+    primary_clicked: bool,
+    disabled_clicked: bool,
+    loading_clicked: bool,
+    resolved_states: Vec<(&'static str, ControlState)>,
+}
+
+#[test]
+fn wcag_22_aa_contrast_passes_across_dark_and_light_palettes() {
+    for (mode_name, pal) in [
+        ("IndustrialDark", AurexPalette::industrial_dark()),
+        ("StudioLight", AurexPalette::studio_light()),
+    ] {
+        // 1. Primary, secondary, and muted text >= 4.5:1 on every interactive/container surface.
+        for (surf_name, surface) in [
+            ("bg", pal.bg),
+            ("sidebar", pal.sidebar),
+            ("panel", pal.panel),
+            ("surface_elevated", pal.surface_elevated),
+            ("input_bg", pal.input_bg),
+            ("hover_bg", pal.hover_bg),
+            ("selected_bg", pal.selected_bg),
+        ] {
+            for (fg_name, fg) in [
+                ("text_primary", pal.text_primary),
+                ("text_secondary", pal.text_secondary),
+                ("text_muted", pal.text_muted),
+            ] {
+                let ratio = wcag_contrast_ratio(fg, surface);
+                assert!(
+                    ratio >= 4.5,
+                    "{mode_name} {fg_name} on {surf_name} contrast too low ({ratio:.2}:1)"
+                );
+            }
+
+            // 2. Keyboard focus ring >= 3.0:1 (WCAG 2.2 SC 2.4.11 / 1.4.11) on all surfaces.
+            let focus_ratio = wcag_contrast_ratio(pal.focus_ring, surface);
+            assert!(
+                focus_ratio >= 3.0,
+                "{mode_name} focus_ring on {surf_name} contrast too low ({focus_ratio:.2}:1)"
+            );
+        }
+
+        // 3. Semantic badges >= 4.5:1 across panel and tinted badge fills.
+        for (tone_name, tone) in [
+            ("Neutral", SemanticTone::Neutral),
+            ("Accent", SemanticTone::Accent),
+            ("Success", SemanticTone::Success),
+            ("Warning", SemanticTone::Warning),
+            ("Error", SemanticTone::Error),
+        ] {
+            let fg = tone.fg(&pal);
+            let badge_bg = alpha_over(tone.bg(&pal), pal.panel);
+            let badge_ratio = wcag_contrast_ratio(fg, badge_bg);
+            assert!(
+                badge_ratio >= 4.5,
+                "{mode_name} SemanticTone::{tone_name} contrast on badge bg too low ({badge_ratio:.2}:1)"
+            );
+            let panel_ratio = wcag_contrast_ratio(fg, pal.panel);
+            assert!(
+                panel_ratio >= 4.5,
+                "{mode_name} SemanticTone::{tone_name} contrast on panel too low ({panel_ratio:.2}:1)"
+            );
+        }
+
+        // 4. Primary button loading fill + Danger button fills >= 4.5:1.
+        let primary_loading_bg = if pal.is_light() {
+            lerp_color(pal.primary_fill, pal.text_secondary, 0.32)
+        } else {
+            lerp_color(pal.primary_fill, pal.panel, 0.24)
+        };
+        assert!(
+            wcag_contrast_ratio(pal.on_accent, primary_loading_bg) >= 4.5,
+            "{mode_name} primary loading contrast too low"
+        );
+        let danger_default_bg = alpha_over(
+            Color32::from_rgba_unmultiplied(pal.error.r(), pal.error.g(), pal.error.b(), 24),
+            pal.panel,
+        );
+        let danger_hover_bg = alpha_over(
+            Color32::from_rgba_unmultiplied(pal.error.r(), pal.error.g(), pal.error.b(), 34),
+            pal.panel,
+        );
+        assert!(wcag_contrast_ratio(pal.error, danger_default_bg) >= 4.5);
+        assert!(wcag_contrast_ratio(pal.error, danger_hover_bg) >= 4.5);
+
+        // 5. Toggle switch thumb vs active track >= 3.0:1 (WCAG 1.4.11 non-text contrast).
+        let thumb_col = if pal.is_light() {
+            Color32::WHITE
+        } else {
+            Color32::from_rgb(236, 240, 248)
+        };
+        let toggle_ratio = wcag_contrast_ratio(thumb_col, pal.primary_fill);
+        assert!(
+            toggle_ratio >= 3.0,
+            "{mode_name} toggle thumb on primary_fill contrast too low ({toggle_ratio:.2}:1)"
+        );
+    }
+}
+
+#[test]
+fn uikit_six_states_and_keyboard_focus_navigation() {
+    for (mode, pal) in [
+        (
+            EditorThemeMode::IndustrialDark,
+            AurexPalette::industrial_dark(),
+        ),
+        (EditorThemeMode::StudioLight, AurexPalette::studio_light()),
+    ] {
+        let ctx = egui::Context::default();
+        pal.apply_to_ctx(&ctx, mode, 1.0);
+
+        let mut toggle_enabled = false;
+        let mut toggle_disabled = false;
+        let mut toggle_loading = true;
+        let mut search_enabled = String::from("actor");
+        let mut search_disabled = String::from("locked");
+        let mut search_loading = String::from("indexing");
+        let mut vec_enabled = [1.0_f32, 2.0, 3.0];
+        let mut vec_disabled = [4.0_f32, 5.0, 6.0];
+        let mut f_val = 12.5_f64;
+        let mut i_val = 42_i64;
+
+        let render_controls = |raw: egui::RawInput,
+                               toggle_en: &mut bool,
+                               toggle_dis: &mut bool,
+                               toggle_load: &mut bool,
+                               q_en: &mut String,
+                               q_dis: &mut String,
+                               q_load: &mut String,
+                               v_en: &mut [f32; 3],
+                               v_dis: &mut [f32; 3],
+                               fv: &mut f64,
+                               iv: &mut i64,
+                               force_loading: bool|
+         -> SixStateFrame {
+            let mut btn_rect = Rect::NOTHING;
+            let mut disabled_btn_rect = Rect::NOTHING;
+            let mut loading_btn_rect = Rect::NOTHING;
+            let mut disabled_toggle_rect = Rect::NOTHING;
+            let mut primary_id = None;
+            let mut secondary_id = None;
+            let mut toggle_id = None;
+            let mut primary_clicked = false;
+            let mut disabled_clicked = false;
+            let mut loading_clicked = false;
+            let mut resolved_states = Vec::new();
+
+            let mut out = ctx.run_ui(raw, |ui| {
+                let r1 = primary_button_with_state(
+                    ui,
+                    &pal,
+                    Some(Icon::Plus),
+                    "Create",
+                    ControlOptions::default(),
+                );
+                btn_rect = r1.rect;
+                primary_id = Some(r1.id);
+                primary_clicked = r1.clicked();
+                resolved_states.push((
+                    "primary",
+                    resolve_control_state(ui, &r1, ControlOptions::default()),
+                ));
+
+                // Disabled and Loading controls sit right after primary to prove Tab skips them.
+                let r_dis = primary_button_with_state(
+                    ui,
+                    &pal,
+                    Some(Icon::Check),
+                    "Disabled",
+                    ControlOptions::disabled(),
+                );
+                disabled_btn_rect = r_dis.rect;
+                disabled_clicked = r_dis.clicked();
+                resolved_states.push((
+                    "disabled_btn",
+                    resolve_control_state(ui, &r_dis, ControlOptions::disabled()),
+                ));
+
+                if force_loading {
+                    let r_load = primary_button_with_state(
+                        ui,
+                        &pal,
+                        None,
+                        "Saving",
+                        ControlOptions::loading(),
+                    );
+                    loading_btn_rect = r_load.rect;
+                    loading_clicked = r_load.clicked();
+                    resolved_states.push((
+                        "loading_btn",
+                        resolve_control_state(ui, &r_load, ControlOptions::loading()),
+                    ));
+                }
+
+                let r_sec = secondary_button_with_state(
+                    ui,
+                    &pal,
+                    Some(Icon::Settings),
+                    "Options",
+                    ControlOptions::default(),
+                );
+                secondary_id = Some(r_sec.id);
+                resolved_states.push((
+                    "secondary",
+                    resolve_control_state(ui, &r_sec, ControlOptions::default()),
+                ));
+
+                let r_ghost =
+                    ghost_button_with_state(ui, &pal, None, "Cancel", ControlOptions::default());
+                resolved_states.push((
+                    "ghost",
+                    resolve_control_state(ui, &r_ghost, ControlOptions::default()),
+                ));
+
+                let r_danger = danger_button_with_state(
+                    ui,
+                    &pal,
+                    Some(Icon::Trash),
+                    "Delete",
+                    ControlOptions::default(),
+                );
+                resolved_states.push((
+                    "danger",
+                    resolve_control_state(ui, &r_danger, ControlOptions::default()),
+                ));
+
+                let r_ic = icon_button_with_state(
+                    ui,
+                    &pal,
+                    Icon::Play,
+                    true,
+                    Some(pal.success),
+                    "Play",
+                    ControlOptions::default(),
+                );
+                resolved_states.push((
+                    "icon",
+                    resolve_control_state(ui, &r_ic, ControlOptions::default()),
+                ));
+
+                let r_mini = mini_icon_button_with_state(
+                    ui,
+                    &pal,
+                    Icon::Eye,
+                    false,
+                    "Toggle Visibility",
+                    ControlOptions::default(),
+                );
+                resolved_states.push((
+                    "mini",
+                    resolve_control_state(ui, &r_mini, ControlOptions::default()),
+                ));
+
+                let r_tog =
+                    toggle_switch_with_state(ui, &pal, toggle_en, ControlOptions::default());
+                toggle_id = Some(r_tog.id);
+                resolved_states.push((
+                    "toggle",
+                    resolve_control_state(ui, &r_tog, ControlOptions::default()),
+                ));
+
+                let r_tog_dis =
+                    toggle_switch_with_state(ui, &pal, toggle_dis, ControlOptions::disabled());
+                disabled_toggle_rect = r_tog_dis.rect;
+                resolved_states.push((
+                    "toggle_dis",
+                    resolve_control_state(ui, &r_tog_dis, ControlOptions::disabled()),
+                ));
+
+                if force_loading {
+                    let _ =
+                        toggle_switch_with_state(ui, &pal, toggle_load, ControlOptions::loading());
+                }
+
+                let _ = search_field_with_state(
+                    ui,
+                    &pal,
+                    q_en,
+                    "Search...",
+                    180.0,
+                    ControlOptions::default(),
+                );
+                let _ = search_field_with_state(
+                    ui,
+                    &pal,
+                    q_dis,
+                    "Disabled...",
+                    180.0,
+                    ControlOptions::disabled(),
+                );
+                if force_loading {
+                    let _ = search_field_with_state(
+                        ui,
+                        &pal,
+                        q_load,
+                        "Loading...",
+                        180.0,
+                        ControlOptions::loading(),
+                    );
+                }
+
+                let _ = sidebar_nav_item_with_state(
+                    ui,
+                    &pal,
+                    Icon::Home,
+                    "Home",
+                    Some("4"),
+                    true,
+                    ControlOptions::default(),
+                );
+                let _ = tab_button_with_state(
+                    ui,
+                    &pal,
+                    Some(Icon::Layers),
+                    "Scene",
+                    true,
+                    ControlOptions::default(),
+                );
+                let _ = vec3_input_with_state(
+                    ui,
+                    &pal,
+                    "Pos",
+                    v_en,
+                    0.1,
+                    [0.0, 0.0, 0.0],
+                    ControlOptions::default(),
+                );
+                let _ = vec3_input_with_state(
+                    ui,
+                    &pal,
+                    "Locked",
+                    v_dis,
+                    0.1,
+                    [0.0, 0.0, 0.0],
+                    ControlOptions::disabled(),
+                );
+                let _ = scalar_drag_f64_with_state(ui, &pal, fv, 0.1, ControlOptions::default());
+                let _ = scalar_drag_i64_with_state(
+                    ui,
+                    &pal,
+                    iv,
+                    if force_loading {
+                        ControlOptions::loading()
+                    } else {
+                        ControlOptions::disabled()
+                    },
+                );
+            });
+            out.textures_delta.clear();
+            SixStateFrame {
+                out,
+                btn_rect,
+                disabled_btn_rect,
+                loading_btn_rect,
+                disabled_toggle_rect,
+                primary_id,
+                secondary_id,
+                toggle_id,
+                primary_clicked,
+                disabled_clicked,
+                loading_clicked,
+                resolved_states,
+            }
+        };
+
+        // 1. Default state: controls render without forced loading and resolve deterministically.
+        let f_idle = render_controls(
+            egui::RawInput::default(),
+            &mut toggle_enabled,
+            &mut toggle_disabled,
+            &mut toggle_loading,
+            &mut search_enabled,
+            &mut search_disabled,
+            &mut search_loading,
+            &mut vec_enabled,
+            &mut vec_disabled,
+            &mut f_val,
+            &mut i_val,
+            false,
+        );
+        assert!(
+            f_idle
+                .resolved_states
+                .iter()
+                .any(|(n, s)| *n == "primary" && *s == ControlState::Default)
+        );
+        assert!(
+            f_idle
+                .resolved_states
+                .iter()
+                .any(|(n, s)| *n == "disabled_btn" && *s == ControlState::Disabled)
+        );
+        let mut idle_rects = Vec::new();
+        for c in &f_idle.out.shapes {
+            collect_all_rects(&c.shape, &mut idle_rects);
+        }
+        assert!(
+            idle_rects.iter().any(|(_, fill)| *fill == pal.disabled_bg),
+            "disabled controls must render disabled_bg surface"
+        );
+
+        // 2. Hover state on primary button.
+        let hover_raw = egui::RawInput {
+            events: vec![egui::Event::PointerMoved(f_idle.btn_rect.center())],
+            ..Default::default()
+        };
+        let f_hover = render_controls(
+            hover_raw,
+            &mut toggle_enabled,
+            &mut toggle_disabled,
+            &mut toggle_loading,
+            &mut search_enabled,
+            &mut search_disabled,
+            &mut search_loading,
+            &mut vec_enabled,
+            &mut vec_disabled,
+            &mut f_val,
+            &mut i_val,
+            false,
+        );
+        assert!(
+            f_hover
+                .resolved_states
+                .iter()
+                .any(|(n, s)| *n == "primary" && *s == ControlState::Hover)
+        );
+
+        // 3. Active (pointer-down) state on primary button.
+        let active_raw = egui::RawInput {
+            events: vec![
+                egui::Event::PointerMoved(f_idle.btn_rect.center()),
+                egui::Event::PointerButton {
+                    pos: f_idle.btn_rect.center(),
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            ..Default::default()
+        };
+        let f_active = render_controls(
+            active_raw,
+            &mut toggle_enabled,
+            &mut toggle_disabled,
+            &mut toggle_loading,
+            &mut search_enabled,
+            &mut search_disabled,
+            &mut search_loading,
+            &mut vec_enabled,
+            &mut vec_disabled,
+            &mut f_val,
+            &mut i_val,
+            false,
+        );
+        assert!(
+            f_active
+                .resolved_states
+                .iter()
+                .any(|(n, s)| *n == "primary" && *s == ControlState::Active)
+        );
+
+        // Release pointer away from button to clear pointer capture before testing disabled/focus.
+        let release_raw = egui::RawInput {
+            events: vec![
+                egui::Event::PointerButton {
+                    pos: Pos2::new(1000.0, 1000.0),
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerMoved(Pos2::new(1000.0, 1000.0)),
+            ],
+            ..Default::default()
+        };
+        let _ = render_controls(
+            release_raw,
+            &mut toggle_enabled,
+            &mut toggle_disabled,
+            &mut toggle_loading,
+            &mut search_enabled,
+            &mut search_disabled,
+            &mut search_loading,
+            &mut vec_enabled,
+            &mut vec_disabled,
+            &mut f_val,
+            &mut i_val,
+            false,
+        );
+
+        // 4. Disabled button & disabled toggle ignore clicks completely.
+        let click_disabled_raw = egui::RawInput {
+            events: vec![
+                egui::Event::PointerMoved(f_idle.disabled_btn_rect.center()),
+                egui::Event::PointerButton {
+                    pos: f_idle.disabled_btn_rect.center(),
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos: f_idle.disabled_btn_rect.center(),
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            ..Default::default()
+        };
+        let f_dis_click = render_controls(
+            click_disabled_raw,
+            &mut toggle_enabled,
+            &mut toggle_disabled,
+            &mut toggle_loading,
+            &mut search_enabled,
+            &mut search_disabled,
+            &mut search_loading,
+            &mut vec_enabled,
+            &mut vec_disabled,
+            &mut f_val,
+            &mut i_val,
+            false,
+        );
+        assert!(
+            !f_dis_click.disabled_clicked,
+            "disabled button must ignore clicks"
+        );
+
+        let click_disabled_tog = egui::RawInput {
+            events: vec![
+                egui::Event::PointerMoved(f_idle.disabled_toggle_rect.center()),
+                egui::Event::PointerButton {
+                    pos: f_idle.disabled_toggle_rect.center(),
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos: f_idle.disabled_toggle_rect.center(),
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            ..Default::default()
+        };
+        let _ = render_controls(
+            click_disabled_tog,
+            &mut toggle_enabled,
+            &mut toggle_disabled,
+            &mut toggle_loading,
+            &mut search_enabled,
+            &mut search_disabled,
+            &mut search_loading,
+            &mut vec_enabled,
+            &mut vec_disabled,
+            &mut f_val,
+            &mut i_val,
+            false,
+        );
+        assert!(!toggle_disabled, "disabled toggle_switch must not flip");
+
+        // 5. Keyboard Tab navigation reaches primary button, emits 2px focus_ring, and skips disabled/loading.
+        let tab_raw = egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: egui::Key::Tab,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+        let f_focus = render_controls(
+            tab_raw.clone(),
+            &mut toggle_enabled,
+            &mut toggle_disabled,
+            &mut toggle_loading,
+            &mut search_enabled,
+            &mut search_disabled,
+            &mut search_loading,
+            &mut vec_enabled,
+            &mut vec_disabled,
+            &mut f_val,
+            &mut i_val,
+            false,
+        );
+        assert_eq!(ctx.memory(|m| m.focused()), f_idle.primary_id);
+        assert!(
+            f_focus
+                .resolved_states
+                .iter()
+                .any(|(n, s)| *n == "primary" && *s == ControlState::FocusVisible)
+        );
+        let mut focus_strokes = Vec::new();
+        for c in &f_focus.out.shapes {
+            collect_stroke_rects(&c.shape, &mut focus_strokes);
+        }
+        assert!(
+            focus_strokes
+                .iter()
+                .any(|(_, s)| s.color == pal.focus_ring && (s.width - 2.0).abs() < 0.01),
+            "focused control must render a 2px focus_ring stroke"
+        );
+
+        // Next Tab must skip Disabled button and land directly on Secondary button.
+        let f_tab2 = render_controls(
+            tab_raw,
+            &mut toggle_enabled,
+            &mut toggle_disabled,
+            &mut toggle_loading,
+            &mut search_enabled,
+            &mut search_disabled,
+            &mut search_loading,
+            &mut vec_enabled,
+            &mut vec_disabled,
+            &mut f_val,
+            &mut i_val,
+            false,
+        );
+        assert_eq!(ctx.memory(|m| m.focused()), f_idle.secondary_id);
+        assert!(
+            f_tab2
+                .resolved_states
+                .iter()
+                .any(|(n, s)| *n == "secondary" && *s == ControlState::FocusVisible)
+        );
+
+        // Return focus to primary button and press Space to click it.
+        if let Some(pid) = f_idle.primary_id {
+            ctx.memory_mut(|m| m.request_focus(pid));
+        }
+        let space_raw = egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: egui::Key::Space,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+        let f_kb = render_controls(
+            space_raw,
+            &mut toggle_enabled,
+            &mut toggle_disabled,
+            &mut toggle_loading,
+            &mut search_enabled,
+            &mut search_disabled,
+            &mut search_loading,
+            &mut vec_enabled,
+            &mut vec_disabled,
+            &mut f_val,
+            &mut i_val,
+            false,
+        );
+        assert!(
+            f_kb.primary_clicked,
+            "Space key must activate focused primary_button"
+        );
+
+        // Request focus on toggle_switch and press Enter to flip it.
+        if let Some(tid) = f_idle.toggle_id {
+            ctx.memory_mut(|m| m.request_focus(tid));
+        }
+        let enter_raw = egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+        let _ = render_controls(
+            enter_raw,
+            &mut toggle_enabled,
+            &mut toggle_disabled,
+            &mut toggle_loading,
+            &mut search_enabled,
+            &mut search_disabled,
+            &mut search_loading,
+            &mut vec_enabled,
+            &mut vec_disabled,
+            &mut f_val,
+            &mut i_val,
+            false,
+        );
+        assert!(toggle_enabled, "Enter key must flip focused toggle_switch");
+
+        // 6. Loading state renders vector spinner, schedules repaint, and blocks clicks.
+        let f_load = render_controls(
+            egui::RawInput::default(),
+            &mut toggle_enabled,
+            &mut toggle_disabled,
+            &mut toggle_loading,
+            &mut search_enabled,
+            &mut search_disabled,
+            &mut search_loading,
+            &mut vec_enabled,
+            &mut vec_disabled,
+            &mut f_val,
+            &mut i_val,
+            true,
+        );
+        assert!(
+            f_load
+                .resolved_states
+                .iter()
+                .any(|(n, s)| *n == "loading_btn" && *s == ControlState::Loading)
+        );
+        assert!(ctx.has_requested_repaint());
+
+        let click_loading_raw = egui::RawInput {
+            events: vec![
+                egui::Event::PointerMoved(f_load.loading_btn_rect.center()),
+                egui::Event::PointerButton {
+                    pos: f_load.loading_btn_rect.center(),
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos: f_load.loading_btn_rect.center(),
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            ..Default::default()
+        };
+        let f_load_click = render_controls(
+            click_loading_raw,
+            &mut toggle_enabled,
+            &mut toggle_disabled,
+            &mut toggle_loading,
+            &mut search_enabled,
+            &mut search_disabled,
+            &mut search_loading,
+            &mut vec_enabled,
+            &mut vec_disabled,
+            &mut f_val,
+            &mut i_val,
+            true,
+        );
+        assert!(
+            !f_load_click.loading_clicked,
+            "loading button must block pointer clicks"
+        );
+        let mut line_widths = Vec::new();
+        for c in &f_load_click.out.shapes {
+            collect_line_stroke_widths(&c.shape, &mut line_widths);
+        }
+        assert!(
+            line_widths.iter().any(|w| (*w - 1.5).abs() < 0.01),
+            "loading state must render 1.5px vector spinner strokes"
+        );
+    }
 }

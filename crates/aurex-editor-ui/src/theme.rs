@@ -147,6 +147,13 @@ pub struct AurexPalette {
     pub accent_pressed: Color32,
     pub accent_muted: Color32,
     pub on_accent: Color32,
+    /// High-contrast keyboard focus-visible ring color (WCAG 2.2 SC 2.4.11 >= 3.0:1).
+    pub focus_ring: Color32,
+
+    /// Disabled control tokens (flat, non-elevated, clearly dimmed).
+    pub disabled_bg: Color32,
+    pub disabled_border: Color32,
+    pub disabled_fg: Color32,
 
     /// Semantic status colors (never used decoratively).
     pub success: Color32,
@@ -175,7 +182,7 @@ impl AurexPalette {
 
             text_primary: Color32::from_rgb(0xEE, 0xF0, 0xF5),
             text_secondary: Color32::from_rgb(0xA2, 0xA8, 0xB6),
-            text_muted: Color32::from_rgb(0x8B, 0x93, 0xA3),
+            text_muted: Color32::from_rgb(0x96, 0x9E, 0xAE),
 
             accent: Color32::from_rgb(0x64, 0x8B, 0xF4),
             primary_fill: Color32::from_rgb(0x33, 0x5C, 0xD0),
@@ -183,10 +190,15 @@ impl AurexPalette {
             accent_pressed: Color32::from_rgb(0x29, 0x4E, 0xB8),
             accent_muted: Color32::from_rgba_premultiplied(0x19, 0x24, 0x3C, 0xFF),
             on_accent: Color32::from_rgb(0xFF, 0xFF, 0xFF),
+            focus_ring: Color32::from_rgb(0x82, 0xA6, 0xFF),
+
+            disabled_bg: Color32::from_rgb(0x16, 0x19, 0x20),
+            disabled_border: Color32::from_rgb(0x25, 0x2A, 0x36),
+            disabled_fg: Color32::from_rgb(0x63, 0x6B, 0x7A),
 
             success: Color32::from_rgb(0x57, 0xB8, 0x94),
             warning: Color32::from_rgb(0xD3, 0xA6, 0x5A),
-            error: Color32::from_rgb(0xD9, 0x6B, 0x73),
+            error: Color32::from_rgb(0xE6, 0x7E, 0x86),
 
             axis_x: Color32::from_rgb(0xD4, 0x53, 0x5C),
             axis_y: Color32::from_rgb(0x4F, 0xB2, 0x76),
@@ -217,10 +229,15 @@ impl AurexPalette {
             accent_pressed: Color32::from_rgb(0x24, 0x47, 0xA8),
             accent_muted: Color32::from_rgb(0xE6, 0xEE, 0xFC),
             on_accent: Color32::from_rgb(0xFF, 0xFF, 0xFF),
+            focus_ring: Color32::from_rgb(0x1E, 0x4E, 0xD8),
 
-            success: Color32::from_rgb(0x2B, 0x8A, 0x68),
-            warning: Color32::from_rgb(0xA8, 0x79, 0x27),
-            error: Color32::from_rgb(0xC2, 0x45, 0x4E),
+            disabled_bg: Color32::from_rgb(0xEB, 0xEE, 0xF3),
+            disabled_border: Color32::from_rgb(0xD8, 0xDD, 0xE6),
+            disabled_fg: Color32::from_rgb(0x85, 0x8E, 0x9E),
+
+            success: Color32::from_rgb(0x1F, 0x75, 0x56),
+            warning: Color32::from_rgb(0x8A, 0x5C, 0x10),
+            error: Color32::from_rgb(0xB0, 0x32, 0x3C),
 
             axis_x: Color32::from_rgb(0xC9, 0x4A, 0x53),
             axis_y: Color32::from_rgb(0x3E, 0x94, 0x60),
@@ -581,4 +598,19 @@ pub fn wcag_contrast_ratio(fg: Color32, bg: Color32) -> f64 {
     let l2 = wcag_relative_luminance(bg);
     let (lighter, darker) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
     (lighter + 0.05) / (darker + 0.05)
+}
+
+/// Composites a foreground color with unmultiplied alpha over an opaque background color.
+#[must_use]
+pub fn alpha_over(fg: Color32, bg: Color32) -> Color32 {
+    let [fr, fg_c, fb, fa] = fg.to_srgba_unmultiplied();
+    let [br, bg_c, bb, _] = bg.to_srgba_unmultiplied();
+    let a = f32::from(fa) / 255.0;
+    let inv = 1.0 - a;
+    let blend = |f: u8, b: u8| {
+        (f32::from(f) * a + f32::from(b) * inv)
+            .round()
+            .clamp(0.0, 255.0) as u8
+    };
+    Color32::from_rgb(blend(fr, br), blend(fg_c, bg_c), blend(fb, bb))
 }

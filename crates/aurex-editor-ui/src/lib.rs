@@ -19,7 +19,9 @@ pub use state::{
     BottomTabKind, DockTab, EditorUiState, NewGameStep, ProjectManagerSection,
     SpecializedEditorKind, WorkspaceKind, default_dock_state,
 };
-pub use theme::{AurexPalette, EditorThemeMode, wcag_contrast_ratio, wcag_relative_luminance};
+pub use theme::{
+    AurexPalette, EditorThemeMode, alpha_over, wcag_contrast_ratio, wcag_relative_luminance,
+};
 
 use aurex_commands::IpcServer;
 use aurex_core::{EntityUuid, FactionId, SpeciesId};
