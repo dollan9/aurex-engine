@@ -1,19 +1,21 @@
 struct CameraUniform {
     view_proj: mat4x4<f32>,
-    light_view_proj: mat4x4<f32>,
-    camera_pos: vec4<f32>, // xyz = eye position, w = output_srgb_flag (1.0 for linear Unorm target, 0.0 for hardware sRGB target)
+    light_view_projs: array<mat4x4<f32>, 3>,
+    cascade_splits: vec4<f32>, // xyz = cascade 0/1/2 far distances, w = blend band fraction
+    camera_pos: vec4<f32>,     // xyz = eye position, w = output_srgb_flag (1.0 for linear Unorm target, 0.0 for hardware sRGB target)
+    camera_forward: vec4<f32>, // xyz = normalized forward, w = shadow_texel_size
     sun_dir: vec4<f32>,
     sun_color: vec4<f32>,
     ambient_sky: vec4<f32>,
     ambient_ground: vec4<f32>,
     fog_color: vec4<f32>,
-    fog_params: vec4<f32>, // x = density, y = start, z = unlit_flag, w = wireframe_flag
+    fog_params: vec4<f32>,     // x = density, y = start, z = unlit_flag, w = wireframe_flag
 };
 
 @group(0) @binding(0)
 var<uniform> cam: CameraUniform;
 @group(0) @binding(1)
-var shadow_map: texture_depth_2d;
+var shadow_map: texture_depth_2d_array;
 @group(0) @binding(2)
 var shadow_sampler: sampler_comparison;
 
@@ -78,13 +80,6 @@ fn safe_normalize(v: vec3<f32>, fallback: vec3<f32>) -> vec3<f32> {
 }
 
 @vertex
-fn vs_shadow(in: VertexIn, inst: InstanceIn) -> @builtin(position) vec4<f32> {
-    let model = mat4x4<f32>(inst.model_c0, inst.model_c1, inst.model_c2, inst.model_c3);
-    let world_p = model * vec4<f32>(in.position, 1.0);
-    return cam.light_view_proj * world_p;
-}
-
-@vertex
 fn vs_main(in: VertexIn, inst: InstanceIn) -> VertexOut {
     var out: VertexOut;
     let model = mat4x4<f32>(inst.model_c0, inst.model_c1, inst.model_c2, inst.model_c3);
@@ -128,14 +123,21 @@ fn fresnel_schlick_roughness(cos_theta: f32, f0: vec3<f32>, roughness: f32) -> v
     return f0 + (max_gloss - f0) * m5;
 }
 
-fn sample_shadow_pcf(world_pos: vec3<f32>, normal: vec3<f32>, n_dot_l: f32) -> f32 {
-    let bias = max(0.0045 * (1.0 - n_dot_l), 0.0012);
-    let light_clip = cam.light_view_proj * vec4<f32>(world_pos + normal * 0.018, 1.0);
+fn sample_cascade_pcf(
+    cascade_idx: i32,
+    world_pos: vec3<f32>,
+    normal: vec3<f32>,
+    n_dot_l: f32,
+) -> f32 {
+    let cascade_f = f32(cascade_idx);
+    let normal_offset = 0.018 * (1.0 + cascade_f * 1.15);
+    let bias = max(0.0038 * (1.0 - n_dot_l), 0.0010) * (1.0 + cascade_f * 0.35);
+    let light_clip = cam.light_view_projs[cascade_idx] * vec4<f32>(world_pos + normal * normal_offset, 1.0);
     let proj = light_clip.xyz / max(light_clip.w, 0.0001);
     let uv = vec2<f32>(proj.x * 0.5 + 0.5, -proj.y * 0.5 + 0.5);
     let depth = proj.z - bias;
 
-    let texel = 1.0 / 2048.0;
+    let texel = cam.camera_forward.w;
     var acc = 0.0;
     for (var y: i32 = -1; y <= 1; y = y + 1) {
         for (var x: i32 = -1; x <= 1; x = x + 1) {
@@ -144,14 +146,55 @@ fn sample_shadow_pcf(world_pos: vec3<f32>, normal: vec3<f32>, n_dot_l: f32) -> f
                 shadow_map,
                 shadow_sampler,
                 clamp(uv + offset, vec2<f32>(0.001), vec2<f32>(0.999)),
+                cascade_idx,
                 clamp(depth, 0.0, 1.0)
             );
         }
     }
     let pcf = acc / 9.0;
-    let edge_fade = smoothstep(0.0, 0.06, min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y)));
+    let edge_fade = smoothstep(0.0, 0.05, min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y)));
     let valid_z = select(0.0, 1.0, proj.z >= 0.0 && proj.z <= 1.0);
     return mix(1.0, pcf, edge_fade * valid_z);
+}
+
+fn sample_shadow_pcf(world_pos: vec3<f32>, normal: vec3<f32>, n_dot_l: f32) -> f32 {
+    let view_depth = max(dot(world_pos - cam.camera_pos.xyz, cam.camera_forward.xyz), 0.0);
+    let s0 = cam.cascade_splits.x;
+    let s1 = cam.cascade_splits.y;
+    let s2 = cam.cascade_splits.z;
+    if view_depth > s2 {
+        return 1.0;
+    }
+
+    let blend_frac = clamp(cam.cascade_splits.w, 0.01, 0.35);
+    var shadow = 1.0;
+
+    if view_depth <= s0 {
+        shadow = sample_cascade_pcf(0, world_pos, normal, n_dot_l);
+        let blend_start = s0 * (1.0 - blend_frac);
+        if view_depth > blend_start {
+            let next_shadow = sample_cascade_pcf(1, world_pos, normal, n_dot_l);
+            let t = clamp((view_depth - blend_start) / max(s0 - blend_start, 0.001), 0.0, 1.0);
+            shadow = mix(shadow, next_shadow, t);
+        }
+    } else if view_depth <= s1 {
+        shadow = sample_cascade_pcf(1, world_pos, normal, n_dot_l);
+        let blend_start = s1 * (1.0 - blend_frac);
+        if view_depth > blend_start {
+            let next_shadow = sample_cascade_pcf(2, world_pos, normal, n_dot_l);
+            let t = clamp((view_depth - blend_start) / max(s1 - blend_start, 0.001), 0.0, 1.0);
+            shadow = mix(shadow, next_shadow, t);
+        }
+    } else {
+        shadow = sample_cascade_pcf(2, world_pos, normal, n_dot_l);
+        let fade_start = s2 * (1.0 - blend_frac);
+        if view_depth > fade_start {
+            let t = clamp((view_depth - fade_start) / max(s2 - fade_start, 0.001), 0.0, 1.0);
+            shadow = mix(shadow, 1.0, t);
+        }
+    }
+
+    return shadow;
 }
 
 fn shade_pbr_rgb(in: VertexOut) -> vec3<f32> {

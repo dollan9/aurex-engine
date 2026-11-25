@@ -6,6 +6,7 @@ pub mod geometry;
 pub mod materials;
 pub mod mesh_cache;
 pub mod renderer;
+pub mod shadows;
 pub mod transform_cache;
 
 pub use camera::{CameraMode, CameraProjection, Frustum, FrustumPlane, RenderMode, ViewportCamera};
@@ -27,5 +28,10 @@ pub use renderer::{
     compute_normal_matrix, evaluate_sky_ray_dir, linear_to_srgb_channel, linear_to_srgb_rgb,
     linear_to_srgb_rgba, opaque_color_target_state, sky_view_projection_inverse,
     srgb_to_linear_channel, srgb_to_linear_rgb, srgb_to_linear_rgba, transform_world_normal,
+};
+pub use shadows::{
+    CascadedShadowSet, DEFAULT_CASCADE_BLEND_FRACTION, DEFAULT_CSM_LAMBDA, MAX_SHADOW_DISTANCE,
+    SHADOW_CASCADE_COUNT, SHADOW_MAP_RESOLUTION, ShadowCascade, compute_cascade_splits,
+    compute_cascaded_shadow_matrices, stable_shadow_view,
 };
 pub use transform_cache::{InstanceUploadStats, TransformCacheStats};

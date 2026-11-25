@@ -5,12 +5,13 @@ use aurex_ecs::{AurexWorld, PropertyValue, Transform3D};
 use aurex_rendering::{
     AurexGpuRenderer, CameraMode, CameraProjection, Frustum, GizmoMode, MaterialConnection,
     MaterialGraph, MaterialNode, MaterialNodeKind, MeshLodSelector, ParticleEmitterConfig,
-    ParticleSystemRuntime, PrimitiveKind, RenderMode, ViewportCamera, aces_filmic_tonemap,
-    alpha_blend_color_target_state, build_gizmo_lines, build_grid_lines, build_primitive_mesh,
-    compute_normal_matrix, evaluate_sky_ray_dir, linear_to_srgb_channel, linear_to_srgb_rgb,
-    linear_to_srgb_rgba, opaque_color_target_state, ray_aabb_intersect,
-    sky_view_projection_inverse, srgb_to_linear_channel, srgb_to_linear_rgb, srgb_to_linear_rgba,
-    transform_aabb, transform_world_normal,
+    ParticleSystemRuntime, PrimitiveKind, RenderMode, SHADOW_CASCADE_COUNT, ViewportCamera,
+    aces_filmic_tonemap, alpha_blend_color_target_state, build_gizmo_lines, build_grid_lines,
+    build_primitive_mesh, compute_cascaded_shadow_matrices, compute_normal_matrix,
+    evaluate_sky_ray_dir, linear_to_srgb_channel, linear_to_srgb_rgb, linear_to_srgb_rgba,
+    opaque_color_target_state, ray_aabb_intersect, sky_view_projection_inverse,
+    srgb_to_linear_channel, srgb_to_linear_rgb, srgb_to_linear_rgba, transform_aabb,
+    transform_world_normal,
 };
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -1478,6 +1479,184 @@ fn cached_world_matrix_uploads_and_aabb_frustum_culling() -> EngineResult<()> {
     let up_4 = renderer.instance_upload_stats();
     assert_eq!(up_4.last_instance_count, 0);
     assert_eq!(up_4.last_uploaded_bytes, 0);
+
+    Ok(())
+}
+
+#[test]
+fn headless_gpu_three_cascade_shadow_rendering_and_cascade_coverage() -> EngineResult<()> {
+    assert_eq!(SHADOW_CASCADE_COUNT, 3);
+    let mut renderer = AurexGpuRenderer::new_headless()?;
+    let width = 320_u32;
+    let height = 180_u32;
+    let aspect = (width as f32) / (height as f32);
+
+    let mut world = AurexWorld::new();
+
+    // Angled directional sun casting shadows toward -X on the XZ ground plane.
+    let sun = world.spawn_named(
+        "CsmSun",
+        Transform3D {
+            position: [0.0, 20.0, 0.0],
+            rotation_deg: [-60.0, 90.0, 0.0],
+            scale: [1.0, 1.0, 1.0],
+        },
+    );
+    world.add_component(sun, "aurex.light")?;
+    world.set_property(
+        sun,
+        "aurex.light",
+        "kind",
+        PropertyValue::Enum {
+            selected: "directional".to_string(),
+            variants: vec!["directional".to_string()],
+        },
+    )?;
+    world.set_property(sun, "aurex.light", "intensity", PropertyValue::Float(4.5))?;
+
+    // Large matte ground plane spanning all 3 cascades.
+    let ground = world.spawn_named(
+        "CsmGround",
+        Transform3D {
+            position: [0.0, 0.0, -50.0],
+            rotation_deg: [0.0, 0.0, 0.0],
+            scale: [80.0, 1.0, 160.0],
+        },
+    );
+    world.add_component(ground, "aurex.mesh_renderer")?;
+    world.set_property(
+        ground,
+        "aurex.mesh_renderer",
+        "primitive",
+        PropertyValue::Enum {
+            selected: "plane".to_string(),
+            variants: vec!["plane".to_string()],
+        },
+    )?;
+    world.set_property(
+        ground,
+        "aurex.mesh_renderer",
+        "albedo",
+        PropertyValue::ColorRgba([0.82, 0.82, 0.82, 1.0]),
+    )?;
+    world.set_property(
+        ground,
+        "aurex.mesh_renderer",
+        "roughness",
+        PropertyValue::Float(0.95),
+    )?;
+    world.set_property(
+        ground,
+        "aurex.mesh_renderer",
+        "metallic",
+        PropertyValue::Float(0.0),
+    )?;
+
+    // Place 3 staggered shadow-casting pillars across Cascade 0, Cascade 1, and Cascade 2.
+    let pillar_specs: [(f32, f32, [f32; 3], f32, f32); 3] = [
+        (-3.0, 3.5, [1.5, 5.0, 2.5], -4.8, -1.0),
+        (0.0, -12.5, [2.0, 6.0, 3.0], -2.2, 3.5),
+        (7.0, -48.5, [3.0, 10.0, 10.0], 3.2, 11.5),
+    ];
+    for (idx, &(px, pz, scale, _, _)) in pillar_specs.iter().enumerate() {
+        let pillar = world.spawn_named(
+            format!("Pillar_{idx}"),
+            Transform3D {
+                position: [px, scale[1] * 0.5, pz],
+                rotation_deg: [0.0, 0.0, 0.0],
+                scale,
+            },
+        );
+        world.add_component(pillar, "aurex.mesh_renderer")?;
+        world.set_property(
+            pillar,
+            "aurex.mesh_renderer",
+            "primitive",
+            PropertyValue::Enum {
+                selected: "cube".to_string(),
+                variants: vec!["cube".to_string()],
+            },
+        )?;
+        world.set_property(
+            pillar,
+            "aurex.mesh_renderer",
+            "albedo",
+            PropertyValue::ColorRgba([0.55, 0.55, 0.60, 1.0]),
+        )?;
+    }
+
+    let mut camera = ViewportCamera {
+        position: [0.0, 6.0, 12.0],
+        yaw_deg: 0.0,
+        pitch_deg: -7.0,
+        orbit_target: [0.0, 0.0, -35.0],
+        orbit_distance: 48.0,
+        mode: CameraMode::FreeFly,
+        projection: CameraProjection::default(),
+    };
+    camera.look_at([0.0, 0.0, -35.0]);
+
+    // Verify each pillar's shadow region lands inside its expected cascade split depth.
+    let cam_pos = camera.effective_position();
+    let cam_fwd = camera.forward();
+    let csm =
+        compute_cascaded_shadow_matrices(&camera, aspect, glam::Vec3::new(-0.5, -0.866, 0.0), 2048);
+    let d0 = (glam::Vec3::new(pillar_specs[0].3, 0.0, pillar_specs[0].1) - cam_pos).dot(cam_fwd);
+    let d1 = (glam::Vec3::new(pillar_specs[1].3, 0.0, pillar_specs[1].1) - cam_pos).dot(cam_fwd);
+    let d2 = (glam::Vec3::new(pillar_specs[2].3, 0.0, pillar_specs[2].1) - cam_pos).dot(cam_fwd);
+    assert!(
+        d0 < csm.split_distances[0],
+        "d0={d0}, s0={}",
+        csm.split_distances[0]
+    );
+    assert!(
+        d1 > csm.split_distances[0] && d1 < csm.split_distances[1],
+        "d1={d1}, splits={:?}",
+        csm.split_distances
+    );
+    assert!(
+        d2 > csm.split_distances[1] && d2 < csm.split_distances[2],
+        "d2={d2}, splits={:?}",
+        csm.split_distances
+    );
+
+    let (rgba, stats) = renderer.render_world_to_rgba(
+        &world,
+        None,
+        &camera,
+        RenderMode::Lit,
+        &[],
+        None,
+        width,
+        height,
+    )?;
+    assert_eq!(rgba.len(), (width as usize) * (height as usize) * 4);
+    assert!(stats.instances_drawn >= 4);
+
+    let sample_lum = |world_pt: glam::Vec3| -> f32 {
+        let ndc = camera.view_proj(aspect).project_point3(world_pt);
+        assert!(
+            ndc.x.abs() < 0.95 && ndc.y.abs() < 0.95,
+            "sample point {world_pt:?} projected outside viewport: {ndc:?}"
+        );
+        let px = (((ndc.x * 0.5 + 0.5) * (width as f32)).round() as usize).min(width as usize - 1);
+        let py =
+            (((-ndc.y * 0.5 + 0.5) * (height as f32)).round() as usize).min(height as usize - 1);
+        let idx = (py * (width as usize) + px) * 4;
+        0.2126 * f32::from(rgba[idx])
+            + 0.7152 * f32::from(rgba[idx + 1])
+            + 0.0722 * f32::from(rgba[idx + 2])
+    };
+
+    // In all 3 cascades, ground in shadow (-X of pillar) must be clearly darker than sunlit ground (+X).
+    for (cascade_idx, &(_, pz, _, shadow_x, lit_x)) in pillar_specs.iter().enumerate() {
+        let lum_shadow = sample_lum(glam::Vec3::new(shadow_x, 0.0, pz));
+        let lum_lit = sample_lum(glam::Vec3::new(lit_x, 0.0, pz));
+        assert!(
+            lum_lit > lum_shadow + 20.0,
+            "cascade {cascade_idx} at z={pz}: expected sunlit lum ({lum_lit}) > shadowed lum ({lum_shadow}) + 20"
+        );
+    }
 
     Ok(())
 }

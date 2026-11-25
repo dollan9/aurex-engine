@@ -9,6 +9,10 @@ use crate::mesh_cache::{
     BoundedCpuMeshCache, GpuEnsureResult, GpuMeshCache, GpuMeshEntry, MeshCacheStats, MeshHandle,
     MeshSourceKey, align_up,
 };
+use crate::shadows::{
+    DEFAULT_CASCADE_BLEND_FRACTION, SHADOW_CASCADE_COUNT, SHADOW_MAP_RESOLUTION,
+    compute_cascaded_shadow_matrices,
+};
 use crate::transform_cache::{InstanceUploadStats, TransformCacheStats, WorldTransformCache};
 use aurex_assets::{AssetDatabase, MeshData};
 use aurex_core::{AssetId, EngineError, EngineResult, EntityUuid, ErrorCode, RenderingProfile};
@@ -244,14 +248,22 @@ pub fn transform_world_normal(normal_matrix: Mat3, local_normal: Vec3) -> Vec3 {
 #[derive(Debug, Copy, Clone, Pod, Zeroable)]
 struct CameraUniform {
     view_proj: [[f32; 4]; 4],
-    light_view_proj: [[f32; 4]; 4],
+    light_view_projs: [[[f32; 4]; 4]; SHADOW_CASCADE_COUNT],
+    cascade_splits: [f32; 4],
     camera_pos: [f32; 4],
+    camera_forward: [f32; 4],
     sun_dir: [f32; 4],
     sun_color: [f32; 4],
     ambient_sky: [f32; 4],
     ambient_ground: [f32; 4],
     fog_color: [f32; 4],
     fog_params: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Pod, Zeroable)]
+struct ShadowPassUniform {
+    light_view_proj: [[f32; 4]; 4],
 }
 
 #[repr(C)]
@@ -387,8 +399,9 @@ pub struct AurexGpuRenderer {
 
     camera_uniform_buffer: wgpu::Buffer,
     camera_bind_group: wgpu::BindGroup,
-    shadow_bind_group: wgpu::BindGroup,
-    shadow_view: wgpu::TextureView,
+    shadow_uniform_buffers: [wgpu::Buffer; SHADOW_CASCADE_COUNT],
+    shadow_bind_groups: [wgpu::BindGroup; SHADOW_CASCADE_COUNT],
+    shadow_layer_views: [wgpu::TextureView; SHADOW_CASCADE_COUNT],
 
     instance_buffer: wgpu::Buffer,
     instance_capacity: usize,
@@ -473,6 +486,10 @@ impl AurexGpuRenderer {
             label: Some("aurex_pbr_shader"),
             source: wgpu::ShaderSource::Wgsl(include_str!("../../../shaders/pbr.wgsl").into()),
         });
+        let shadow_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("aurex_shadow_shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("../../../shaders/shadow.wgsl").into()),
+        });
         let lines_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("aurex_lines_shader"),
             source: wgpu::ShaderSource::Wgsl(include_str!("../../../shaders/lines.wgsl").into()),
@@ -502,7 +519,7 @@ impl AurexGpuRenderer {
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Texture {
                         sample_type: wgpu::TextureSampleType::Depth,
-                        view_dimension: wgpu::TextureViewDimension::D2,
+                        view_dimension: wgpu::TextureViewDimension::D2Array,
                         multisampled: false,
                     },
                     count: None,
@@ -524,7 +541,9 @@ impl AurexGpuRenderer {
                 ty: wgpu::BindingType::Buffer {
                     ty: wgpu::BufferBindingType::Uniform,
                     has_dynamic_offset: false,
-                    min_binding_size: NonZeroU64::new(std::mem::size_of::<CameraUniform>() as u64),
+                    min_binding_size: NonZeroU64::new(
+                        std::mem::size_of::<ShadowPassUniform>() as u64
+                    ),
                 },
                 count: None,
             }],
@@ -709,7 +728,7 @@ impl AurexGpuRenderer {
             label: Some("aurex_shadow_pipeline"),
             layout: Some(&shadow_layout),
             vertex: wgpu::VertexState {
-                module: &pbr_shader,
+                module: &shadow_shader,
                 entry_point: Some("vs_shadow"),
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
                 buffers: &[Some(GpuVertex::layout()), Some(ObjectInstance::layout())],
@@ -813,11 +832,11 @@ impl AurexGpuRenderer {
         });
 
         let shadow_texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("aurex_shadow_map"),
+            label: Some("aurex_shadow_csm_array"),
             size: wgpu::Extent3d {
-                width: 2048,
-                height: 2048,
-                depth_or_array_layers: 1,
+                width: SHADOW_MAP_RESOLUTION,
+                height: SHADOW_MAP_RESOLUTION,
+                depth_or_array_layers: SHADOW_CASCADE_COUNT as u32,
             },
             mip_level_count: 1,
             sample_count: 1,
@@ -826,7 +845,21 @@ impl AurexGpuRenderer {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
         });
-        let shadow_view = shadow_texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let shadow_array_view = shadow_texture.create_view(&wgpu::TextureViewDescriptor {
+            label: Some("aurex_shadow_csm_array_view"),
+            dimension: Some(wgpu::TextureViewDimension::D2Array),
+            ..Default::default()
+        });
+        let shadow_layer_views: [wgpu::TextureView; SHADOW_CASCADE_COUNT] =
+            std::array::from_fn(|layer| {
+                shadow_texture.create_view(&wgpu::TextureViewDescriptor {
+                    label: Some("aurex_shadow_cascade_layer_view"),
+                    dimension: Some(wgpu::TextureViewDimension::D2),
+                    base_array_layer: layer as u32,
+                    array_layer_count: Some(1),
+                    ..Default::default()
+                })
+            });
         let shadow_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("aurex_shadow_sampler"),
             address_mode_u: wgpu::AddressMode::ClampToEdge,
@@ -854,7 +887,7 @@ impl AurexGpuRenderer {
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&shadow_view),
+                    resource: wgpu::BindingResource::TextureView(&shadow_array_view),
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
@@ -862,14 +895,26 @@ impl AurexGpuRenderer {
                 },
             ],
         });
-        let shadow_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("aurex_shadow_bg"),
-            layout: &shadow_bgl,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: camera_uniform_buffer.as_entire_binding(),
-            }],
-        });
+        let shadow_uniform_buffers: [wgpu::Buffer; SHADOW_CASCADE_COUNT] =
+            std::array::from_fn(|_| {
+                device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("aurex_shadow_cascade_uniform"),
+                    size: std::mem::size_of::<ShadowPassUniform>() as u64,
+                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                })
+            });
+        let shadow_bind_groups: [wgpu::BindGroup; SHADOW_CASCADE_COUNT] =
+            std::array::from_fn(|idx| {
+                device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("aurex_shadow_cascade_bg"),
+                    layout: &shadow_bgl,
+                    entries: &[wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: shadow_uniform_buffers[idx].as_entire_binding(),
+                    }],
+                })
+            });
 
         let instance_capacity = 256_usize;
         let instance_buffer = device.create_buffer(&wgpu::BufferDescriptor {
@@ -922,8 +967,9 @@ impl AurexGpuRenderer {
             lines_pipeline,
             camera_uniform_buffer,
             camera_bind_group,
-            shadow_bind_group,
-            shadow_view,
+            shadow_uniform_buffers,
+            shadow_bind_groups,
+            shadow_layer_views,
             instance_buffer,
             instance_capacity,
             instance_staging: Vec::with_capacity(instance_capacity),
@@ -1155,17 +1201,10 @@ impl AurexGpuRenderer {
         };
 
         let cam_pos = camera.effective_position();
-        let light_dir = sun_dir.normalize_or_zero();
-        let focus = Vec3::new(cam_pos.x * 0.20, 0.0, cam_pos.z * 0.20);
-        let light_up = if light_dir.y.abs() > 0.98 {
-            Vec3::Z
-        } else {
-            Vec3::Y
-        };
-        let light_view = stable_shadow_view(focus, light_dir, light_up, 14.0, 2048);
-        let light_proj =
-            glam::camera::rh::proj::directx::orthographic(-14.0, 14.0, -14.0, 14.0, 0.5, 64.0);
-        let light_view_proj = light_proj * light_view;
+        let cam_fwd = camera.forward();
+        let csm = compute_cascaded_shadow_matrices(camera, aspect, sun_dir, SHADOW_MAP_RESOLUTION);
+        let light_view_projs: [[[f32; 4]; 4]; SHADOW_CASCADE_COUNT] =
+            std::array::from_fn(|i| csm.cascades[i].light_view_proj.to_cols_array_2d());
 
         let output_srgb_flag = if self.target_format.is_srgb() {
             0.0
@@ -1175,8 +1214,20 @@ impl AurexGpuRenderer {
 
         let cam_uniform = CameraUniform {
             view_proj: view_proj.to_cols_array_2d(),
-            light_view_proj: light_view_proj.to_cols_array_2d(),
+            light_view_projs,
+            cascade_splits: [
+                csm.split_distances[0],
+                csm.split_distances[1],
+                csm.split_distances[2],
+                DEFAULT_CASCADE_BLEND_FRACTION,
+            ],
             camera_pos: [cam_pos.x, cam_pos.y, cam_pos.z, output_srgb_flag],
+            camera_forward: [
+                cam_fwd.x,
+                cam_fwd.y,
+                cam_fwd.z,
+                1.0 / (SHADOW_MAP_RESOLUTION as f32),
+            ],
             sun_dir: [sun_dir.x, sun_dir.y, sun_dir.z, 0.0],
             sun_color,
             ambient_sky: [0.42, 0.52, 0.74, 1.0],
@@ -1189,6 +1240,13 @@ impl AurexGpuRenderer {
             0,
             bytemuck::bytes_of(&cam_uniform),
         );
+        for (idx, buf) in self.shadow_uniform_buffers.iter().enumerate() {
+            let shadow_uniform = ShadowPassUniform {
+                light_view_proj: light_view_projs[idx],
+            };
+            self.queue
+                .write_buffer(buf, 0, bytemuck::bytes_of(&shadow_uniform));
+        }
 
         let sky_inv_vp = sky_view_projection_inverse(camera, aspect);
         let sky_uniform = SkyUniform {
@@ -1521,33 +1579,35 @@ impl AurexGpuRenderer {
             instances_drawn: 0,
         };
 
-        // 0. Hardware 2048x2048 Directional Shadow Map Pass
+        // 0. Hardware 3-Cascade 2048x2048 Directional Shadow Map Passes
         if !self.draw_batches.is_empty() && render_mode == RenderMode::Lit {
-            let mut spass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("aurex_shadow_pass"),
-                color_attachments: &[],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &self.shadow_view,
-                    depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(1.0),
-                        store: wgpu::StoreOp::Store,
+            for cascade_idx in 0..SHADOW_CASCADE_COUNT {
+                let mut spass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("aurex_shadow_cascade_pass"),
+                    color_attachments: &[],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &self.shadow_layer_views[cascade_idx],
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(1.0),
+                            store: wgpu::StoreOp::Store,
+                        }),
+                        stencil_ops: None,
                     }),
-                    stencil_ops: None,
-                }),
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            spass.set_pipeline(&self.shadow_pipeline);
-            spass.set_bind_group(0, &self.shadow_bind_group, &[]);
-            spass.set_vertex_buffer(1, self.instance_buffer.slice(..));
-            for (mesh_handle, start, end) in &self.draw_batches {
-                let Some(entry) = self.mesh_cache.get(*mesh_handle) else {
-                    continue;
-                };
-                spass.set_vertex_buffer(0, entry.vertex_buffer.slice(..));
-                spass.set_index_buffer(entry.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-                spass.draw_indexed(0..entry.index_count, 0, *start..*end);
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                spass.set_pipeline(&self.shadow_pipeline);
+                spass.set_bind_group(0, &self.shadow_bind_groups[cascade_idx], &[]);
+                spass.set_vertex_buffer(1, self.instance_buffer.slice(..));
+                for (mesh_handle, start, end) in &self.draw_batches {
+                    let Some(entry) = self.mesh_cache.get(*mesh_handle) else {
+                        continue;
+                    };
+                    spass.set_vertex_buffer(0, entry.vertex_buffer.slice(..));
+                    spass.set_index_buffer(entry.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+                    spass.draw_indexed(0..entry.index_count, 0, *start..*end);
+                }
             }
         }
 
@@ -1979,41 +2039,6 @@ impl AurexGpuRenderer {
     }
 }
 
-fn stable_shadow_view(
-    focus: Vec3,
-    light_dir: Vec3,
-    light_up: Vec3,
-    half_extent: f32,
-    resolution: u32,
-) -> Mat4 {
-    let dir = if light_dir.length_squared() > 1.0e-12 {
-        light_dir.normalize()
-    } else {
-        -Vec3::Y
-    };
-    let up = if dir.dot(light_up.normalize_or_zero()).abs() > 0.99 {
-        if dir.y.abs() > 0.98 { Vec3::Z } else { Vec3::Y }
-    } else {
-        light_up
-    };
-    let origin_view = glam::camera::rh::view::look_at_mat4(Vec3::ZERO, dir, up);
-    let texel = (half_extent * 2.0) / resolution.max(1) as f32;
-    let snapped_focus = if texel > 0.0 {
-        let light_space_focus = origin_view.transform_point3(focus);
-        let snapped_light_space = Vec3::new(
-            (light_space_focus.x / texel).round() * texel,
-            (light_space_focus.y / texel).round() * texel,
-            (light_space_focus.z / texel).round() * texel,
-        );
-        origin_view
-            .transpose()
-            .transform_point3(snapped_light_space)
-    } else {
-        focus
-    };
-    glam::camera::rh::view::look_at_mat4(snapped_focus - dir * 26.0, snapped_focus, up)
-}
-
 fn is_small_detail_culled(
     profile: RenderingProfile,
     world_min: [f32; 3],
@@ -2088,48 +2113,9 @@ mod shadow_stability_tests {
     use super::{
         ObjectInstance, alpha_blend_color_target_state, compute_normal_matrix,
         linear_to_srgb_channel, opaque_color_target_state, srgb_to_linear_channel,
-        stable_shadow_view, transform_world_normal,
+        transform_world_normal,
     };
     use glam::{Mat3, Mat4, Quat, Vec3};
-
-    #[test]
-    fn sub_texel_focus_motion_does_not_move_shadow_projection() {
-        let light = Vec3::new(-0.4, -0.8, -0.35).normalize();
-        let up = Vec3::Y;
-        let a = stable_shadow_view(Vec3::ZERO, light, up, 14.0, 2048);
-        let b = stable_shadow_view(Vec3::new(0.0001, 0.0, 0.0001), light, up, 14.0, 2048);
-        let delta = (a - b)
-            .to_cols_array()
-            .into_iter()
-            .map(f32::abs)
-            .fold(0.0_f32, f32::max);
-        assert!(
-            delta < 1.0e-5,
-            "sub-texel camera motion shifted light view by {delta}"
-        );
-    }
-
-    #[test]
-    fn large_focus_motion_shifts_shadow_uv_by_whole_texels() {
-        let light = Vec3::new(-0.4, -0.8, -0.35).normalize();
-        let up = Vec3::Y;
-        let proj =
-            glam::camera::rh::proj::directx::orthographic(-14.0, 14.0, -14.0, 14.0, 0.5, 64.0);
-        let vp_a = proj * stable_shadow_view(Vec3::ZERO, light, up, 14.0, 2048);
-        let vp_b = proj * stable_shadow_view(Vec3::new(3.7, 0.0, -2.3), light, up, 14.0, 2048);
-
-        let sample_world = Vec3::new(1.25, 0.5, -0.75);
-        let ndc_a = vp_a.project_point3(sample_world);
-        let ndc_b = vp_b.project_point3(sample_world);
-        let uv_delta_x = (ndc_b.x - ndc_a.x) * 0.5 * 2048.0;
-        let uv_delta_y = (ndc_b.y - ndc_a.y) * 0.5 * 2048.0;
-        let frac_x = (uv_delta_x - uv_delta_x.round()).abs();
-        let frac_y = (uv_delta_y - uv_delta_y.round()).abs();
-        assert!(
-            frac_x < 1.0e-3 && frac_y < 1.0e-3,
-            "expected whole-texel shadow UV shift, got dx={uv_delta_x}, dy={uv_delta_y}"
-        );
-    }
 
     #[test]
     fn opaque_and_transparent_blend_states_and_srgb_round_trip() {
