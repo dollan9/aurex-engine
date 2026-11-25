@@ -10,7 +10,7 @@ use aurex_assets::{AssetDatabase, MeshData};
 use aurex_core::{EngineError, EngineResult, EntityUuid, ErrorCode, RenderingProfile};
 use aurex_ecs::{AurexWorld, DynamicComponents, EntityMeta, Hierarchy, PropertyValue, Transform3D};
 use bytemuck::{Pod, Zeroable};
-use glam::{Mat4, Vec3, Vec4};
+use glam::{DVec3, Mat3, Mat4, Vec3, Vec4};
 use std::collections::HashMap;
 use std::num::NonZeroU64;
 use std::path::Path;
@@ -155,6 +155,87 @@ pub fn evaluate_sky_ray_dir(inv_view_proj: Mat4, ndc_x: f32, ndc_y: f32) -> Vec3
     }
 }
 
+/// Compute the normalized 3x3 normal matrix (cofactor/inverse-transpose with determinant sign)
+/// for transforming surface normals under non-uniform, sheared, or mirrored transforms.
+///
+/// Uses `f64` intermediates and uniform scale normalization to prevent overflow/underflow, and
+/// returns a finite fallback matrix without `NaN` on degenerate/singular or non-finite inputs.
+#[must_use]
+pub fn compute_normal_matrix(model: Mat4) -> Mat3 {
+    let c0 = DVec3::new(
+        f64::from(model.x_axis.x),
+        f64::from(model.x_axis.y),
+        f64::from(model.x_axis.z),
+    );
+    let c1 = DVec3::new(
+        f64::from(model.y_axis.x),
+        f64::from(model.y_axis.y),
+        f64::from(model.y_axis.z),
+    );
+    let c2 = DVec3::new(
+        f64::from(model.z_axis.x),
+        f64::from(model.z_axis.y),
+        f64::from(model.z_axis.z),
+    );
+    if !c0.is_finite() || !c1.is_finite() || !c2.is_finite() {
+        return Mat3::IDENTITY;
+    }
+
+    let max_col = c0.length().max(c1.length()).max(c2.length());
+    if !max_col.is_finite() || max_col <= 1.0e-30 {
+        return Mat3::IDENTITY;
+    }
+
+    let inv_scale = 1.0 / max_col;
+    let u0 = c0 * inv_scale;
+    let u1 = c1 * inv_scale;
+    let u2 = c2 * inv_scale;
+
+    let cof0 = u1.cross(u2);
+    let cof1 = u2.cross(u0);
+    let cof2 = u0.cross(u1);
+    let det = u0.dot(cof0);
+    // Keep +1.0 for det == 0.0 so single-axis collapsed planes retain a valid surface normal.
+    let det_sign = if det < 0.0 { -1.0 } else { 1.0 };
+
+    let n0 = cof0 * det_sign;
+    let n1 = cof1 * det_sign;
+    let n2 = cof2 * det_sign;
+    let max_cof = n0.length().max(n1.length()).max(n2.length());
+    if !max_cof.is_finite() || max_cof <= 1.0e-30 {
+        return Mat3::IDENTITY;
+    }
+
+    let norm_scale = 1.0 / max_cof;
+    let out = Mat3::from_cols(
+        (n0 * norm_scale).as_vec3(),
+        (n1 * norm_scale).as_vec3(),
+        (n2 * norm_scale).as_vec3(),
+    );
+    if out.is_finite() { out } else { Mat3::IDENTITY }
+}
+
+/// Transform and safely normalize a local-space normal using a precomputed normal matrix,
+/// returning a finite unit fallback vector if the transformed normal is degenerate.
+#[must_use]
+pub fn transform_world_normal(normal_matrix: Mat3, local_normal: Vec3) -> Vec3 {
+    let fallback = if local_normal.is_finite() && local_normal.length_squared() > 1.0e-20 {
+        local_normal.normalize()
+    } else {
+        Vec3::Y
+    };
+    if !normal_matrix.is_finite() || !local_normal.is_finite() {
+        return fallback;
+    }
+    let transformed = normal_matrix * local_normal;
+    let len_sq = transformed.length_squared();
+    if transformed.is_finite() && len_sq > 1.0e-20 {
+        transformed / len_sq.sqrt()
+    } else {
+        fallback
+    }
+}
+
 #[repr(C)]
 #[derive(Debug, Copy, Clone, Pod, Zeroable)]
 struct CameraUniform {
@@ -175,10 +256,11 @@ struct ObjectInstance {
     model: [[f32; 4]; 4],
     albedo: [f32; 4],
     pbr_params: [f32; 4],
+    normal_matrix: [[f32; 3]; 3],
 }
 
 impl ObjectInstance {
-    const ATTRS: [wgpu::VertexAttribute; 6] = [
+    const ATTRS: [wgpu::VertexAttribute; 9] = [
         wgpu::VertexAttribute {
             offset: 0,
             shader_location: 3,
@@ -208,6 +290,21 @@ impl ObjectInstance {
             offset: 80,
             shader_location: 8,
             format: wgpu::VertexFormat::Float32x4,
+        },
+        wgpu::VertexAttribute {
+            offset: 96,
+            shader_location: 9,
+            format: wgpu::VertexFormat::Float32x3,
+        },
+        wgpu::VertexAttribute {
+            offset: 108,
+            shader_location: 10,
+            format: wgpu::VertexFormat::Float32x3,
+        },
+        wgpu::VertexAttribute {
+            offset: 120,
+            shader_location: 11,
+            format: wgpu::VertexFormat::Float32x3,
         },
     ];
 
@@ -1122,6 +1219,7 @@ impl AurexGpuRenderer {
             ]);
             let distance_sq = (obj_center - cam_pos).length_squared();
 
+            let normal_matrix = compute_normal_matrix(model).to_cols_array_2d();
             let cmd = DrawCommand {
                 mesh_key,
                 instance: ObjectInstance {
@@ -1133,6 +1231,7 @@ impl AurexGpuRenderer {
                         emissive,
                         if is_selected { 1.0 } else { 0.0 },
                     ],
+                    normal_matrix,
                 },
                 distance_sq,
             };
@@ -1804,10 +1903,11 @@ fn extract_directional_light(world: &AurexWorld) -> (Vec3, [f32; 4]) {
 #[cfg(test)]
 mod shadow_stability_tests {
     use super::{
-        alpha_blend_color_target_state, linear_to_srgb_channel, opaque_color_target_state,
-        srgb_to_linear_channel, stable_shadow_view,
+        ObjectInstance, alpha_blend_color_target_state, compute_normal_matrix,
+        linear_to_srgb_channel, opaque_color_target_state, srgb_to_linear_channel,
+        stable_shadow_view, transform_world_normal,
     };
-    use glam::Vec3;
+    use glam::{Mat3, Mat4, Quat, Vec3};
 
     #[test]
     fn sub_texel_focus_motion_does_not_move_shadow_projection() {
@@ -1861,5 +1961,159 @@ mod shadow_stability_tests {
         let lin = srgb_to_linear_channel(0.5);
         assert!((lin - 0.214_041_14).abs() < 1.0e-5);
         assert!((linear_to_srgb_channel(lin) - 0.5).abs() < 1.0e-5);
+    }
+
+    #[test]
+    fn object_instance_layout_matches_struct_size() {
+        let layout = ObjectInstance::layout();
+        assert_eq!(
+            layout.array_stride as usize,
+            std::mem::size_of::<ObjectInstance>()
+        );
+        assert_eq!(layout.array_stride, 132);
+        assert_eq!(layout.attributes.len(), 9);
+    }
+
+    #[test]
+    fn normal_matrix_preserves_tangent_orthogonality_under_non_uniform_and_sheared_scales() {
+        let transforms = [
+            Mat4::from_scale_rotation_translation(
+                Vec3::new(10.0, 0.2, 1.0),
+                Quat::from_euler(glam::EulerRot::YXZ, 0.4, -0.7, 0.3),
+                Vec3::new(3.0, -2.0, 5.0),
+            ),
+            Mat4::from_scale_rotation_translation(
+                Vec3::new(0.05, 25.0, 2.5),
+                Quat::from_euler(glam::EulerRot::YXZ, -1.1, 0.5, -0.8),
+                Vec3::ZERO,
+            ),
+            // Hierarchy-style sheared transform: non-uniform parent scale * rotated child
+            Mat4::from_scale(Vec3::new(8.0, 0.25, 1.5))
+                * Mat4::from_rotation_z(0.65)
+                * Mat4::from_rotation_x(-0.45)
+                * Mat4::from_scale(Vec3::new(0.5, 4.0, 1.0)),
+            // Extreme scale ratio tested for numerical stability
+            Mat4::from_scale(Vec3::new(1.0e5, 1.0e-5, 1.0)),
+        ];
+
+        let basis_dirs = [
+            Vec3::X,
+            Vec3::Y,
+            Vec3::Z,
+            Vec3::new(1.0, 1.0, 0.0).normalize(),
+            Vec3::new(1.0, 0.4, -0.7).normalize(),
+            Vec3::new(-0.3, 0.8, 0.5).normalize(),
+        ];
+
+        for model in transforms {
+            let normal_mat = compute_normal_matrix(model);
+            assert!(normal_mat.is_finite());
+            let linear = Mat3::from_mat4(model);
+            let exact_inv_t = linear.inverse().transpose();
+
+            for n in basis_dirs {
+                let n_world = transform_world_normal(normal_mat, n);
+                assert!(n_world.is_finite());
+                assert!((n_world.length() - 1.0).abs() < 1.0e-5);
+
+                let exact_n = (exact_inv_t * n).normalize();
+                assert!(
+                    n_world.dot(exact_n) > 0.9999,
+                    "world normal {n_world:?} diverged from exact inverse-transpose {exact_n:?}"
+                );
+
+                // Any tangent orthogonal to `n` in local space must stay orthogonal in world space
+                let helper = if n.abs().x < 0.9 { Vec3::X } else { Vec3::Y };
+                let t1 = n.cross(helper).normalize();
+                let t2 = n.cross(t1).normalize();
+                for t in [t1, t2] {
+                    let t_world = model.transform_vector3(t).normalize();
+                    let cos_angle = n_world.dot(t_world).abs();
+                    assert!(
+                        cos_angle < 1.0e-4,
+                        "transformed normal {n_world:?} not orthogonal to tangent {t_world:?}: cos={cos_angle}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn normal_matrix_handles_negative_mirrored_scales_correctly() {
+        let mirrored_scales = [
+            Vec3::new(-1.0, 2.0, 1.0),
+            Vec3::new(1.0, -3.0, 1.0),
+            Vec3::new(1.0, 1.0, -4.0),
+            Vec3::new(-2.0, -0.5, 4.0),
+            Vec3::new(-1.0, -1.0, -1.0),
+        ];
+
+        let rot = Quat::from_euler(glam::EulerRot::YXZ, 0.5, -0.3, 0.2);
+        let test_normals = [
+            Vec3::X,
+            Vec3::Y,
+            Vec3::Z,
+            Vec3::new(1.0, 1.0, 1.0).normalize(),
+            Vec3::new(-0.6, 0.5, 0.4).normalize(),
+        ];
+
+        for scale in mirrored_scales {
+            let model = Mat4::from_scale_rotation_translation(scale, rot, Vec3::ZERO);
+            let normal_mat = compute_normal_matrix(model);
+            let exact_inv_t = Mat3::from_mat4(model).inverse().transpose();
+
+            for n in test_normals {
+                let n_world = transform_world_normal(normal_mat, n);
+                let exact_n = (exact_inv_t * n).normalize();
+                assert!(
+                    n_world.dot(exact_n) > 0.9999,
+                    "mirrored scale {scale:?}: expected {exact_n:?}, got {n_world:?}"
+                );
+
+                let helper = if n.abs().x < 0.9 { Vec3::X } else { Vec3::Y };
+                let t_world = model
+                    .transform_vector3(n.cross(helper).normalize())
+                    .normalize();
+                assert!(n_world.dot(t_world).abs() < 1.0e-5);
+            }
+        }
+    }
+
+    #[test]
+    fn normal_matrix_guards_degenerate_singular_and_non_finite_matrices() {
+        // Single-axis zero scale (flattened along Y): Y-normals remain valid +/-Y,
+        // collapsed-axis normals fall back cleanly without NaN.
+        for scale in [Vec3::new(10.0, 0.0, 1.0), Vec3::new(-2.0, 0.0, 1.0)] {
+            let model = Mat4::from_scale(scale);
+            let normal_mat = compute_normal_matrix(model);
+            assert!(normal_mat.is_finite());
+
+            let ny = transform_world_normal(normal_mat, Vec3::Y);
+            assert!(ny.is_finite() && (ny.length() - 1.0).abs() < 1.0e-5);
+            assert!(ny.y.abs() > 0.999);
+
+            let nx = transform_world_normal(normal_mat, Vec3::X);
+            assert!(nx.is_finite() && (nx.length() - 1.0).abs() < 1.0e-5);
+        }
+
+        // Rank-1, rank-0, and non-finite matrices never yield NaN/Inf
+        let degenerate_models = [
+            Mat4::from_scale(Vec3::new(5.0, 0.0, 0.0)),
+            Mat4::from_scale(Vec3::ZERO),
+            Mat4::ZERO,
+            Mat4::from_scale(Vec3::new(f32::NAN, 1.0, 1.0)),
+            Mat4::from_scale(Vec3::new(f32::INFINITY, 1.0, 1.0)),
+        ];
+        for model in degenerate_models {
+            let normal_mat = compute_normal_matrix(model);
+            assert!(normal_mat.is_finite());
+            for n in [Vec3::X, Vec3::Y, Vec3::Z, Vec3::ZERO, Vec3::NAN] {
+                let out = transform_world_normal(normal_mat, n);
+                assert!(
+                    out.is_finite() && (out.length() - 1.0).abs() < 1.0e-5,
+                    "expected finite unit normal for {n:?}, got {out:?}"
+                );
+            }
+        }
     }
 }

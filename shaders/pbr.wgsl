@@ -30,6 +30,9 @@ struct InstanceIn {
     @location(6) model_c3: vec4<f32>,
     @location(7) albedo: vec4<f32>,
     @location(8) pbr_params: vec4<f32>, // x = metallic, y = roughness, z = emissive_strength, w = selected_flag
+    @location(9) normal_c0: vec3<f32>,
+    @location(10) normal_c1: vec3<f32>,
+    @location(11) normal_c2: vec3<f32>,
 };
 
 struct VertexOut {
@@ -66,6 +69,14 @@ fn aces_tonemap(x: vec3<f32>) -> vec3<f32> {
     );
 }
 
+fn safe_normalize(v: vec3<f32>, fallback: vec3<f32>) -> vec3<f32> {
+    let len_sq = dot(v, v);
+    if len_sq > 1.0e-20 && len_sq < 1.0e30 {
+        return v * inverseSqrt(len_sq);
+    }
+    return fallback;
+}
+
 @vertex
 fn vs_shadow(in: VertexIn, inst: InstanceIn) -> @builtin(position) vec4<f32> {
     let model = mat4x4<f32>(inst.model_c0, inst.model_c1, inst.model_c2, inst.model_c3);
@@ -77,9 +88,11 @@ fn vs_shadow(in: VertexIn, inst: InstanceIn) -> @builtin(position) vec4<f32> {
 fn vs_main(in: VertexIn, inst: InstanceIn) -> VertexOut {
     var out: VertexOut;
     let model = mat4x4<f32>(inst.model_c0, inst.model_c1, inst.model_c2, inst.model_c3);
+    let normal_mat = mat3x3<f32>(inst.normal_c0, inst.normal_c1, inst.normal_c2);
     let world_p = model * vec4<f32>(in.position, 1.0);
+    let fallback_n = safe_normalize(in.normal, vec3<f32>(0.0, 1.0, 0.0));
     out.world_pos = world_p.xyz;
-    out.world_normal = normalize((model * vec4<f32>(in.normal, 0.0)).xyz);
+    out.world_normal = safe_normalize(normal_mat * in.normal, fallback_n);
     out.uv = in.uv;
     out.albedo = inst.albedo;
     out.pbr_params = inst.pbr_params;
@@ -148,11 +161,11 @@ fn shade_pbr_rgb(in: VertexOut) -> vec3<f32> {
         return select(base_color, linear_to_srgb(base_color), output_srgb);
     }
 
-    let n = normalize(in.world_normal);
-    let v = normalize(cam.camera_pos.xyz - in.world_pos);
-    let l = normalize(-cam.sun_dir.xyz);
+    let n = safe_normalize(in.world_normal, vec3<f32>(0.0, 1.0, 0.0));
+    let v = safe_normalize(cam.camera_pos.xyz - in.world_pos, vec3<f32>(0.0, 0.0, 1.0));
+    let l = safe_normalize(-cam.sun_dir.xyz, vec3<f32>(0.0, 1.0, 0.0));
     let h_sum = v + l;
-    let h = select(n, normalize(h_sum), dot(h_sum, h_sum) > 1.0e-8);
+    let h = safe_normalize(h_sum, n);
 
     let metallic = clamp(in.pbr_params.x, 0.0, 1.0);
     let roughness = clamp(in.pbr_params.y, 0.05, 1.0);

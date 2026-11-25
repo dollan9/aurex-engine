@@ -18,7 +18,8 @@ pub use materials::{
 };
 pub use renderer::{
     AurexGpuRenderer, GpuMeshEntry, RenderStats, aces_filmic_tonemap,
-    alpha_blend_color_target_state, evaluate_sky_ray_dir, linear_to_srgb_channel,
-    linear_to_srgb_rgb, linear_to_srgb_rgba, opaque_color_target_state,
+    alpha_blend_color_target_state, compute_normal_matrix, evaluate_sky_ray_dir,
+    linear_to_srgb_channel, linear_to_srgb_rgb, linear_to_srgb_rgba, opaque_color_target_state,
     sky_view_projection_inverse, srgb_to_linear_channel, srgb_to_linear_rgb, srgb_to_linear_rgba,
+    transform_world_normal,
 };
