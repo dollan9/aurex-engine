@@ -66,6 +66,7 @@ impl EventHandler for TriggerCollector {
 pub struct PhysicsWorld {
     pub active_body_count: usize,
     pub sleeping_count: usize,
+    non_fixed_body_count: usize,
     gravity: Vector,
     integration_parameters: IntegrationParameters,
     physics_pipeline: PhysicsPipeline,
@@ -85,6 +86,9 @@ pub struct PhysicsWorld {
     lod_sleeping: HashSet<EntityUuid>,
     vehicle_compressions: HashMap<EntityUuid, [f32; 4]>,
     trigger_events: Vec<TriggerOverlapEvent>,
+    fixed_dt: f32,
+    max_substeps: usize,
+    accumulator: f32,
 }
 
 impl Default for PhysicsWorld {
@@ -100,6 +104,7 @@ impl PhysicsWorld {
         Self {
             active_body_count: 0,
             sleeping_count: 0,
+            non_fixed_body_count: 0,
             gravity: Vector::new(gravity[0], gravity[1], gravity[2]),
             integration_parameters: IntegrationParameters::default(),
             physics_pipeline: PhysicsPipeline::new(),
@@ -119,6 +124,9 @@ impl PhysicsWorld {
             lod_sleeping: HashSet::new(),
             vehicle_compressions: HashMap::new(),
             trigger_events: Vec::new(),
+            fixed_dt: 1.0 / 60.0,
+            max_substeps: 8,
+            accumulator: 0.0,
         }
     }
 
@@ -155,6 +163,27 @@ impl PhysicsWorld {
     /// Drains and returns all trigger overlap events accumulated so far.
     pub fn drain_trigger_events(&mut self) -> Vec<TriggerOverlapEvent> {
         std::mem::take(&mut self.trigger_events)
+    }
+
+    /// Configures deterministic fixed stepping. Invalid values are ignored.
+    pub fn set_fixed_step(&mut self, fixed_dt: f32, max_substeps: usize) {
+        if fixed_dt.is_finite() && fixed_dt > 0.0 && max_substeps > 0 {
+            self.fixed_dt = fixed_dt;
+            self.max_substeps = max_substeps;
+            self.accumulator = self.accumulator.min(fixed_dt * max_substeps as f32);
+        }
+    }
+
+    /// Returns the configured fixed simulation timestep in seconds.
+    #[must_use]
+    pub fn fixed_dt(&self) -> f32 {
+        self.fixed_dt
+    }
+
+    /// Returns the remaining unconsumed simulation time in the fixed-step accumulator.
+    #[must_use]
+    pub fn accumulator(&self) -> f32 {
+        self.accumulator
     }
 
     /// Registers a new rigid body and primary collider associated with `uuid`.
@@ -206,6 +235,10 @@ impl PhysicsWorld {
             .can_sleep(desc.can_sleep);
 
         let rb_handle = self.bodies.insert(rb_builder.build());
+        if desc.kind != BodyKind::Static {
+            self.non_fixed_body_count += 1;
+            self.active_body_count += 1;
+        }
         let co_builder = build_collider(collider, &desc);
         let co_handle =
             self.colliders
@@ -221,7 +254,6 @@ impl PhysicsWorld {
             self.broad_phase
                 .set_aabb(&self.integration_parameters, co_handle, aabb);
         }
-        self.recompute_body_counts();
         Ok(())
     }
 
@@ -230,6 +262,16 @@ impl PhysicsWorld {
         let Some(rb_handle) = self.entity_to_body.remove(&uuid) else {
             return false;
         };
+        if let Some(rb) = self.bodies.get(rb_handle)
+            && !rb.is_fixed()
+        {
+            self.non_fixed_body_count = self.non_fixed_body_count.saturating_sub(1);
+            if rb.is_sleeping() {
+                self.sleeping_count = self.sleeping_count.saturating_sub(1);
+            } else {
+                self.active_body_count = self.active_body_count.saturating_sub(1);
+            }
+        }
         self.body_to_entity.remove(&rb_handle);
         let removed_co = self.entity_to_collider.remove(&uuid);
         if let Some(co_handle) = removed_co {
@@ -258,7 +300,6 @@ impl PhysicsWorld {
                 &mut events,
             );
         }
-        self.recompute_body_counts();
         true
     }
 
@@ -267,49 +308,56 @@ impl PhysicsWorld {
         if !dt.is_finite() || dt < 0.0 {
             return;
         }
+        self.accumulator += dt.min(self.fixed_dt * self.max_substeps as f32);
+        let mut steps = 0usize;
         self.trigger_events.clear();
-        self.integration_parameters.dt = dt;
-        let collector = TriggerCollector::new();
+        while self.accumulator >= self.fixed_dt && steps < self.max_substeps {
+            self.integration_parameters.dt = self.fixed_dt;
+            let collector = TriggerCollector::new();
 
-        self.physics_pipeline.step(
-            self.gravity,
-            &self.integration_parameters,
-            &mut self.islands,
-            &mut self.broad_phase,
-            &mut self.narrow_phase,
-            &mut self.bodies,
-            &mut self.colliders,
-            &mut self.impulse_joints,
-            &mut self.multibody_joints,
-            &mut self.soft_bodies,
-            &mut self.ccd_solver,
-            &(),
-            &collector,
-        );
+            self.physics_pipeline.step(
+                self.gravity,
+                &self.integration_parameters,
+                &mut self.islands,
+                &mut self.broad_phase,
+                &mut self.narrow_phase,
+                &mut self.bodies,
+                &mut self.colliders,
+                &mut self.impulse_joints,
+                &mut self.multibody_joints,
+                &mut self.soft_bodies,
+                &mut self.ccd_solver,
+                &(),
+                &collector,
+            );
 
-        for (h1, h2) in collector.drain() {
-            let is_h1_sensor = self.colliders.get(h1).is_some_and(Collider::is_sensor);
-            let is_h2_sensor = self.colliders.get(h2).is_some_and(Collider::is_sensor);
-            let e1 = self.collider_to_entity.get(&h1).copied();
-            let e2 = self.collider_to_entity.get(&h2).copied();
+            for (h1, h2) in collector.drain() {
+                let is_h1_sensor = self.colliders.get(h1).is_some_and(Collider::is_sensor);
+                let is_h2_sensor = self.colliders.get(h2).is_some_and(Collider::is_sensor);
+                let e1 = self.collider_to_entity.get(&h1).copied();
+                let e2 = self.collider_to_entity.get(&h2).copied();
 
-            if let (Some(u1), Some(u2)) = (e1, e2) {
-                if is_h1_sensor {
-                    self.trigger_events.push(TriggerOverlapEvent {
-                        trigger_entity: u1,
-                        other_entity: u2,
-                    });
-                }
-                if is_h2_sensor {
-                    self.trigger_events.push(TriggerOverlapEvent {
-                        trigger_entity: u2,
-                        other_entity: u1,
-                    });
+                if let (Some(u1), Some(u2)) = (e1, e2) {
+                    if is_h1_sensor {
+                        self.trigger_events.push(TriggerOverlapEvent {
+                            trigger_entity: u1,
+                            other_entity: u2,
+                        });
+                    }
+                    if is_h2_sensor {
+                        self.trigger_events.push(TriggerOverlapEvent {
+                            trigger_entity: u2,
+                            other_entity: u1,
+                        });
+                    }
                 }
             }
+            self.accumulator -= self.fixed_dt;
+            steps += 1;
         }
-
-        self.recompute_body_counts();
+        if steps > 0 {
+            self.sync_counts_from_islands();
+        }
     }
 
     /// Returns the world-space translation of `uuid`, if registered.
@@ -341,10 +389,14 @@ impl PhysicsWorld {
             return;
         };
         if let Some(rb) = self.bodies.get_mut(handle) {
+            let was_sleeping = rb.is_sleeping();
             self.lod_sleeping.remove(&uuid);
             rb.apply_impulse(Vector::new(impulse[0], impulse[1], impulse[2]), true);
+            if was_sleeping && !rb.is_fixed() {
+                self.sleeping_count = self.sleeping_count.saturating_sub(1);
+                self.active_body_count += 1;
+            }
         }
-        self.recompute_body_counts();
     }
 
     /// Casts a ray from `origin` along `dir` up to `max_dist` meters and returns the closest hit.
@@ -394,26 +446,31 @@ impl PhysicsWorld {
 
     /// Registers new ECS physics entities into Rapier and updates kinematic transforms from ECS.
     pub fn sync_from_ecs(&mut self, world: &AurexWorld) {
-        let mut changed = false;
+        let mut seen = HashSet::new();
 
         for entity_ref in world.world.iter_entities() {
             let Some(meta) = entity_ref.get::<EntityMeta>() else {
                 continue;
             };
+            seen.insert(meta.uuid);
             let Some(transform) = entity_ref.get::<Transform3D>() else {
+                self.remove_body(meta.uuid);
                 continue;
             };
             let Some(dyn_comps) = entity_ref.get::<DynamicComponents>() else {
+                self.remove_body(meta.uuid);
                 continue;
             };
 
             if !meta.enabled {
+                self.remove_body(meta.uuid);
                 continue;
             }
 
             let rb_comp = dyn_comps.get("aurex.rigid_body");
             let col_comp = dyn_comps.get("aurex.collider");
             if rb_comp.is_none() && col_comp.is_none() {
+                self.remove_body(meta.uuid);
                 continue;
             }
 
@@ -424,6 +481,8 @@ impl PhysicsWorld {
                 if body_desc.kind == BodyKind::Kinematic
                     && let Some(rb) = self.bodies.get_mut(handle)
                 {
+                    let was_sleeping = rb.is_sleeping();
+                    let is_fixed = rb.is_fixed();
                     let q = transform.rotation_quat();
                     let (axis, angle) = q.to_axis_angle();
                     let scaled = axis * angle;
@@ -435,29 +494,33 @@ impl PhysicsWorld {
                     rb.set_next_kinematic_rotation(Rotation::from_scaled_axis(Vector::new(
                         scaled.x, scaled.y, scaled.z,
                     )));
-                    changed = true;
+                    if was_sleeping && !is_fixed && !rb.is_sleeping() {
+                        self.sleeping_count = self.sleeping_count.saturating_sub(1);
+                        self.active_body_count += 1;
+                    }
                 }
             } else {
                 let q = transform.rotation_quat();
                 let (axis, angle) = q.to_axis_angle();
                 let scaled = axis * angle;
-                if self
-                    .register_body_with_rotation(
-                        meta.uuid,
-                        transform.position,
-                        [scaled.x, scaled.y, scaled.z],
-                        body_desc,
-                        shape_desc,
-                    )
-                    .is_ok()
-                {
-                    changed = true;
-                }
+                let _ = self.register_body_with_rotation(
+                    meta.uuid,
+                    transform.position,
+                    [scaled.x, scaled.y, scaled.z],
+                    body_desc,
+                    shape_desc,
+                );
             }
         }
 
-        if changed {
-            self.recompute_body_counts();
+        let stale: Vec<EntityUuid> = self
+            .entity_to_body
+            .keys()
+            .filter(|uuid| !seen.contains(uuid))
+            .copied()
+            .collect();
+        for uuid in stale {
+            self.remove_body(uuid);
         }
     }
 
@@ -468,6 +531,9 @@ impl PhysicsWorld {
                 continue;
             };
             if rb.is_fixed() {
+                continue;
+            }
+            if rb.is_sleeping() {
                 continue;
             }
             let Some(entity) = world.identities.get_entity(uuid) else {
@@ -510,13 +576,15 @@ impl PhysicsWorld {
                 if !rb.is_sleeping() {
                     rb.sleep();
                     self.lod_sleeping.insert(uuid);
+                    self.active_body_count = self.active_body_count.saturating_sub(1);
+                    self.sleeping_count += 1;
                 }
             } else if self.lod_sleeping.remove(&uuid) && rb.is_sleeping() {
                 rb.wake_up(true);
+                self.sleeping_count = self.sleeping_count.saturating_sub(1);
+                self.active_body_count += 1;
             }
         }
-
-        self.recompute_body_counts();
     }
 
     /// Performs 4-wheel raycast suspension spring-damper simulation for a vehicle chassis.
@@ -611,13 +679,18 @@ impl PhysicsWorld {
         }
 
         if let Some(rb) = self.bodies.get_mut(chassis_handle) {
+            let was_sleeping = rb.is_sleeping();
+            let is_fixed = rb.is_fixed();
             for (impulse, point) in impulses {
                 rb.apply_impulse_at_point(impulse, point, true);
+            }
+            if was_sleeping && !is_fixed && !rb.is_sleeping() {
+                self.sleeping_count = self.sleeping_count.saturating_sub(1);
+                self.active_body_count += 1;
             }
         }
         self.vehicle_compressions
             .insert(config.chassis_entity, next_compressions);
-        self.recompute_body_counts();
         Ok(contacts)
     }
 
@@ -680,26 +753,18 @@ impl PhysicsWorld {
             }
         }
 
-        self.recompute_body_counts();
         Ok(spawned)
     }
 
-    fn recompute_body_counts(&mut self) {
-        let mut active = 0usize;
-        let mut sleeping = 0usize;
-        for &handle in self.entity_to_body.values() {
-            if let Some(rb) = self.bodies.get(handle)
-                && !rb.is_fixed()
-            {
-                if rb.is_sleeping() {
-                    sleeping += 1;
-                } else {
-                    active += 1;
-                }
-            }
-        }
+    /// Synchronize active/sleeping counts from Rapier's `IslandManager` active body iterator.
+    fn sync_counts_from_islands(&mut self) {
+        let active = self
+            .islands
+            .active_bodies()
+            .count()
+            .min(self.non_fixed_body_count);
         self.active_body_count = active;
-        self.sleeping_count = sleeping;
+        self.sleeping_count = self.non_fixed_body_count.saturating_sub(active);
     }
 }
 
