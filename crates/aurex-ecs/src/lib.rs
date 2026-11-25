@@ -9,7 +9,10 @@ pub mod registry;
 pub mod world;
 
 pub use components::{EntityMeta, Hierarchy, Transform3D};
-pub use events::{EngineEvent, EventBus};
+pub use events::{
+    DEFAULT_MAX_EVENT_HISTORY, DEFAULT_MAX_PENDING_EVENTS, EngineEvent, EventBus,
+    EventOverflowPolicy, EventQueueFullError,
+};
 pub use registry::{
     ComponentDescriptor, ComponentInstance, ComponentRegistry, DynamicComponents, FieldDescriptor,
     PropertyKind, PropertyValue,
