@@ -270,6 +270,12 @@ fn telemetry_worker_publishes_updates_and_throttles_refresh_rate() {
 }
 
 #[test]
+fn telemetry_generation_wait_rejects_unrepresentable_deadline() {
+    let worker = TelemetryWorker::with_collector(SystemTelemetry::default);
+    assert!(!worker.wait_for_generation(1, Duration::MAX));
+}
+
+#[test]
 fn dropping_profiler_terminates_idle_and_active_background_threads_cleanly() {
     // 1. Idle worker (never polled): Drop must wake and join immediately without leaking.
     let idle_exited = Arc::new(AtomicBool::new(false));

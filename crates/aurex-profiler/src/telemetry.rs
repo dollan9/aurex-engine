@@ -12,6 +12,7 @@ use sysinfo::{
 
 const BYTES_PER_MIB: u64 = 1024 * 1024;
 const TELEMETRY_THREAD_NAME: &str = "aurex-telemetry";
+const NVIDIA_SMI_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Live host and process hardware telemetry gathered via `sysinfo` and optional `nvidia-smi`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -308,7 +309,9 @@ impl TelemetryWorker {
     /// Returns `true` if `target_generation` was reached, or `false` on timeout or shutdown.
     #[must_use]
     pub fn wait_for_generation(&self, target_generation: u64, timeout: Duration) -> bool {
-        let deadline = Instant::now() + timeout;
+        let Some(deadline) = Instant::now().checked_add(timeout) else {
+            return false;
+        };
         let mut ctrl = lock_mutex(&self.shared.control);
         while ctrl.completed_generation < target_generation && !ctrl.shutdown {
             let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
@@ -436,19 +439,40 @@ pub(crate) fn parse_nvidia_smi_csv(stdout: &str) -> NvidiaGpuStats {
 }
 
 fn query_nvidia_smi() -> NvidiaGpuStats {
-    let output = Command::new("nvidia-smi")
+    let mut child = match Command::new("nvidia-smi")
         .args([
             "--query-gpu=name,utilization.gpu,memory.used,memory.total",
             "--format=csv,noheader,nounits",
         ])
-        .output();
-
-    match output {
-        Ok(out) if out.status.success() => {
-            let text = String::from_utf8_lossy(&out.stdout);
-            parse_nvidia_smi_csv(&text)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(_) => return NvidiaGpuStats::default(),
+    };
+    let deadline = Instant::now().checked_add(NVIDIA_SMI_TIMEOUT);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => {
+                let mut stdout = String::new();
+                if let Some(mut pipe) = child.stdout.take() {
+                    use std::io::Read;
+                    if pipe.read_to_string(&mut stdout).is_err() {
+                        return NvidiaGpuStats::default();
+                    }
+                }
+                return parse_nvidia_smi_csv(&stdout);
+            }
+            Ok(Some(_)) | Err(_) => return NvidiaGpuStats::default(),
+            Ok(None) => {}
         }
-        _ => NvidiaGpuStats::default(),
+        if deadline.is_none_or(|limit| Instant::now() >= limit) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return NvidiaGpuStats::default();
+        }
+        thread::sleep(Duration::from_millis(10));
     }
 }
 
