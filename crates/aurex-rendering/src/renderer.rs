@@ -9,9 +9,10 @@ use crate::mesh_cache::{
     BoundedCpuMeshCache, GpuEnsureResult, GpuMeshCache, GpuMeshEntry, MeshCacheStats, MeshHandle,
     MeshSourceKey, align_up,
 };
+use crate::transform_cache::{InstanceUploadStats, TransformCacheStats, WorldTransformCache};
 use aurex_assets::{AssetDatabase, MeshData};
 use aurex_core::{AssetId, EngineError, EngineResult, EntityUuid, ErrorCode, RenderingProfile};
-use aurex_ecs::{AurexWorld, DynamicComponents, EntityMeta, Hierarchy, PropertyValue, Transform3D};
+use aurex_ecs::{AurexWorld, DynamicComponents, EntityMeta, PropertyValue, Transform3D};
 use bytemuck::{Pod, Zeroable};
 use glam::{DVec3, Mat3, Mat4, Vec3, Vec4};
 use std::collections::HashSet;
@@ -392,6 +393,8 @@ pub struct AurexGpuRenderer {
     instance_buffer: wgpu::Buffer,
     instance_capacity: usize,
     instance_staging: Vec<ObjectInstance>,
+    last_uploaded_instance_bytes: Vec<u8>,
+    instance_upload_stats: InstanceUploadStats,
     draw_cmds: Vec<DrawCommand>,
     transparent_draw_cmds: Vec<DrawCommand>,
     draw_batches: Vec<(MeshHandle, u32, u32)>,
@@ -411,6 +414,7 @@ pub struct AurexGpuRenderer {
 
     mesh_cache: GpuMeshCache,
     cpu_mesh_cache: BoundedCpuMeshCache,
+    transform_cache: WorldTransformCache,
     frame_uploaded_bytes: usize,
 }
 
@@ -923,6 +927,10 @@ impl AurexGpuRenderer {
             instance_buffer,
             instance_capacity,
             instance_staging: Vec::with_capacity(instance_capacity),
+            last_uploaded_instance_bytes: Vec::with_capacity(
+                instance_capacity * std::mem::size_of::<ObjectInstance>(),
+            ),
+            instance_upload_stats: InstanceUploadStats::default(),
             draw_cmds: Vec::with_capacity(instance_capacity),
             transparent_draw_cmds: Vec::with_capacity(32),
             draw_batches: Vec::with_capacity(32),
@@ -938,6 +946,7 @@ impl AurexGpuRenderer {
             offscreen_color: None,
             mesh_cache: GpuMeshCache::default(),
             cpu_mesh_cache: BoundedCpuMeshCache::default(),
+            transform_cache: WorldTransformCache::default(),
             frame_uploaded_bytes: 0,
         })
     }
@@ -1067,6 +1076,18 @@ impl AurexGpuRenderer {
         }
     }
 
+    /// Snapshot cumulative world-transform hierarchy and normal-matrix cache statistics.
+    #[must_use]
+    pub fn transform_cache_stats(&self) -> TransformCacheStats {
+        self.transform_cache.stats()
+    }
+
+    /// Snapshot cumulative instance-buffer upload and unchanged-upload skip statistics.
+    #[must_use]
+    pub fn instance_upload_stats(&self) -> InstanceUploadStats {
+        self.instance_upload_stats
+    }
+
     fn upload_for_handle(
         &mut self,
         handle: MeshHandle,
@@ -1114,6 +1135,7 @@ impl AurexGpuRenderer {
 
         self.frame_uploaded_bytes = 0;
         self.mesh_cache.begin_frame();
+        self.transform_cache.begin_frame();
         self.ensure_depth_target(width, height);
 
         let aspect = width as f32 / height as f32;
@@ -1210,7 +1232,7 @@ impl AurexGpuRenderer {
             if !meta.enabled {
                 continue;
             }
-            let model = compute_world_model(world, meta.uuid);
+            let model = self.transform_cache.resolve_world_model(world, meta.uuid);
             let is_selected = self.selected_set.contains(&meta.uuid);
             if is_selected && gizmo_origin.is_none() {
                 let pos = model.transform_point3(Vec3::ZERO);
@@ -1250,6 +1272,33 @@ impl AurexGpuRenderer {
                 continue;
             }
 
+            let has_asset_ref = matches!(
+                mesh_comp.fields.get("mesh_asset"),
+                Some(PropertyValue::AssetRef(Some(_)))
+            );
+            if !has_asset_ref {
+                let prim_name = match mesh_comp.fields.get("primitive") {
+                    Some(PropertyValue::Enum { selected, .. }) => selected.as_str(),
+                    Some(PropertyValue::String(s)) => s.as_str(),
+                    _ => "cube",
+                };
+                if let Some(kind) = PrimitiveKind::from_name(prim_name) {
+                    let (local_min, local_max) = kind.local_bounds();
+                    let (world_min, world_max) = transform_aabb(local_min, local_max, model);
+                    if !frustum.intersects_aabb(world_min, world_max)
+                        || is_small_detail_culled(
+                            self.rendering_profile,
+                            world_min,
+                            world_max,
+                            cam_pos,
+                        )
+                    {
+                        culled_objects = culled_objects.saturating_add(1);
+                        continue;
+                    }
+                }
+            }
+
             let Some(mesh_handle) = self.resolve_entity_mesh(mesh_comp, asset_db) else {
                 continue;
             };
@@ -1260,29 +1309,11 @@ impl AurexGpuRenderer {
             let (world_min, world_max) =
                 transform_aabb(entry.bounding_min, entry.bounding_max, model);
 
-            if !frustum.intersects_aabb(world_min, world_max) {
+            if !frustum.intersects_aabb(world_min, world_max)
+                || is_small_detail_culled(self.rendering_profile, world_min, world_max, cam_pos)
+            {
                 culled_objects = culled_objects.saturating_add(1);
                 continue;
-            }
-
-            // Distance-based small-detail culling on LowSpec profile to protect weak GPUs.
-            if self.rendering_profile == RenderingProfile::LowSpec {
-                let center = Vec3::from_array([
-                    (world_min[0] + world_max[0]) * 0.5,
-                    (world_min[1] + world_max[1]) * 0.5,
-                    (world_min[2] + world_max[2]) * 0.5,
-                ]);
-                let ext = Vec3::from_array([
-                    world_max[0] - world_min[0],
-                    world_max[1] - world_min[1],
-                    world_max[2] - world_min[2],
-                ])
-                .length();
-                let dist = (center - cam_pos).length();
-                if dist > 180.0 && ext < 2.0 {
-                    culled_objects = culled_objects.saturating_add(1);
-                    continue;
-                }
             }
 
             if is_selected {
@@ -1348,7 +1379,11 @@ impl AurexGpuRenderer {
             ]);
             let distance_sq = (obj_center - cam_pos).length_squared();
 
-            let normal_matrix = compute_normal_matrix(model).to_cols_array_2d();
+            let normal_matrix = self
+                .transform_cache
+                .get_or_compute_normal_matrix(meta.uuid, |m| {
+                    compute_normal_matrix(m).to_cols_array_2d()
+                });
             let cmd = DrawCommand {
                 mesh: mesh_handle,
                 instance: ObjectInstance {
@@ -1370,6 +1405,7 @@ impl AurexGpuRenderer {
                 self.draw_cmds.push(cmd);
             }
         }
+        self.transform_cache.end_frame(world);
 
         if let Some(mode_str) = gizmo_mode
             && let Some(mode) = GizmoMode::parse(mode_str)
@@ -1427,11 +1463,27 @@ impl AurexGpuRenderer {
                 .push((run_handle, run_start, end_offset));
         }
         if !self.instance_staging.is_empty() {
-            self.queue.write_buffer(
-                &self.instance_buffer,
-                0,
-                bytemuck::cast_slice::<ObjectInstance, u8>(&self.instance_staging),
-            );
+            let staging_bytes = bytemuck::cast_slice::<ObjectInstance, u8>(&self.instance_staging);
+            if self.last_uploaded_instance_bytes.as_slice() != staging_bytes {
+                self.queue
+                    .write_buffer(&self.instance_buffer, 0, staging_bytes);
+                self.last_uploaded_instance_bytes.clear();
+                self.last_uploaded_instance_bytes
+                    .extend_from_slice(staging_bytes);
+                self.instance_upload_stats.total_uploads =
+                    self.instance_upload_stats.total_uploads.saturating_add(1);
+                self.instance_upload_stats.last_uploaded_bytes = staging_bytes.len();
+            } else {
+                self.instance_upload_stats.skipped_unchanged_uploads = self
+                    .instance_upload_stats
+                    .skipped_unchanged_uploads
+                    .saturating_add(1);
+                self.instance_upload_stats.last_uploaded_bytes = 0;
+            }
+            self.instance_upload_stats.last_instance_count = self.instance_staging.len();
+        } else {
+            self.instance_upload_stats.last_instance_count = 0;
+            self.instance_upload_stats.last_uploaded_bytes = 0;
         }
 
         let line_count = self.line_staging.len() as u32;
@@ -1904,6 +1956,7 @@ impl AurexGpuRenderer {
             mapped_at_creation: false,
         });
         self.instance_capacity = new_capacity;
+        self.last_uploaded_instance_bytes.clear();
     }
 
     fn ensure_line_vertex_capacity(&mut self, needed_bytes: usize) {
@@ -1961,33 +2014,27 @@ fn stable_shadow_view(
     glam::camera::rh::view::look_at_mat4(snapped_focus - dir * 26.0, snapped_focus, up)
 }
 
-fn compute_world_model(world: &AurexWorld, uuid: EntityUuid) -> Mat4 {
-    let mut chain = [Mat4::IDENTITY; 16];
-    let mut chain_uuids = [EntityUuid::from_seed_and_index(0, 0); 16];
-    let mut depth = 0_usize;
-    let mut current = Some(uuid);
-
-    while let Some(id) = current {
-        if depth >= 16 || chain_uuids[..depth].contains(&id) {
-            break;
-        }
-        let Some(entity) = world.identities.get_entity(id) else {
-            break;
-        };
-        chain_uuids[depth] = id;
-        chain[depth] = world
-            .world
-            .get::<Transform3D>(entity)
-            .map_or(Mat4::IDENTITY, Transform3D::model_matrix);
-        depth += 1;
-        current = world.world.get::<Hierarchy>(entity).and_then(|h| h.parent);
+fn is_small_detail_culled(
+    profile: RenderingProfile,
+    world_min: [f32; 3],
+    world_max: [f32; 3],
+    cam_pos: Vec3,
+) -> bool {
+    if profile != RenderingProfile::LowSpec {
+        return false;
     }
-
-    let mut mat = Mat4::IDENTITY;
-    for i in (0..depth).rev() {
-        mat *= chain[i];
-    }
-    mat
+    let center = Vec3::from_array([
+        (world_min[0] + world_max[0]) * 0.5,
+        (world_min[1] + world_max[1]) * 0.5,
+        (world_min[2] + world_max[2]) * 0.5,
+    ]);
+    let ext = Vec3::from_array([
+        world_max[0] - world_min[0],
+        world_max[1] - world_min[1],
+        world_max[2] - world_min[2],
+    ])
+    .length();
+    (center - cam_pos).length() > 180.0 && ext < 2.0
 }
 
 fn extract_directional_light(world: &AurexWorld) -> (Vec3, [f32; 4]) {

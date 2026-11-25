@@ -10,7 +10,7 @@ use aurex_rendering::{
     compute_normal_matrix, evaluate_sky_ray_dir, linear_to_srgb_channel, linear_to_srgb_rgb,
     linear_to_srgb_rgba, opaque_color_target_state, ray_aabb_intersect,
     sky_view_projection_inverse, srgb_to_linear_channel, srgb_to_linear_rgb, srgb_to_linear_rgba,
-    transform_world_normal,
+    transform_aabb, transform_world_normal,
 };
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -1250,6 +1250,234 @@ fn wireframe_avoids_unbounded_cpu_cache_and_bounds_fallback_lru() -> EngineResul
     let cleared = sw_renderer.mesh_cache_stats();
     assert_eq!(cleared.cpu_mesh_count, 0);
     assert_eq!(cleared.cpu_ram_bytes, 0);
+
+    Ok(())
+}
+
+#[test]
+fn cached_world_matrix_uploads_and_aabb_frustum_culling() -> EngineResult<()> {
+    let mut renderer = AurexGpuRenderer::new_headless()?;
+    let mut world = AurexWorld::new();
+
+    let spawn_prim = |world: &mut AurexWorld,
+                      name: &str,
+                      transform: Transform3D,
+                      prim: &str|
+     -> EngineResult<aurex_core::EntityUuid> {
+        let id = world.spawn_named(name, transform);
+        world.add_component(id, "aurex.mesh_renderer")?;
+        world.set_property(
+            id,
+            "aurex.mesh_renderer",
+            "primitive",
+            PropertyValue::Enum {
+                selected: prim.to_string(),
+                variants: vec![prim.to_string()],
+            },
+        )?;
+        Ok(id)
+    };
+
+    // 1. Visible 3-level hierarchy (ParentRig -> ChildArm -> VisibleCube)
+    let parent_rig = world.spawn_named(
+        "ParentRig",
+        Transform3D {
+            position: [-1.0, 0.0, 0.0],
+            rotation_deg: [0.0, 0.0, 0.0],
+            scale: [1.0, 1.0, 1.0],
+        },
+    );
+    let child_arm = world.spawn_named(
+        "ChildArm",
+        Transform3D {
+            position: [0.5, 0.5, 0.0],
+            rotation_deg: [0.0, 15.0, 0.0],
+            scale: [1.0, 1.0, 1.0],
+        },
+    );
+    let visible_cube = spawn_prim(
+        &mut world,
+        "VisibleCube",
+        Transform3D {
+            position: [0.0, 0.0, 0.0],
+            rotation_deg: [0.0, 0.0, 0.0],
+            scale: [1.2, 1.2, 1.2],
+        },
+        "cube",
+    )?;
+    world.set_parent(child_arm, Some(parent_rig))?;
+    world.set_parent(visible_cube, Some(child_arm))?;
+
+    // 2. Second visible mesh in front of camera
+    let _inside_sphere = spawn_prim(
+        &mut world,
+        "InsideSphere",
+        Transform3D {
+            position: [1.5, 0.5, 0.0],
+            rotation_deg: [0.0, 0.0, 0.0],
+            scale: [1.2, 1.2, 1.2],
+        },
+        "sphere",
+    )?;
+
+    // 3. Four off-frustum meshes (behind camera, far left, above top, and child under off-screen parent)
+    let _behind = spawn_prim(
+        &mut world,
+        "BehindCam",
+        Transform3D::from_translation(0.0, 0.0, 40.0),
+        "cube",
+    )?;
+    let _far_left = spawn_prim(
+        &mut world,
+        "FarLeft",
+        Transform3D::from_translation(-80.0, 0.0, -5.0),
+        "cube",
+    )?;
+    let _above_top = spawn_prim(
+        &mut world,
+        "AboveTop",
+        Transform3D::from_translation(0.0, 80.0, -5.0),
+        "cube",
+    )?;
+    let offscreen_parent = world.spawn_named(
+        "OffscreenParent",
+        Transform3D::from_translation(95.0, 0.0, 0.0),
+    );
+    let offscreen_child = spawn_prim(
+        &mut world,
+        "OffscreenChild",
+        Transform3D::from_translation(0.0, 0.0, 0.0),
+        "cone",
+    )?;
+    world.set_parent(offscreen_child, Some(offscreen_parent))?;
+
+    // Verify transform_aabb center/extent math matches rotated bounding box and rejects non-finite AABBs
+    let rotated = glam::Mat4::from_rotation_y(std::f32::consts::FRAC_PI_4);
+    let (rmin, rmax) = transform_aabb([-0.5, -0.5, -0.5], [0.5, 0.5, 0.5], rotated);
+    let expected_half = 0.5_f32 * std::f32::consts::SQRT_2;
+    assert!((rmax[0] - expected_half).abs() < 1e-4);
+    assert!((rmin[0] + expected_half).abs() < 1e-4);
+
+    let mut camera = ViewportCamera {
+        position: [0.0, 1.5, 8.0],
+        yaw_deg: 0.0,
+        pitch_deg: -10.0,
+        orbit_target: [0.0, 0.0, 0.0],
+        orbit_distance: 8.0,
+        mode: CameraMode::FreeFly,
+        projection: CameraProjection::default(),
+    };
+    camera.look_at([0.0, 0.5, 0.0]);
+    let frustum = Frustum::from_view_proj(camera.view_proj(16.0 / 9.0));
+    assert!(!frustum.intersects_aabb([f32::NAN, 0.0, 0.0], [1.0, 1.0, 1.0]));
+
+    // Frame 1: 2 visible, 4 culled before instance buffer upload
+    let (_, stats_1) = renderer.render_world_to_rgba(
+        &world,
+        None,
+        &camera,
+        RenderMode::Lit,
+        &[],
+        None,
+        160,
+        90,
+    )?;
+    assert_eq!(stats_1.culled_objects, 4);
+    assert_eq!(stats_1.instances_drawn, 2);
+
+    let up_1 = renderer.instance_upload_stats();
+    assert_eq!(up_1.last_instance_count, 2);
+    assert_eq!(up_1.total_uploads, 1);
+    assert!(up_1.last_uploaded_bytes > 0);
+
+    let tc_1 = renderer.transform_cache_stats();
+    assert_eq!(tc_1.normal_matrix_recomputes, 2);
+    assert!(tc_1.euler_recomputes >= 6);
+
+    // Frame 2: unchanged scene & camera -> zero Euler/world/normal recomputes and skipped instance upload
+    let (_, stats_2) = renderer.render_world_to_rgba(
+        &world,
+        None,
+        &camera,
+        RenderMode::Lit,
+        &[],
+        None,
+        160,
+        90,
+    )?;
+    assert_eq!(stats_2.culled_objects, 4);
+    assert_eq!(stats_2.instances_drawn, 2);
+
+    let up_2 = renderer.instance_upload_stats();
+    assert_eq!(up_2.total_uploads, 1);
+    assert_eq!(up_2.skipped_unchanged_uploads, 1);
+    assert_eq!(up_2.last_uploaded_bytes, 0);
+
+    let tc_2 = renderer.transform_cache_stats();
+    assert_eq!(tc_2.euler_recomputes, tc_1.euler_recomputes);
+    assert_eq!(tc_2.world_matrix_recomputes, tc_1.world_matrix_recomputes);
+    assert_eq!(tc_2.normal_matrix_recomputes, tc_1.normal_matrix_recomputes);
+
+    // Frame 3: rotate only ParentRig -> only 1 Euler recompute, 3 hierarchy world-matrix updates, new upload
+    if let Some(rig_ent) = world.identities.get_entity(parent_rig)
+        && let Some(mut tr) = world.world.get_mut::<Transform3D>(rig_ent)
+    {
+        tr.rotation_deg = [0.0, 45.0, 0.0];
+    }
+    let (_, stats_3) = renderer.render_world_to_rgba(
+        &world,
+        None,
+        &camera,
+        RenderMode::Lit,
+        &[],
+        None,
+        160,
+        90,
+    )?;
+    assert_eq!(stats_3.culled_objects, 4);
+    assert_eq!(stats_3.instances_drawn, 2);
+
+    let tc_3 = renderer.transform_cache_stats();
+    assert_eq!(tc_3.euler_recomputes, tc_2.euler_recomputes + 1);
+    assert_eq!(
+        tc_3.world_matrix_recomputes,
+        tc_2.world_matrix_recomputes + 3
+    );
+    assert_eq!(
+        tc_3.normal_matrix_recomputes,
+        tc_2.normal_matrix_recomputes + 1
+    );
+
+    let up_3 = renderer.instance_upload_stats();
+    assert_eq!(up_3.total_uploads, 2);
+    assert!(up_3.last_uploaded_bytes > 0);
+
+    // Frame 4: aim camera straight up above all geometry so all 6 meshes are culled -> zero instances uploaded
+    let away_cam = ViewportCamera {
+        position: [0.0, 200.0, 0.0],
+        yaw_deg: 0.0,
+        pitch_deg: 89.5,
+        orbit_target: [0.0, 250.0, 0.0],
+        orbit_distance: 50.0,
+        mode: CameraMode::FreeFly,
+        projection: CameraProjection::default(),
+    };
+    let (_, stats_4) = renderer.render_world_to_rgba(
+        &world,
+        None,
+        &away_cam,
+        RenderMode::Lit,
+        &[],
+        None,
+        160,
+        90,
+    )?;
+    assert_eq!(stats_4.culled_objects, 6);
+    assert_eq!(stats_4.instances_drawn, 0);
+
+    let up_4 = renderer.instance_upload_stats();
+    assert_eq!(up_4.last_instance_count, 0);
+    assert_eq!(up_4.last_uploaded_bytes, 0);
 
     Ok(())
 }

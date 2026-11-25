@@ -6,6 +6,7 @@ pub mod geometry;
 pub mod materials;
 pub mod mesh_cache;
 pub mod renderer;
+pub mod transform_cache;
 
 pub use camera::{CameraMode, CameraProjection, Frustum, FrustumPlane, RenderMode, ViewportCamera};
 pub use geometry::{
@@ -27,3 +28,4 @@ pub use renderer::{
     linear_to_srgb_rgba, opaque_color_target_state, sky_view_projection_inverse,
     srgb_to_linear_channel, srgb_to_linear_rgb, srgb_to_linear_rgba, transform_world_normal,
 };
+pub use transform_cache::{InstanceUploadStats, TransformCacheStats};
