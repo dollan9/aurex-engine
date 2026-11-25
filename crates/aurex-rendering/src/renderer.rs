@@ -9,6 +9,8 @@ use crate::mesh_cache::{
     BoundedCpuMeshCache, GpuEnsureResult, GpuMeshCache, GpuMeshEntry, MeshCacheStats, MeshHandle,
     MeshSourceKey, align_up,
 };
+use crate::pbr::sanitize_scalar;
+pub use crate::pbr::{ToneMapMode, aces_filmic_tonemap, agx_tonemap, apply_tonemap};
 use crate::shadows::{
     DEFAULT_CASCADE_BLEND_FRACTION, SHADOW_CASCADE_COUNT, SHADOW_MAP_RESOLUTION,
     compute_cascaded_shadow_matrices,
@@ -113,20 +115,6 @@ pub fn linear_to_srgb_rgba(rgba: [f32; 4]) -> [f32; 4] {
         linear_to_srgb_channel(rgba[1]),
         linear_to_srgb_channel(rgba[2]),
         rgba[3].clamp(0.0, 1.0),
-    ]
-}
-
-/// Apply the Narkowicz ACES filmic tone-mapping curve to a linear HDR RGB triplet.
-#[must_use]
-pub fn aces_filmic_tonemap(linear_rgb: [f32; 3]) -> [f32; 3] {
-    let map_ch = |x: f32| -> f32 {
-        let c = if x.is_finite() { x.max(0.0) } else { 0.0 };
-        ((c * (2.51 * c + 0.03)) / (c * (2.43 * c + 0.59) + 0.14)).clamp(0.0, 1.0)
-    };
-    [
-        map_ch(linear_rgb[0]),
-        map_ch(linear_rgb[1]),
-        map_ch(linear_rgb[2]),
     ]
 }
 
@@ -258,6 +246,7 @@ struct CameraUniform {
     ambient_ground: [f32; 4],
     fog_color: [f32; 4],
     fog_params: [f32; 4],
+    tonemap_params: [f32; 4],
 }
 
 #[repr(C)]
@@ -343,6 +332,7 @@ struct SkyUniform {
     sun_dir: [f32; 4],
     sun_color: [f32; 4],
     sky_params: [f32; 4],
+    tonemap_params: [f32; 4],
 }
 
 #[repr(C)]
@@ -389,6 +379,8 @@ pub struct AurexGpuRenderer {
     queue: Arc<wgpu::Queue>,
     target_format: wgpu::TextureFormat,
     pub rendering_profile: RenderingProfile,
+    tone_map_mode: ToneMapMode,
+    exposure: f32,
 
     pbr_pipeline: wgpu::RenderPipeline,
     pbr_transparent_pipeline: wgpu::RenderPipeline,
@@ -959,6 +951,8 @@ impl AurexGpuRenderer {
             queue,
             target_format,
             rendering_profile: RenderingProfile::Balanced,
+            tone_map_mode: ToneMapMode::AgX,
+            exposure: 1.0,
             pbr_pipeline,
             pbr_transparent_pipeline,
             pbr_wireframe_pipeline,
@@ -1013,6 +1007,28 @@ impl AurexGpuRenderer {
     #[must_use]
     pub fn target_format(&self) -> wgpu::TextureFormat {
         self.target_format
+    }
+
+    /// Active HDR tone-mapping operator (`AgX` by default).
+    #[must_use]
+    pub fn tone_map_mode(&self) -> ToneMapMode {
+        self.tone_map_mode
+    }
+
+    /// Select the active HDR tone-mapping operator (`AgX` or `AcesFilmic`) for sky and PBR passes.
+    pub fn set_tone_map_mode(&mut self, mode: ToneMapMode) {
+        self.tone_map_mode = mode;
+    }
+
+    /// Active linear pre-tonemap exposure multiplier (`1.0` by default).
+    #[must_use]
+    pub fn exposure(&self) -> f32 {
+        self.exposure
+    }
+
+    /// Set the linear pre-tonemap exposure multiplier, sanitized into `[0.0, 64.0]`.
+    pub fn set_exposure(&mut self, exposure: f32) {
+        self.exposure = sanitize_scalar(exposure, 0.0, 64.0, 1.0);
     }
 
     /// Reset per-frame streaming upload accounting.
@@ -1212,6 +1228,13 @@ impl AurexGpuRenderer {
             1.0
         };
 
+        let tonemap_params = [
+            self.tone_map_mode.shader_id(),
+            sanitize_scalar(self.exposure, 0.0, 64.0, 1.0),
+            0.0,
+            0.0,
+        ];
+
         let cam_uniform = CameraUniform {
             view_proj: view_proj.to_cols_array_2d(),
             light_view_projs,
@@ -1234,6 +1257,7 @@ impl AurexGpuRenderer {
             ambient_ground: [0.15, 0.16, 0.20, 1.0],
             fog_color: [0.105, 0.132, 0.185, 1.0],
             fog_params: [0.030, 13.0, unlit_flag, wireframe_flag],
+            tonemap_params,
         };
         self.queue.write_buffer(
             &self.camera_uniform_buffer,
@@ -1257,6 +1281,7 @@ impl AurexGpuRenderer {
             sun_dir: [sun_dir.x, sun_dir.y, sun_dir.z, 0.0],
             sun_color,
             sky_params: [output_srgb_flag, 0.18, 0.06, 1.0],
+            tonemap_params,
         };
         self.queue.write_buffer(
             &self.sky_uniform_buffer,
@@ -1404,19 +1429,24 @@ impl AurexGpuRenderer {
             }
 
             let albedo = match mesh_comp.fields.get("albedo") {
-                Some(PropertyValue::ColorRgba(c)) => *c,
+                Some(PropertyValue::ColorRgba(c)) => [
+                    sanitize_scalar(c[0], 0.0, 1.0, 0.78),
+                    sanitize_scalar(c[1], 0.0, 1.0, 0.80),
+                    sanitize_scalar(c[2], 0.0, 1.0, 0.84),
+                    sanitize_scalar(c[3], 0.0, 1.0, 1.0),
+                ],
                 _ => [0.78, 0.80, 0.84, 1.0],
             };
             let metallic = match mesh_comp.fields.get("metallic") {
-                Some(PropertyValue::Float(v)) => (*v as f32).clamp(0.0, 1.0),
+                Some(PropertyValue::Float(v)) => sanitize_scalar(*v as f32, 0.0, 1.0, 0.1),
                 _ => 0.1,
             };
             let roughness = match mesh_comp.fields.get("roughness") {
-                Some(PropertyValue::Float(v)) => (*v as f32).clamp(0.05, 1.0),
+                Some(PropertyValue::Float(v)) => sanitize_scalar(*v as f32, 0.05, 1.0, 0.55),
                 _ => 0.55,
             };
             let emissive = match mesh_comp.fields.get("emissive") {
-                Some(PropertyValue::Float(v)) => (*v as f32).max(0.0),
+                Some(PropertyValue::Float(v)) => sanitize_scalar(*v as f32, 0.0, 1.0e4, 0.0),
                 _ => 0.0,
             };
             let is_transparent = render_mode != RenderMode::Wireframe
@@ -2092,11 +2122,16 @@ fn extract_directional_light(world: &AurexWorld) -> (Vec3, [f32; 4]) {
             .filter(|v| v.length_squared() > 1e-6)
             .unwrap_or_else(|| Vec3::new(-0.4, -0.8, -0.35).normalize());
         let color = match light.fields.get("color") {
-            Some(PropertyValue::ColorRgba(c)) => *c,
+            Some(PropertyValue::ColorRgba(c)) => [
+                sanitize_scalar(c[0], 0.0, 1.0e4, 1.0),
+                sanitize_scalar(c[1], 0.0, 1.0e4, 0.96),
+                sanitize_scalar(c[2], 0.0, 1.0e4, 0.88),
+                1.0,
+            ],
             _ => [1.0, 0.96, 0.88, 1.0],
         };
         let intensity = match light.fields.get("intensity") {
-            Some(PropertyValue::Float(v)) => (*v as f32).max(0.0),
+            Some(PropertyValue::Float(v)) => sanitize_scalar(*v as f32, 0.0, 1.0e4, 3.2),
             _ => 3.2,
         };
         return (dir, [color[0], color[1], color[2], intensity]);
