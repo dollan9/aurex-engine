@@ -16,6 +16,12 @@ pub struct EntityIdentityMap {
 
 impl EntityIdentityMap {
     pub fn insert(&mut self, uuid: EntityUuid, entity: Entity) {
+        if let Some(previous_entity) = self.uuid_to_entity.remove(&uuid) {
+            self.entity_to_uuid.remove(&previous_entity);
+        }
+        if let Some(previous_uuid) = self.entity_to_uuid.remove(&entity) {
+            self.uuid_to_entity.remove(&previous_uuid);
+        }
         self.uuid_to_entity.insert(uuid, entity);
         self.entity_to_uuid.insert(entity, uuid);
     }
@@ -237,5 +243,46 @@ impl AurexWorld {
     #[must_use]
     pub fn entity_count(&self) -> usize {
         self.identities.len()
+    }
+}
+
+#[cfg(test)]
+mod identity_map_tests {
+    use super::EntityIdentityMap;
+    use aurex_core::EntityUuid;
+    use bevy_ecs::world::World;
+
+    #[test]
+    fn replacing_uuid_removes_the_old_reverse_mapping() {
+        let mut world = World::new();
+        let old_entity = world.spawn_empty().id();
+        let new_entity = world.spawn_empty().id();
+        let uuid = EntityUuid::new();
+        let mut identities = EntityIdentityMap::default();
+
+        identities.insert(uuid, old_entity);
+        identities.insert(uuid, new_entity);
+
+        assert_eq!(identities.get_entity(uuid), Some(new_entity));
+        assert_eq!(identities.get_uuid(old_entity), None);
+        assert_eq!(identities.get_uuid(new_entity), Some(uuid));
+        assert_eq!(identities.len(), 1);
+    }
+
+    #[test]
+    fn reassigning_entity_removes_the_old_uuid_mapping() {
+        let mut world = World::new();
+        let entity = world.spawn_empty().id();
+        let old_uuid = EntityUuid::new();
+        let new_uuid = EntityUuid::new();
+        let mut identities = EntityIdentityMap::default();
+
+        identities.insert(old_uuid, entity);
+        identities.insert(new_uuid, entity);
+
+        assert_eq!(identities.get_entity(old_uuid), None);
+        assert_eq!(identities.get_entity(new_uuid), Some(entity));
+        assert_eq!(identities.get_uuid(entity), Some(new_uuid));
+        assert_eq!(identities.len(), 1);
     }
 }
