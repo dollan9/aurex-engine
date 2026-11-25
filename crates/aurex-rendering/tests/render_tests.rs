@@ -5,10 +5,14 @@ use aurex_ecs::{AurexWorld, PropertyValue, Transform3D};
 use aurex_rendering::{
     AurexGpuRenderer, CameraMode, CameraProjection, Frustum, GizmoMode, MaterialConnection,
     MaterialGraph, MaterialNode, MaterialNodeKind, MeshLodSelector, ParticleEmitterConfig,
-    ParticleSystemRuntime, PrimitiveKind, RenderMode, ViewportCamera, build_gizmo_lines,
-    build_grid_lines, build_primitive_mesh, ray_aabb_intersect,
+    ParticleSystemRuntime, PrimitiveKind, RenderMode, ViewportCamera, aces_filmic_tonemap,
+    alpha_blend_color_target_state, build_gizmo_lines, build_grid_lines, build_primitive_mesh,
+    evaluate_sky_ray_dir, linear_to_srgb_channel, linear_to_srgb_rgb, linear_to_srgb_rgba,
+    opaque_color_target_state, ray_aabb_intersect, sky_view_projection_inverse,
+    srgb_to_linear_channel, srgb_to_linear_rgb, srgb_to_linear_rgba,
 };
 use std::collections::HashSet;
+use std::sync::Arc;
 
 #[test]
 fn frustum_picking_lod_materials_and_particles() -> EngineResult<()> {
@@ -402,6 +406,371 @@ fn headless_gpu_render_world_and_save_png() -> EngineResult<()> {
     let test_mesh = build_primitive_mesh(PrimitiveKind::Cone);
     assert!(!renderer.ensure_mesh("budget_tiny", &test_mesh, 8));
     assert!(renderer.ensure_mesh("budget_ok", &test_mesh, 1024 * 1024));
+
+    Ok(())
+}
+
+#[test]
+fn pipeline_blend_states_srgb_conversions_and_sky_ray_math() {
+    // 1. Opaque vs transparent color target blend states
+    let opaque_target = opaque_color_target_state(wgpu::TextureFormat::Rgba8Unorm);
+    assert_eq!(opaque_target.blend, Some(wgpu::BlendState::REPLACE));
+    assert_eq!(opaque_target.write_mask, wgpu::ColorWrites::ALL);
+
+    let transparent_target = alpha_blend_color_target_state(wgpu::TextureFormat::Rgba8Unorm);
+    assert_eq!(
+        transparent_target.blend,
+        Some(wgpu::BlendState::ALPHA_BLENDING)
+    );
+    assert_eq!(transparent_target.write_mask, wgpu::ColorWrites::ALL);
+
+    // 2. IEC 61966-2-1 sRGB <-> Linear transfer function accuracy & edge cases
+    assert_eq!(srgb_to_linear_channel(0.0), 0.0);
+    assert_eq!(srgb_to_linear_channel(-0.5), 0.0);
+    assert_eq!(srgb_to_linear_channel(f32::NAN), 0.0);
+    assert_eq!(linear_to_srgb_channel(0.0), 0.0);
+    assert_eq!(linear_to_srgb_channel(-0.5), 0.0);
+    assert_eq!(linear_to_srgb_channel(f32::NAN), 0.0);
+    assert!((srgb_to_linear_channel(1.0) - 1.0).abs() < 1.0e-6);
+    assert!((linear_to_srgb_channel(1.0) - 1.0).abs() < 1.0e-6);
+
+    // Mid-gray 0.5 sRGB is ~0.21404114 linear
+    let mid_linear = srgb_to_linear_channel(0.5);
+    assert!(
+        (mid_linear - 0.214_041_14).abs() < 1.0e-5,
+        "Expected 0.5 sRGB -> ~0.21404114 linear, got {mid_linear}"
+    );
+    assert!((linear_to_srgb_channel(mid_linear) - 0.5).abs() < 1.0e-5);
+
+    // Piecewise threshold continuity around 0.04045 sRGB / 0.0031308 linear
+    let lo_srgb = srgb_to_linear_channel(0.04045);
+    let hi_srgb = srgb_to_linear_channel(0.0404501);
+    assert!((hi_srgb - lo_srgb).abs() < 1.0e-6);
+
+    // Monotonicity and round-trip across [0, 1]
+    let mut prev_lin = -1.0_f32;
+    for step in 0..=255 {
+        let srgb = (step as f32) / 255.0;
+        let lin = srgb_to_linear_channel(srgb);
+        assert!(lin >= prev_lin);
+        prev_lin = lin;
+        let round_trip = linear_to_srgb_channel(lin);
+        assert!(
+            (round_trip - srgb).abs() < 1.0e-5,
+            "sRGB round-trip drift at {srgb}: got {round_trip}"
+        );
+    }
+
+    // RGBA conversion preserves alpha untouched
+    let rgba_srgb = [0.5, 0.25, 0.75, 0.37];
+    let rgba_lin = srgb_to_linear_rgba(rgba_srgb);
+    assert!((rgba_lin[3] - 0.37).abs() < 1.0e-6);
+    let rgba_back = linear_to_srgb_rgba(rgba_lin);
+    for i in 0..4 {
+        assert!((rgba_back[i] - rgba_srgb[i]).abs() < 1.0e-5);
+    }
+    let rgb_lin = srgb_to_linear_rgb([0.5, 0.5, 0.5]);
+    let rgb_back = linear_to_srgb_rgb(rgb_lin);
+    assert!((rgb_back[0] - 0.5).abs() < 1.0e-5);
+
+    // ACES filmic tone map bounds
+    let aces_zero = aces_filmic_tonemap([0.0, 0.0, 0.0]);
+    assert_eq!(aces_zero, [0.0, 0.0, 0.0]);
+    let aces_hdr = aces_filmic_tonemap([0.2, 1.0, 12.0]);
+    assert!(aces_hdr[0] > 0.0 && aces_hdr[0] < aces_hdr[1]);
+    assert!(aces_hdr[1] < aces_hdr[2] && aces_hdr[2] <= 1.0);
+
+    // 3. Sky ray projection responds to camera pitch and ignores camera translation
+    let aspect = 16.0 / 9.0;
+    let cam_origin = ViewportCamera {
+        position: [0.0, 2.0, 0.0],
+        yaw_deg: 0.0,
+        pitch_deg: 0.0,
+        ..ViewportCamera::default()
+    };
+    let cam_translated = ViewportCamera {
+        position: [15_000.0, -420.0, -28_000.0],
+        yaw_deg: 0.0,
+        pitch_deg: 0.0,
+        ..ViewportCamera::default()
+    };
+    let inv_origin = sky_view_projection_inverse(&cam_origin, aspect);
+    let inv_translated = sky_view_projection_inverse(&cam_translated, aspect);
+    let ray_a = evaluate_sky_ray_dir(inv_origin, 0.25, -0.35);
+    let ray_b = evaluate_sky_ray_dir(inv_translated, 0.25, -0.35);
+    assert!(
+        (ray_a - ray_b).length() < 1.0e-5,
+        "Sky ray direction must be translation-invariant: {ray_a:?} vs {ray_b:?}"
+    );
+
+    // Level camera: screen center looks at horizon (y == 0), top looks up (y > 0), bottom looks down (y < 0)
+    let center_level = evaluate_sky_ray_dir(inv_origin, 0.0, 0.0);
+    let top_level = evaluate_sky_ray_dir(inv_origin, 0.0, 0.9);
+    let bottom_level = evaluate_sky_ray_dir(inv_origin, 0.0, -0.9);
+    assert!(center_level.y.abs() < 1.0e-4);
+    assert!(top_level.y > 0.35);
+    assert!(bottom_level.y < -0.35);
+
+    // Pitch +60 deg: screen center points up into upper sky hemisphere
+    let cam_up = ViewportCamera {
+        pitch_deg: 60.0,
+        ..cam_origin.clone()
+    };
+    let center_up = evaluate_sky_ray_dir(sky_view_projection_inverse(&cam_up, aspect), 0.0, 0.0);
+    assert!(
+        (center_up.y - 60.0_f32.to_radians().sin()).abs() < 1.0e-3,
+        "Expected center ray elevation sin(60 deg) ~ 0.866, got {}",
+        center_up.y
+    );
+
+    // Pitch -60 deg: screen center points down into ground hemisphere
+    let cam_down = ViewportCamera {
+        pitch_deg: -60.0,
+        ..cam_origin
+    };
+    let center_down =
+        evaluate_sky_ray_dir(sky_view_projection_inverse(&cam_down, aspect), 0.0, 0.0);
+    assert!(
+        (center_down.y + 60.0_f32.to_radians().sin()).abs() < 1.0e-3,
+        "Expected center ray elevation -sin(60 deg) ~ -0.866, got {}",
+        center_down.y
+    );
+}
+
+#[test]
+fn headless_gpu_opaque_blend_srgb_parity_and_sky_horizon_regression() -> EngineResult<()> {
+    let mut renderer = AurexGpuRenderer::new_headless()?;
+    let width = 128_u32;
+    let height = 128_u32;
+    let center_idx = (((height / 2) * width + (width / 2)) * 4) as usize;
+
+    // 1. Sky horizon shifts with camera pitch (+/- 60 deg) and has zero NaN/clamping seam
+    let empty_world = AurexWorld::new();
+    let cam_level = ViewportCamera {
+        position: [0.0, 2.0, 0.0],
+        yaw_deg: 0.0,
+        pitch_deg: 0.0,
+        ..ViewportCamera::default()
+    };
+    let cam_pitch_up = ViewportCamera {
+        pitch_deg: 60.0,
+        ..cam_level.clone()
+    };
+    let cam_pitch_down = ViewportCamera {
+        pitch_deg: -60.0,
+        ..cam_level.clone()
+    };
+
+    let (sky_level, _) = renderer.render_world_to_rgba(
+        &empty_world,
+        None,
+        &cam_level,
+        RenderMode::Unlit,
+        &[],
+        None,
+        width,
+        height,
+    )?;
+    let (sky_up, _) = renderer.render_world_to_rgba(
+        &empty_world,
+        None,
+        &cam_pitch_up,
+        RenderMode::Unlit,
+        &[],
+        None,
+        width,
+        height,
+    )?;
+    let (sky_down, _) = renderer.render_world_to_rgba(
+        &empty_world,
+        None,
+        &cam_pitch_down,
+        RenderMode::Unlit,
+        &[],
+        None,
+        width,
+        height,
+    )?;
+
+    let pixel_lum = |buf: &[u8], idx: usize| -> f32 {
+        0.2126 * f32::from(buf[idx])
+            + 0.7152 * f32::from(buf[idx + 1])
+            + 0.0722 * f32::from(buf[idx + 2])
+    };
+    // Sample x = width/2 + 8 to avoid the world-space Z axis grid line at x = 0
+    let sample_x = (width / 2 + 8) as usize;
+    let row_px = |y: u32| -> usize { ((y as usize) * (width as usize) + sample_x) * 4 };
+    let lum_horizon = pixel_lum(&sky_level, row_px(height / 2));
+    let lum_up_center = pixel_lum(&sky_up, row_px(height / 2));
+    let lum_down_center = pixel_lum(&sky_down, row_px(height / 2));
+
+    // At pitch 0, screen center is the bright atmospheric horizon; pitching +60 deg or -60 deg
+    // moves the screen center away from the horizon toward the darker zenith or ground.
+    assert!(
+        lum_horizon > lum_up_center + 15.0,
+        "Expected level horizon center ({lum_horizon}) brighter than +60 deg zenith ({lum_up_center})"
+    );
+    assert!(
+        lum_horizon > lum_down_center + 15.0,
+        "Expected level horizon center ({lum_horizon}) brighter than -60 deg ground ({lum_down_center})"
+    );
+
+    // Verify smooth vertical sky gradient across the upper hemisphere (no sudden horizon seam jump)
+    let mut max_step_delta = 0.0_f32;
+    for y in 4..(height / 2) {
+        let l0 = pixel_lum(&sky_level, row_px(y));
+        let l1 = pixel_lum(&sky_level, row_px(y + 1));
+        max_step_delta = max_step_delta.max((l1 - l0).abs());
+    }
+    assert!(
+        max_step_delta < 12.0,
+        "Expected smooth sky gradient without seam jumps, max adjacent row delta was {max_step_delta}"
+    );
+
+    // 2. Opaque BlendState::REPLACE verification:
+    // An opaque cube with low alpha (0.15) must still render 100% opaque (identical RGB to alpha 1.0, output alpha == 255).
+    let mut world_opaque = AurexWorld::new();
+    let cube = world_opaque.spawn_named(
+        "FrontCube",
+        Transform3D {
+            position: [0.0, 2.0, -2.5],
+            rotation_deg: [0.0, 0.0, 0.0],
+            scale: [2.0, 2.0, 2.0],
+        },
+    );
+    world_opaque.add_component(cube, "aurex.mesh_renderer")?;
+    world_opaque.set_property(
+        cube,
+        "aurex.mesh_renderer",
+        "primitive",
+        PropertyValue::Enum {
+            selected: "cube".to_string(),
+            variants: vec!["cube".to_string()],
+        },
+    )?;
+    world_opaque.set_property(
+        cube,
+        "aurex.mesh_renderer",
+        "albedo",
+        PropertyValue::ColorRgba([0.85, 0.20, 0.20, 1.0]),
+    )?;
+
+    let (rgba_full_alpha, _) = renderer.render_world_to_rgba(
+        &world_opaque,
+        None,
+        &cam_level,
+        RenderMode::Unlit,
+        &[],
+        None,
+        width,
+        height,
+    )?;
+
+    world_opaque.set_property(
+        cube,
+        "aurex.mesh_renderer",
+        "albedo",
+        PropertyValue::ColorRgba([0.85, 0.20, 0.20, 0.15]),
+    )?;
+    let (rgba_low_alpha_opaque, _) = renderer.render_world_to_rgba(
+        &world_opaque,
+        None,
+        &cam_level,
+        RenderMode::Unlit,
+        &[],
+        None,
+        width,
+        height,
+    )?;
+
+    assert_eq!(rgba_low_alpha_opaque[center_idx + 3], 255);
+    assert_eq!(
+        &rgba_full_alpha[center_idx..center_idx + 4],
+        &rgba_low_alpha_opaque[center_idx..center_idx + 4],
+        "Opaque pipeline with BlendState::REPLACE must not alpha-blend when alpha < 1.0"
+    );
+
+    // When alpha_mode is explicitly set to "blend", the transparent pipeline alpha-blends with the sky backdrop.
+    if let Some(entity) = world_opaque.identities.get_entity(cube)
+        && let Some(mut dyn_comps) = world_opaque
+            .world
+            .get_mut::<aurex_ecs::DynamicComponents>(entity)
+        && let Some(mesh_comp) = dyn_comps.get_mut("aurex.mesh_renderer")
+    {
+        mesh_comp.fields.insert(
+            "alpha_mode".to_string(),
+            PropertyValue::String("blend".to_string()),
+        );
+    }
+    let (rgba_transparent_blend, _) = renderer.render_world_to_rgba(
+        &world_opaque,
+        None,
+        &cam_level,
+        RenderMode::Unlit,
+        &[],
+        None,
+        width,
+        height,
+    )?;
+    assert!(
+        rgba_transparent_blend[center_idx] < rgba_full_alpha[center_idx].saturating_sub(40),
+        "Transparent pipeline must blend red cube with cooler sky backdrop"
+    );
+
+    // Restore opaque mode for sRGB vs hardware-sRGB lit parity check
+    if let Some(entity) = world_opaque.identities.get_entity(cube)
+        && let Some(mut dyn_comps) = world_opaque
+            .world
+            .get_mut::<aurex_ecs::DynamicComponents>(entity)
+        && let Some(mesh_comp) = dyn_comps.get_mut("aurex.mesh_renderer")
+    {
+        mesh_comp.fields.remove("alpha_mode");
+    }
+    world_opaque.set_property(
+        cube,
+        "aurex.mesh_renderer",
+        "albedo",
+        PropertyValue::ColorRgba([0.85, 0.20, 0.20, 1.0]),
+    )?;
+
+    // 3. sRGB vs hardware-sRGB render target parity (no double-gamma or missing-gamma bug)
+    let mut srgb_renderer = AurexGpuRenderer::from_device(
+        Arc::new(renderer.device().clone()),
+        Arc::new(renderer.queue().clone()),
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+    )?;
+    let (rgba_hw_srgb, _) = srgb_renderer.render_world_to_rgba(
+        &world_opaque,
+        None,
+        &cam_level,
+        RenderMode::Lit,
+        &[],
+        None,
+        width,
+        height,
+    )?;
+    let (rgba_sw_srgb, _) = renderer.render_world_to_rgba(
+        &world_opaque,
+        None,
+        &cam_level,
+        RenderMode::Lit,
+        &[],
+        None,
+        width,
+        height,
+    )?;
+
+    for ch in 0..3 {
+        let diff = (i32::from(rgba_hw_srgb[center_idx + ch])
+            - i32::from(rgba_sw_srgb[center_idx + ch]))
+        .abs();
+        assert!(
+            diff <= 2,
+            "Expected Rgba8Unorm and Rgba8UnormSrgb outputs to match within 2 LSB on channel {ch}, got {} vs {}",
+            rgba_hw_srgb[center_idx + ch],
+            rgba_sw_srgb[center_idx + ch]
+        );
+    }
 
     Ok(())
 }

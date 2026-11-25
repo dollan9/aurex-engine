@@ -10,7 +10,7 @@ use aurex_assets::{AssetDatabase, MeshData};
 use aurex_core::{EngineError, EngineResult, EntityUuid, ErrorCode, RenderingProfile};
 use aurex_ecs::{AurexWorld, DynamicComponents, EntityMeta, Hierarchy, PropertyValue, Transform3D};
 use bytemuck::{Pod, Zeroable};
-use glam::{Mat4, Vec3};
+use glam::{Mat4, Vec3, Vec4};
 use std::collections::HashMap;
 use std::num::NonZeroU64;
 use std::path::Path;
@@ -18,6 +18,142 @@ use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
 const DEFAULT_FRAME_UPLOAD_BUDGET: usize = 64 * 1024 * 1024;
+
+/// Color target state for opaque rendering passes (`BlendState::REPLACE`).
+#[must_use]
+pub const fn opaque_color_target_state(format: wgpu::TextureFormat) -> wgpu::ColorTargetState {
+    wgpu::ColorTargetState {
+        format,
+        blend: Some(wgpu::BlendState::REPLACE),
+        write_mask: wgpu::ColorWrites::ALL,
+    }
+}
+
+/// Color target state for alpha-blended transparent and overlay passes (`BlendState::ALPHA_BLENDING`).
+#[must_use]
+pub const fn alpha_blend_color_target_state(format: wgpu::TextureFormat) -> wgpu::ColorTargetState {
+    wgpu::ColorTargetState {
+        format,
+        blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+        write_mask: wgpu::ColorWrites::ALL,
+    }
+}
+
+/// Convert a single IEC 61966-2-1 sRGB channel `[0.0, 1.0]` to linear light.
+#[must_use]
+pub fn srgb_to_linear_channel(c: f32) -> f32 {
+    if !c.is_finite() || c <= 0.0 {
+        0.0
+    } else if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+/// Convert a single linear light channel to IEC 61966-2-1 sRGB `[0.0, 1.0]`.
+#[must_use]
+pub fn linear_to_srgb_channel(c: f32) -> f32 {
+    if !c.is_finite() || c <= 0.0 {
+        0.0
+    } else {
+        let clamped = c.min(1.0);
+        if clamped <= 0.0031308 {
+            clamped * 12.92
+        } else {
+            1.055 * clamped.powf(1.0 / 2.4) - 0.055
+        }
+    }
+}
+
+/// Convert an sRGB RGB triplet to linear light space.
+#[must_use]
+pub fn srgb_to_linear_rgb(rgb: [f32; 3]) -> [f32; 3] {
+    [
+        srgb_to_linear_channel(rgb[0]),
+        srgb_to_linear_channel(rgb[1]),
+        srgb_to_linear_channel(rgb[2]),
+    ]
+}
+
+/// Convert a linear RGB triplet to IEC 61966-2-1 sRGB space.
+#[must_use]
+pub fn linear_to_srgb_rgb(rgb: [f32; 3]) -> [f32; 3] {
+    [
+        linear_to_srgb_channel(rgb[0]),
+        linear_to_srgb_channel(rgb[1]),
+        linear_to_srgb_channel(rgb[2]),
+    ]
+}
+
+/// Convert an sRGB RGBA color to linear RGB while preserving linear alpha.
+#[must_use]
+pub fn srgb_to_linear_rgba(rgba: [f32; 4]) -> [f32; 4] {
+    [
+        srgb_to_linear_channel(rgba[0]),
+        srgb_to_linear_channel(rgba[1]),
+        srgb_to_linear_channel(rgba[2]),
+        rgba[3].clamp(0.0, 1.0),
+    ]
+}
+
+/// Convert a linear RGBA color to sRGB RGB while preserving linear alpha.
+#[must_use]
+pub fn linear_to_srgb_rgba(rgba: [f32; 4]) -> [f32; 4] {
+    [
+        linear_to_srgb_channel(rgba[0]),
+        linear_to_srgb_channel(rgba[1]),
+        linear_to_srgb_channel(rgba[2]),
+        rgba[3].clamp(0.0, 1.0),
+    ]
+}
+
+/// Apply the Narkowicz ACES filmic tone-mapping curve to a linear HDR RGB triplet.
+#[must_use]
+pub fn aces_filmic_tonemap(linear_rgb: [f32; 3]) -> [f32; 3] {
+    let map_ch = |x: f32| -> f32 {
+        let c = if x.is_finite() { x.max(0.0) } else { 0.0 };
+        ((c * (2.51 * c + 0.03)) / (c * (2.43 * c + 0.59) + 0.14)).clamp(0.0, 1.0)
+    };
+    [
+        map_ch(linear_rgb[0]),
+        map_ch(linear_rgb[1]),
+        map_ch(linear_rgb[2]),
+    ]
+}
+
+/// Compute the translation-free inverse view-projection matrix used to reconstruct world-space sky rays.
+#[must_use]
+pub fn sky_view_projection_inverse(camera: &ViewportCamera, aspect: f32) -> Mat4 {
+    let mut rot_view = camera.view_matrix();
+    rot_view.w_axis = Vec4::W;
+    let sky_vp = camera.projection_matrix(aspect) * rot_view;
+    let inv = sky_vp.inverse();
+    if inv.is_finite() { inv } else { Mat4::IDENTITY }
+}
+
+/// Reconstruct the normalized world-space sky view ray direction for normalized device coordinates `[-1, 1]`.
+#[must_use]
+pub fn evaluate_sky_ray_dir(inv_view_proj: Mat4, ndc_x: f32, ndc_y: f32) -> Vec3 {
+    let near_clip = inv_view_proj * Vec4::new(ndc_x, ndc_y, 0.0, 1.0);
+    let far_clip = inv_view_proj * Vec4::new(ndc_x, ndc_y, 1.0, 1.0);
+    let near_w = if near_clip.w.abs() < 1.0e-6 {
+        1.0
+    } else {
+        near_clip.w
+    };
+    let far_w = if far_clip.w.abs() < 1.0e-6 {
+        1.0
+    } else {
+        far_clip.w
+    };
+    let ray_vec = (far_clip.truncate() / far_w) - (near_clip.truncate() / near_w);
+    if ray_vec.length_squared() > 1.0e-12 {
+        ray_vec.normalize()
+    } else {
+        Vec3::NEG_Z
+    }
+}
 
 #[repr(C)]
 #[derive(Debug, Copy, Clone, Pod, Zeroable)]
@@ -87,16 +223,20 @@ impl ObjectInstance {
 #[repr(C)]
 #[derive(Debug, Copy, Clone, Pod, Zeroable)]
 struct SkyUniform {
+    inv_view_proj: [[f32; 4]; 4],
     zenith_color: [f32; 4],
     horizon_color: [f32; 4],
     ground_color: [f32; 4],
     sun_dir: [f32; 4],
+    sun_color: [f32; 4],
+    sky_params: [f32; 4],
 }
 
 #[repr(C)]
 #[derive(Debug, Copy, Clone, Pod, Zeroable)]
 struct LineCameraUniform {
     view_proj: [[f32; 4]; 4],
+    color_params: [f32; 4],
 }
 
 /// Cached GPU vertex/index buffers and bounds for a single mesh.
@@ -125,6 +265,7 @@ pub struct RenderStats {
 struct DrawCommand {
     mesh_key: String,
     instance: ObjectInstance,
+    distance_sq: f32,
 }
 
 struct CachedTextureTarget {
@@ -149,6 +290,7 @@ pub struct AurexGpuRenderer {
     pub rendering_profile: RenderingProfile,
 
     pbr_pipeline: wgpu::RenderPipeline,
+    pbr_transparent_pipeline: wgpu::RenderPipeline,
     shadow_pipeline: wgpu::RenderPipeline,
     sky_pipeline: wgpu::RenderPipeline,
     lines_pipeline: wgpu::RenderPipeline,
@@ -162,7 +304,9 @@ pub struct AurexGpuRenderer {
     instance_capacity: usize,
     instance_staging: Vec<ObjectInstance>,
     draw_cmds: Vec<DrawCommand>,
+    transparent_draw_cmds: Vec<DrawCommand>,
     draw_batches: Vec<(String, u32, u32)>,
+    transparent_draw_batches: Vec<(String, u32, u32)>,
     line_staging: Vec<LineVertex>,
 
     sky_uniform_buffer: wgpu::Buffer,
@@ -299,7 +443,7 @@ impl AurexGpuRenderer {
             label: Some("aurex_line_camera_bgl"),
             entries: &[wgpu::BindGroupLayoutEntry {
                 binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX,
+                visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
                 ty: wgpu::BindingType::Buffer {
                     ty: wgpu::BufferBindingType::Uniform,
                     has_dynamic_offset: false,
@@ -335,11 +479,8 @@ impl AurexGpuRenderer {
             immediate_size: 0,
         });
 
-        let color_target = [Some(wgpu::ColorTargetState {
-            format: target_format,
-            blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-            write_mask: wgpu::ColorWrites::ALL,
-        })];
+        let opaque_color_target = [Some(opaque_color_target_state(target_format))];
+        let alpha_blend_color_target = [Some(alpha_blend_color_target_state(target_format))];
 
         let pbr_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("aurex_pbr_pipeline"),
@@ -371,11 +512,48 @@ impl AurexGpuRenderer {
                 module: &pbr_shader,
                 entry_point: Some("fs_main"),
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &color_target,
+                targets: &opaque_color_target,
             }),
             multiview_mask: None,
             cache: None,
         });
+
+        let pbr_transparent_pipeline =
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("aurex_pbr_transparent_pipeline"),
+                layout: Some(&pbr_layout),
+                vertex: wgpu::VertexState {
+                    module: &pbr_shader,
+                    entry_point: Some("vs_main"),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    buffers: &[Some(GpuVertex::layout()), Some(ObjectInstance::layout())],
+                },
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    strip_index_format: None,
+                    front_face: wgpu::FrontFace::Ccw,
+                    cull_mode: Some(wgpu::Face::Back),
+                    unclipped_depth: false,
+                    polygon_mode: wgpu::PolygonMode::Fill,
+                    conservative: false,
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: wgpu::TextureFormat::Depth32Float,
+                    depth_write_enabled: Some(false),
+                    depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                    stencil: wgpu::StencilState::default(),
+                    bias: wgpu::DepthBiasState::default(),
+                }),
+                multisample: wgpu::MultisampleState::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &pbr_shader,
+                    entry_point: Some("fs_main_transparent"),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    targets: &alpha_blend_color_target,
+                }),
+                multiview_mask: None,
+                cache: None,
+            });
 
         let shadow_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("aurex_shadow_pipeline"),
@@ -442,7 +620,7 @@ impl AurexGpuRenderer {
                 module: &sky_shader,
                 entry_point: Some("fs_main"),
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &color_target,
+                targets: &opaque_color_target,
             }),
             multiview_mask: None,
             cache: None,
@@ -478,7 +656,7 @@ impl AurexGpuRenderer {
                 module: &lines_shader,
                 entry_point: Some("fs_main"),
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &color_target,
+                targets: &alpha_blend_color_target,
             }),
             multiview_mask: None,
             cache: None,
@@ -587,6 +765,7 @@ impl AurexGpuRenderer {
             target_format,
             rendering_profile: RenderingProfile::Balanced,
             pbr_pipeline,
+            pbr_transparent_pipeline,
             shadow_pipeline,
             sky_pipeline,
             lines_pipeline,
@@ -598,7 +777,9 @@ impl AurexGpuRenderer {
             instance_capacity,
             instance_staging: Vec::with_capacity(instance_capacity),
             draw_cmds: Vec::with_capacity(instance_capacity),
+            transparent_draw_cmds: Vec::with_capacity(32),
             draw_batches: Vec::with_capacity(32),
+            transparent_draw_batches: Vec::with_capacity(16),
             line_staging: Vec::with_capacity(512),
             sky_uniform_buffer,
             sky_bind_group,
@@ -741,10 +922,16 @@ impl AurexGpuRenderer {
             glam::camera::rh::proj::directx::orthographic(-14.0, 14.0, -14.0, 14.0, 0.5, 64.0);
         let light_view_proj = light_proj * light_view;
 
+        let output_srgb_flag = if self.target_format.is_srgb() {
+            0.0
+        } else {
+            1.0
+        };
+
         let cam_uniform = CameraUniform {
             view_proj: view_proj.to_cols_array_2d(),
             light_view_proj: light_view_proj.to_cols_array_2d(),
-            camera_pos: [cam_pos.x, cam_pos.y, cam_pos.z, 1.0],
+            camera_pos: [cam_pos.x, cam_pos.y, cam_pos.z, output_srgb_flag],
             sun_dir: [sun_dir.x, sun_dir.y, sun_dir.z, 0.0],
             sun_color,
             ambient_sky: [0.42, 0.52, 0.74, 1.0],
@@ -758,11 +945,15 @@ impl AurexGpuRenderer {
             bytemuck::bytes_of(&cam_uniform),
         );
 
+        let sky_inv_vp = sky_view_projection_inverse(camera, aspect);
         let sky_uniform = SkyUniform {
-            zenith_color: [0.055, 0.068, 0.105, 1.0],
-            horizon_color: [0.145, 0.175, 0.240, 1.0],
-            ground_color: [0.055, 0.060, 0.072, 1.0],
+            inv_view_proj: sky_inv_vp.to_cols_array_2d(),
+            zenith_color: [0.024, 0.036, 0.068, 1.0],
+            horizon_color: [0.105, 0.132, 0.185, 1.0],
+            ground_color: [0.020, 0.023, 0.030, 1.0],
             sun_dir: [sun_dir.x, sun_dir.y, sun_dir.z, 0.0],
+            sun_color,
+            sky_params: [output_srgb_flag, 0.18, 0.06, 1.0],
         };
         self.queue.write_buffer(
             &self.sky_uniform_buffer,
@@ -772,6 +963,7 @@ impl AurexGpuRenderer {
 
         let line_cam = LineCameraUniform {
             view_proj: view_proj.to_cols_array_2d(),
+            color_params: [output_srgb_flag, 0.0, 0.0, 0.0],
         };
         self.queue.write_buffer(
             &self.line_camera_uniform_buffer,
@@ -780,6 +972,7 @@ impl AurexGpuRenderer {
         );
 
         self.draw_cmds.clear();
+        self.transparent_draw_cmds.clear();
         self.line_staging.clear();
         self.line_staging.extend(build_grid_lines(16, 1.0, 4));
         let mut culled_objects = 0_u32;
@@ -912,8 +1105,24 @@ impl AurexGpuRenderer {
                 Some(PropertyValue::Float(v)) => (*v as f32).max(0.0),
                 _ => 0.0,
             };
+            let is_transparent = match mesh_comp.fields.get("alpha_mode") {
+                Some(PropertyValue::Enum { selected, .. }) => {
+                    selected.eq_ignore_ascii_case("blend")
+                        || selected.eq_ignore_ascii_case("transparent")
+                }
+                Some(PropertyValue::String(s)) => {
+                    s.eq_ignore_ascii_case("blend") || s.eq_ignore_ascii_case("transparent")
+                }
+                _ => false,
+            };
+            let obj_center = Vec3::from_array([
+                (world_min[0] + world_max[0]) * 0.5,
+                (world_min[1] + world_max[1]) * 0.5,
+                (world_min[2] + world_max[2]) * 0.5,
+            ]);
+            let distance_sq = (obj_center - cam_pos).length_squared();
 
-            self.draw_cmds.push(DrawCommand {
+            let cmd = DrawCommand {
                 mesh_key,
                 instance: ObjectInstance {
                     model: model.to_cols_array_2d(),
@@ -925,7 +1134,13 @@ impl AurexGpuRenderer {
                         if is_selected { 1.0 } else { 0.0 },
                     ],
                 },
-            });
+                distance_sq,
+            };
+            if is_transparent {
+                self.transparent_draw_cmds.push(cmd);
+            } else {
+                self.draw_cmds.push(cmd);
+            }
         }
 
         if let Some(mode_str) = gizmo_mode
@@ -940,10 +1155,13 @@ impl AurexGpuRenderer {
 
         self.instance_staging.clear();
         self.draw_batches.clear();
+        self.transparent_draw_batches.clear();
+        let total_instances = self.draw_cmds.len() + self.transparent_draw_cmds.len();
+        if total_instances > 0 {
+            self.ensure_instance_capacity(total_instances);
+        }
         if !self.draw_cmds.is_empty() {
             self.draw_cmds.sort_by(|a, b| a.mesh_key.cmp(&b.mesh_key));
-            let needed = self.draw_cmds.len();
-            self.ensure_instance_capacity(needed);
 
             let mut run_key = self.draw_cmds[0].mesh_key.clone();
             let mut run_start = 0_u32;
@@ -956,8 +1174,30 @@ impl AurexGpuRenderer {
                 }
                 self.instance_staging.push(cmd.instance);
             }
-            let total = self.draw_cmds.len() as u32;
-            self.draw_batches.push((run_key, run_start, total));
+            let total_opaque = self.draw_cmds.len() as u32;
+            self.draw_batches.push((run_key, run_start, total_opaque));
+        }
+        if !self.transparent_draw_cmds.is_empty() {
+            self.transparent_draw_cmds
+                .sort_by(|a, b| b.distance_sq.total_cmp(&a.distance_sq));
+            let base_offset = self.instance_staging.len() as u32;
+            let mut run_key = self.transparent_draw_cmds[0].mesh_key.clone();
+            let mut run_start = base_offset;
+            for (idx, cmd) in self.transparent_draw_cmds.iter().enumerate() {
+                let abs_idx = base_offset + (idx as u32);
+                if cmd.mesh_key != run_key {
+                    self.transparent_draw_batches
+                        .push((run_key, run_start, abs_idx));
+                    run_key = cmd.mesh_key.clone();
+                    run_start = abs_idx;
+                }
+                self.instance_staging.push(cmd.instance);
+            }
+            let end_offset = self.instance_staging.len() as u32;
+            self.transparent_draw_batches
+                .push((run_key, run_start, end_offset));
+        }
+        if !self.instance_staging.is_empty() {
             self.queue.write_buffer(
                 &self.instance_buffer,
                 0,
@@ -1060,14 +1300,7 @@ impl AurexGpuRenderer {
                 multiview_mask: None,
             });
 
-            // 1. Sky dome backdrop
-            pass.set_pipeline(&self.sky_pipeline);
-            pass.set_bind_group(0, &self.sky_bind_group, &[]);
-            pass.draw(0..3, 0..1);
-            stats.draw_calls = stats.draw_calls.saturating_add(1);
-            stats.triangles = stats.triangles.saturating_add(1);
-
-            // 2. Instanced PBR meshes (one draw call per unique mesh_key batch)
+            // 1. Instanced opaque PBR meshes (BlendState::REPLACE, depth writes enabled)
             if !self.draw_batches.is_empty() {
                 pass.set_pipeline(&self.pbr_pipeline);
                 pass.set_bind_group(0, &self.camera_bind_group, &[]);
@@ -1089,7 +1322,36 @@ impl AurexGpuRenderer {
                 }
             }
 
-            // 3. Grid, wireframes, colliders, selection boxes, and gizmos
+            // 2. Sky dome backdrop (drawn after opaque geometry at z = 0.9999 so occluded sky pixels are rejected by Early-Z)
+            pass.set_pipeline(&self.sky_pipeline);
+            pass.set_bind_group(0, &self.sky_bind_group, &[]);
+            pass.draw(0..3, 0..1);
+            stats.draw_calls = stats.draw_calls.saturating_add(1);
+            stats.triangles = stats.triangles.saturating_add(1);
+
+            // 3. Transparent PBR meshes sorted back-to-front (BlendState::ALPHA_BLENDING, depth writes disabled)
+            if !self.transparent_draw_batches.is_empty() {
+                pass.set_pipeline(&self.pbr_transparent_pipeline);
+                pass.set_bind_group(0, &self.camera_bind_group, &[]);
+                pass.set_vertex_buffer(1, self.instance_buffer.slice(..));
+                for (mesh_key, start, end) in &self.transparent_draw_batches {
+                    let Some(entry) = self.mesh_cache.get(mesh_key) else {
+                        continue;
+                    };
+                    let instance_count = end.saturating_sub(*start);
+                    pass.set_vertex_buffer(0, entry.vertex_buffer.slice(..));
+                    pass.set_index_buffer(entry.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+                    pass.draw_indexed(0..entry.index_count, 0, *start..*end);
+                    stats.draw_calls = stats.draw_calls.saturating_add(1);
+                    stats.instanced_batches = stats.instanced_batches.saturating_add(1);
+                    stats.instances_drawn = stats.instances_drawn.saturating_add(instance_count);
+                    stats.triangles = stats
+                        .triangles
+                        .saturating_add((entry.index_count / 3).saturating_mul(instance_count));
+                }
+            }
+
+            // 4. Grid, wireframes, colliders, selection boxes, and gizmos
             if line_count > 0
                 && let Some((line_buf, _)) = &self.line_vertex_buffer
             {
@@ -1456,51 +1718,6 @@ fn stable_shadow_view(
     glam::camera::rh::view::look_at_mat4(snapped_focus - dir * 26.0, snapped_focus, up)
 }
 
-#[cfg(test)]
-mod shadow_stability_tests {
-    use super::stable_shadow_view;
-    use glam::Vec3;
-
-    #[test]
-    fn sub_texel_focus_motion_does_not_move_shadow_projection() {
-        let light = Vec3::new(-0.4, -0.8, -0.35).normalize();
-        let up = Vec3::Y;
-        let a = stable_shadow_view(Vec3::ZERO, light, up, 14.0, 2048);
-        let b = stable_shadow_view(Vec3::new(0.0001, 0.0, 0.0001), light, up, 14.0, 2048);
-        let delta = (a - b)
-            .to_cols_array()
-            .into_iter()
-            .map(f32::abs)
-            .fold(0.0_f32, f32::max);
-        assert!(
-            delta < 1.0e-5,
-            "sub-texel camera motion shifted light view by {delta}"
-        );
-    }
-
-    #[test]
-    fn large_focus_motion_shifts_shadow_uv_by_whole_texels() {
-        let light = Vec3::new(-0.4, -0.8, -0.35).normalize();
-        let up = Vec3::Y;
-        let proj =
-            glam::camera::rh::proj::directx::orthographic(-14.0, 14.0, -14.0, 14.0, 0.5, 64.0);
-        let vp_a = proj * stable_shadow_view(Vec3::ZERO, light, up, 14.0, 2048);
-        let vp_b = proj * stable_shadow_view(Vec3::new(3.7, 0.0, -2.3), light, up, 14.0, 2048);
-
-        let sample_world = Vec3::new(1.25, 0.5, -0.75);
-        let ndc_a = vp_a.project_point3(sample_world);
-        let ndc_b = vp_b.project_point3(sample_world);
-        let uv_delta_x = (ndc_b.x - ndc_a.x) * 0.5 * 2048.0;
-        let uv_delta_y = (ndc_b.y - ndc_a.y) * 0.5 * 2048.0;
-        let frac_x = (uv_delta_x - uv_delta_x.round()).abs();
-        let frac_y = (uv_delta_y - uv_delta_y.round()).abs();
-        assert!(
-            frac_x < 1.0e-3 && frac_y < 1.0e-3,
-            "expected whole-texel shadow UV shift, got dx={uv_delta_x}, dy={uv_delta_y}"
-        );
-    }
-}
-
 fn align_up(value: usize, align: usize) -> usize {
     if align <= 1 {
         value
@@ -1582,4 +1799,67 @@ fn extract_directional_light(world: &AurexWorld) -> (Vec3, [f32; 4]) {
         Vec3::new(-0.58, -0.72, -0.38).normalize(),
         [1.0, 0.96, 0.90, 3.6],
     )
+}
+
+#[cfg(test)]
+mod shadow_stability_tests {
+    use super::{
+        alpha_blend_color_target_state, linear_to_srgb_channel, opaque_color_target_state,
+        srgb_to_linear_channel, stable_shadow_view,
+    };
+    use glam::Vec3;
+
+    #[test]
+    fn sub_texel_focus_motion_does_not_move_shadow_projection() {
+        let light = Vec3::new(-0.4, -0.8, -0.35).normalize();
+        let up = Vec3::Y;
+        let a = stable_shadow_view(Vec3::ZERO, light, up, 14.0, 2048);
+        let b = stable_shadow_view(Vec3::new(0.0001, 0.0, 0.0001), light, up, 14.0, 2048);
+        let delta = (a - b)
+            .to_cols_array()
+            .into_iter()
+            .map(f32::abs)
+            .fold(0.0_f32, f32::max);
+        assert!(
+            delta < 1.0e-5,
+            "sub-texel camera motion shifted light view by {delta}"
+        );
+    }
+
+    #[test]
+    fn large_focus_motion_shifts_shadow_uv_by_whole_texels() {
+        let light = Vec3::new(-0.4, -0.8, -0.35).normalize();
+        let up = Vec3::Y;
+        let proj =
+            glam::camera::rh::proj::directx::orthographic(-14.0, 14.0, -14.0, 14.0, 0.5, 64.0);
+        let vp_a = proj * stable_shadow_view(Vec3::ZERO, light, up, 14.0, 2048);
+        let vp_b = proj * stable_shadow_view(Vec3::new(3.7, 0.0, -2.3), light, up, 14.0, 2048);
+
+        let sample_world = Vec3::new(1.25, 0.5, -0.75);
+        let ndc_a = vp_a.project_point3(sample_world);
+        let ndc_b = vp_b.project_point3(sample_world);
+        let uv_delta_x = (ndc_b.x - ndc_a.x) * 0.5 * 2048.0;
+        let uv_delta_y = (ndc_b.y - ndc_a.y) * 0.5 * 2048.0;
+        let frac_x = (uv_delta_x - uv_delta_x.round()).abs();
+        let frac_y = (uv_delta_y - uv_delta_y.round()).abs();
+        assert!(
+            frac_x < 1.0e-3 && frac_y < 1.0e-3,
+            "expected whole-texel shadow UV shift, got dx={uv_delta_x}, dy={uv_delta_y}"
+        );
+    }
+
+    #[test]
+    fn opaque_and_transparent_blend_states_and_srgb_round_trip() {
+        assert_eq!(
+            opaque_color_target_state(wgpu::TextureFormat::Rgba8Unorm).blend,
+            Some(wgpu::BlendState::REPLACE)
+        );
+        assert_eq!(
+            alpha_blend_color_target_state(wgpu::TextureFormat::Rgba8Unorm).blend,
+            Some(wgpu::BlendState::ALPHA_BLENDING)
+        );
+        let lin = srgb_to_linear_channel(0.5);
+        assert!((lin - 0.214_041_14).abs() < 1.0e-5);
+        assert!((linear_to_srgb_channel(lin) - 0.5).abs() < 1.0e-5);
+    }
 }
