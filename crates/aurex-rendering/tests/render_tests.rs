@@ -5,13 +5,13 @@ use aurex_ecs::{AurexWorld, PropertyValue, Transform3D};
 use aurex_rendering::{
     AurexGpuRenderer, CameraMode, CameraProjection, Frustum, GizmoMode, MaterialConnection,
     MaterialGraph, MaterialNode, MaterialNodeKind, MeshLodSelector, ParticleEmitterConfig,
-    ParticleSystemRuntime, PrimitiveKind, RenderMode, SHADOW_CASCADE_COUNT, ViewportCamera,
-    aces_filmic_tonemap, alpha_blend_color_target_state, build_gizmo_lines, build_grid_lines,
-    build_primitive_mesh, compute_cascaded_shadow_matrices, compute_normal_matrix,
-    evaluate_sky_ray_dir, linear_to_srgb_channel, linear_to_srgb_rgb, linear_to_srgb_rgba,
-    opaque_color_target_state, ray_aabb_intersect, sky_view_projection_inverse,
-    srgb_to_linear_channel, srgb_to_linear_rgb, srgb_to_linear_rgba, transform_aabb,
-    transform_world_normal,
+    ParticleSystemRuntime, PrimitiveKind, RenderMode, SHADOW_CASCADE_COUNT, ToneMapMode,
+    ViewportCamera, aces_filmic_tonemap, agx_tonemap, alpha_blend_color_target_state,
+    apply_tonemap, build_gizmo_lines, build_grid_lines, build_primitive_mesh,
+    compute_cascaded_shadow_matrices, compute_normal_matrix, evaluate_sky_ray_dir,
+    linear_to_srgb_channel, linear_to_srgb_rgb, linear_to_srgb_rgba, opaque_color_target_state,
+    ray_aabb_intersect, sky_view_projection_inverse, srgb_to_linear_channel, srgb_to_linear_rgb,
+    srgb_to_linear_rgba, transform_aabb, transform_world_normal,
 };
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -1657,6 +1657,370 @@ fn headless_gpu_three_cascade_shadow_rendering_and_cascade_coverage() -> EngineR
             "cascade {cascade_idx} at z={pz}: expected sunlit lum ({lum_lit}) > shadowed lum ({lum_shadow}) + 20"
         );
     }
+
+    Ok(())
+}
+
+#[test]
+fn headless_gpu_pbr_metallic_roughness_sweep_and_golden_pixel_ranges() -> EngineResult<()> {
+    let mut renderer = AurexGpuRenderer::new_headless()?;
+    assert_eq!(renderer.tone_map_mode(), ToneMapMode::AgX);
+    assert!((renderer.exposure() - 1.0).abs() < 1.0e-6);
+
+    let width = 320_u32;
+    let height = 180_u32;
+    let aspect = (width as f32) / (height as f32);
+
+    let mut world = AurexWorld::new();
+    let sun = world.spawn_named(
+        "PbrSweepSun",
+        Transform3D {
+            position: [0.0, 12.0, 6.0],
+            rotation_deg: [-48.0, 18.0, 0.0],
+            scale: [1.0, 1.0, 1.0],
+        },
+    );
+    world.add_component(sun, "aurex.light")?;
+    world.set_property(
+        sun,
+        "aurex.light",
+        "kind",
+        PropertyValue::Enum {
+            selected: "directional".to_string(),
+            variants: vec!["directional".to_string()],
+        },
+    )?;
+    world.set_property(sun, "aurex.light", "intensity", PropertyValue::Float(3.8))?;
+
+    // 4 physical sweep spheres + 1 poisoned NaN/Inf material cube
+    let samples = [
+        (
+            "MatteDielectric",
+            [-3.0, 0.0, 0.0],
+            [0.85, 0.85, 0.85, 1.0],
+            0.0_f64,
+            0.90_f64,
+        ),
+        (
+            "GlossyDielectric",
+            [-1.0, 0.0, 0.0],
+            [0.85, 0.85, 0.85, 1.0],
+            0.0,
+            0.12,
+        ),
+        (
+            "SmoothGold",
+            [1.0, 0.0, 0.0],
+            [0.95, 0.78, 0.35, 1.0],
+            1.0,
+            0.10,
+        ),
+        (
+            "RoughChrome",
+            [3.0, 0.0, 0.0],
+            [0.95, 0.95, 0.95, 1.0],
+            1.0,
+            0.92,
+        ),
+        (
+            "PoisonGuard",
+            [0.0, -2.0, 0.0],
+            [f32::NAN, 0.65, f32::INFINITY, 1.0],
+            f64::NAN,
+            -3.0,
+        ),
+    ];
+
+    for (name, pos, albedo, metallic, roughness) in samples {
+        let e = world.spawn_named(
+            name,
+            Transform3D {
+                position: pos,
+                rotation_deg: [0.0, 0.0, 0.0],
+                scale: [1.35, 1.35, 1.35],
+            },
+        );
+        world.add_component(e, "aurex.mesh_renderer")?;
+        world.set_property(
+            e,
+            "aurex.mesh_renderer",
+            "primitive",
+            PropertyValue::Enum {
+                selected: "sphere".to_string(),
+                variants: vec!["sphere".to_string()],
+            },
+        )?;
+        world.set_property(
+            e,
+            "aurex.mesh_renderer",
+            "albedo",
+            PropertyValue::ColorRgba(albedo),
+        )?;
+        world.set_property(
+            e,
+            "aurex.mesh_renderer",
+            "metallic",
+            PropertyValue::Float(metallic),
+        )?;
+        world.set_property(
+            e,
+            "aurex.mesh_renderer",
+            "roughness",
+            PropertyValue::Float(roughness),
+        )?;
+    }
+
+    let mut camera = ViewportCamera {
+        position: [0.0, 0.4, 7.2],
+        yaw_deg: 0.0,
+        pitch_deg: -6.0,
+        orbit_target: [0.0, -0.4, 0.0],
+        orbit_distance: 7.2,
+        mode: CameraMode::FreeFly,
+        projection: CameraProjection::default(),
+    };
+    camera.look_at([0.0, -0.4, 0.0]);
+
+    let (rgba, stats) = renderer.render_world_to_rgba(
+        &world,
+        None,
+        &camera,
+        RenderMode::Lit,
+        &[],
+        None,
+        width,
+        height,
+    )?;
+    assert_eq!(stats.instances_drawn, 5);
+
+    let sample_rgba = |world_pt: glam::Vec3| -> [u8; 4] {
+        let ndc = camera.view_proj(aspect).project_point3(world_pt);
+        let px = (((ndc.x * 0.5 + 0.5) * (width as f32)).round() as usize).min(width as usize - 1);
+        let py =
+            (((-ndc.y * 0.5 + 0.5) * (height as f32)).round() as usize).min(height as usize - 1);
+        let idx = (py * (width as usize) + px) * 4;
+        [rgba[idx], rgba[idx + 1], rgba[idx + 2], rgba[idx + 3]]
+    };
+    let lum = |c: [u8; 4]| -> f32 {
+        0.2126 * f32::from(c[0]) + 0.7152 * f32::from(c[1]) + 0.0722 * f32::from(c[2])
+    };
+
+    // Sample lit face of each sphere slightly toward camera (+Z) and sun (+Y)
+    let px_matte = sample_rgba(glam::Vec3::new(-3.0, 0.25, 0.55));
+    let px_glossy = sample_rgba(glam::Vec3::new(-1.0, 0.25, 0.55));
+    let px_gold = sample_rgba(glam::Vec3::new(1.0, 0.25, 0.55));
+    let px_rough_metal = sample_rgba(glam::Vec3::new(3.0, 0.25, 0.55));
+    let px_poison = sample_rgba(glam::Vec3::new(0.0, -1.75, 0.55));
+
+    // Golden pixel ranges: physically lit diffuse, warm metallic tint, multi-scatter rough chrome energy, and NaN guard
+    let lum_matte = lum(px_matte);
+    let lum_glossy = lum(px_glossy);
+    let lum_rough_metal = lum(px_rough_metal);
+    assert!(
+        (110.0..=245.0).contains(&lum_matte),
+        "Matte dielectric luminance outside golden range [110, 245]: {lum_matte} ({px_matte:?})"
+    );
+    assert!(
+        (100.0..=250.0).contains(&lum_glossy),
+        "Glossy dielectric luminance outside golden range [100, 250]: {lum_glossy} ({px_glossy:?})"
+    );
+    assert!(
+        px_gold[0] > px_gold[1] && px_gold[1] > px_gold[2] + 35,
+        "Smooth gold must preserve warm metallic hue (R > G > B): {px_gold:?}"
+    );
+    assert!(
+        (95.0..=245.0).contains(&lum_rough_metal),
+        "Multi-scatter rough chrome must preserve reflected energy [95, 245]: {lum_rough_metal} ({px_rough_metal:?})"
+    );
+    assert_eq!(px_poison[3], 255);
+    assert!(
+        px_poison[1] > 40,
+        "NaN/Inf guarded material must still render clean valid green channel: {px_poison:?}"
+    );
+
+    Ok(())
+}
+
+#[test]
+fn headless_gpu_agx_vs_aces_tonemap_highlight_rolloff_and_exposure() -> EngineResult<()> {
+    let mut renderer = AurexGpuRenderer::new_headless()?;
+    let width = 256_u32;
+    let height = 160_u32;
+    let aspect = (width as f32) / (height as f32);
+
+    let mut world = AurexWorld::new();
+    let sun = world.spawn_named(
+        "HdrSun",
+        Transform3D {
+            position: [0.0, 10.0, 5.0],
+            rotation_deg: [-40.0, 0.0, 0.0],
+            scale: [1.0, 1.0, 1.0],
+        },
+    );
+    world.add_component(sun, "aurex.light")?;
+    world.set_property(
+        sun,
+        "aurex.light",
+        "kind",
+        PropertyValue::Enum {
+            selected: "directional".to_string(),
+            variants: vec!["directional".to_string()],
+        },
+    )?;
+    world.set_property(sun, "aurex.light", "intensity", PropertyValue::Float(6.0))?;
+
+    // Neutral gray, intense HDR red, and intense HDR blue spheres
+    let specs = [
+        (
+            "NeutralMid",
+            [-2.2, 0.0, 0.0],
+            [0.55, 0.55, 0.55, 1.0],
+            0.0_f64,
+        ),
+        ("HdrRed", [0.0, 0.0, 0.0], [0.95, 0.20, 0.12, 1.0], 10.0),
+        ("HdrBlue", [2.2, 0.0, 0.0], [0.15, 0.28, 0.95, 1.0], 12.0),
+    ];
+    for (name, pos, albedo, emissive) in specs {
+        let e = world.spawn_named(
+            name,
+            Transform3D {
+                position: pos,
+                rotation_deg: [0.0, 0.0, 0.0],
+                scale: [1.4, 1.4, 1.4],
+            },
+        );
+        world.add_component(e, "aurex.mesh_renderer")?;
+        world.set_property(
+            e,
+            "aurex.mesh_renderer",
+            "primitive",
+            PropertyValue::Enum {
+                selected: "sphere".to_string(),
+                variants: vec!["sphere".to_string()],
+            },
+        )?;
+        world.set_property(
+            e,
+            "aurex.mesh_renderer",
+            "albedo",
+            PropertyValue::ColorRgba(albedo),
+        )?;
+        world.set_property(
+            e,
+            "aurex.mesh_renderer",
+            "emissive",
+            PropertyValue::Float(emissive),
+        )?;
+    }
+
+    let mut camera = ViewportCamera {
+        position: [0.0, 0.2, 5.8],
+        yaw_deg: 0.0,
+        pitch_deg: -2.0,
+        orbit_target: [0.0, 0.0, 0.0],
+        orbit_distance: 5.8,
+        mode: CameraMode::FreeFly,
+        projection: CameraProjection::default(),
+    };
+    camera.look_at([0.0, 0.0, 0.0]);
+
+    let sample_at = |buf: &[u8], world_pt: glam::Vec3| -> [u8; 4] {
+        let ndc = camera.view_proj(aspect).project_point3(world_pt);
+        let px = (((ndc.x * 0.5 + 0.5) * (width as f32)).round() as usize).min(width as usize - 1);
+        let py =
+            (((-ndc.y * 0.5 + 0.5) * (height as f32)).round() as usize).min(height as usize - 1);
+        let idx = (py * (width as usize) + px) * 4;
+        [buf[idx], buf[idx + 1], buf[idx + 2], buf[idx + 3]]
+    };
+    let lum = |c: [u8; 4]| -> f32 {
+        0.2126 * f32::from(c[0]) + 0.7152 * f32::from(c[1]) + 0.0722 * f32::from(c[2])
+    };
+
+    renderer.set_tone_map_mode(ToneMapMode::AgX);
+    renderer.set_exposure(1.0);
+    let (agx_1, _) = renderer.render_world_to_rgba(
+        &world,
+        None,
+        &camera,
+        RenderMode::Lit,
+        &[],
+        None,
+        width,
+        height,
+    )?;
+
+    renderer.set_exposure(2.2);
+    let (agx_hi, _) = renderer.render_world_to_rgba(
+        &world,
+        None,
+        &camera,
+        RenderMode::Lit,
+        &[],
+        None,
+        width,
+        height,
+    )?;
+
+    renderer.set_exposure(0.4);
+    let (agx_lo, _) = renderer.render_world_to_rgba(
+        &world,
+        None,
+        &camera,
+        RenderMode::Lit,
+        &[],
+        None,
+        width,
+        height,
+    )?;
+
+    renderer.set_tone_map_mode(ToneMapMode::AcesFilmic);
+    renderer.set_exposure(1.0);
+    let (aces_1, _) = renderer.render_world_to_rgba(
+        &world,
+        None,
+        &camera,
+        RenderMode::Lit,
+        &[],
+        None,
+        width,
+        height,
+    )?;
+
+    let pt_gray = glam::Vec3::new(-2.2, 0.15, 0.55);
+    let pt_red = glam::Vec3::new(0.0, 0.15, 0.55);
+    let pt_blue = glam::Vec3::new(2.2, 0.15, 0.55);
+
+    let g_lo = lum(sample_at(&agx_lo, pt_gray));
+    let g_1 = lum(sample_at(&agx_1, pt_gray));
+    let g_hi = lum(sample_at(&agx_hi, pt_gray));
+    assert!(
+        g_lo < g_1 && g_1 < g_hi,
+        "AgX exposure must raise midtone luminance monotonically: lo={g_lo}, mid={g_1}, hi={g_hi}"
+    );
+
+    // Highlight desaturation & hue preservation on HDR primaries under AgX
+    let px_agx_red = sample_at(&agx_1, pt_red);
+    let px_agx_blue = sample_at(&agx_1, pt_blue);
+    assert!(
+        px_agx_red[0] > px_agx_red[1] && px_agx_red[1] > 80 && px_agx_red[2] > 60,
+        "AgX HDR red should roll off smoothly toward white without clipping minor channels: {px_agx_red:?}"
+    );
+    assert!(
+        px_agx_blue[2] > px_agx_blue[1] && px_agx_blue[0] > 70 && px_agx_blue[1] > 80,
+        "AgX HDR blue should roll off smoothly toward white while keeping blue dominant: {px_agx_blue:?}"
+    );
+
+    // AgX and ACES Filmic produce distinct tone-mapped pixel values on the same HDR scene
+    let px_aces_red = sample_at(&aces_1, pt_red);
+    let px_aces_gray = sample_at(&aces_1, pt_gray);
+    assert_ne!(px_agx_red, px_aces_red);
+    assert_ne!(sample_at(&agx_1, pt_gray), px_aces_gray);
+
+    // Verify CPU reference apply_tonemap matches expected ordering
+    let cpu_agx = apply_tonemap([0.1, 0.2, 8.0], ToneMapMode::AgX, 1.0);
+    let cpu_aces = apply_tonemap([0.1, 0.2, 8.0], ToneMapMode::AcesFilmic, 1.0);
+    assert_eq!(cpu_agx, agx_tonemap([0.1, 0.2, 8.0]));
+    assert_eq!(cpu_aces, aces_filmic_tonemap([0.1, 0.2, 8.0]));
 
     Ok(())
 }

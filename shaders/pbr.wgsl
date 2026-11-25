@@ -10,6 +10,7 @@ struct CameraUniform {
     ambient_ground: vec4<f32>,
     fog_color: vec4<f32>,
     fog_params: vec4<f32>,     // x = density, y = start, z = unlit_flag, w = wireframe_flag
+    tonemap_params: vec4<f32>, // x = mode (0.0 = AgX, 1.0 = ACES Filmic), y = exposure, zw = reserved
 };
 
 @group(0) @binding(0)
@@ -46,6 +47,22 @@ struct VertexOut {
     @location(4) pbr_params: vec4<f32>,
 };
 
+fn is_finite_f32(x: f32) -> bool {
+    return x >= -1.0e20 && x <= 1.0e20;
+}
+
+fn sanitize_f32(x: f32, lo: f32, hi: f32, fallback: f32) -> f32 {
+    return select(fallback, clamp(x, lo, hi), is_finite_f32(x));
+}
+
+fn sanitize_non_neg_vec3(v: vec3<f32>, max_val: f32) -> vec3<f32> {
+    return vec3<f32>(
+        sanitize_f32(v.x, 0.0, max_val, 0.0),
+        sanitize_f32(v.y, 0.0, max_val, 0.0),
+        sanitize_f32(v.z, 0.0, max_val, 0.0)
+    );
+}
+
 fn srgb_to_linear(srgb: vec3<f32>) -> vec3<f32> {
     let c = max(srgb, vec3<f32>(0.0));
     let lo = c / 12.92;
@@ -63,12 +80,64 @@ fn linear_to_srgb(linear: vec3<f32>) -> vec3<f32> {
 }
 
 fn aces_tonemap(x: vec3<f32>) -> vec3<f32> {
-    let c = max(x, vec3<f32>(0.0));
+    let c = sanitize_non_neg_vec3(x, 1.0e6);
     return clamp(
         (c * (2.51 * c + 0.03)) / (c * (2.43 * c + 0.59) + 0.14),
         vec3<f32>(0.0),
         vec3<f32>(1.0)
     );
+}
+
+fn agx_default_contrast_approx(x: vec3<f32>) -> vec3<f32> {
+    let x2 = x * x;
+    let x4 = x2 * x2;
+    return clamp(
+        15.5 * x4 * x2
+            - 40.14 * x4 * x
+            + 31.96 * x4
+            - 6.868 * x2 * x
+            + 0.4298 * x2
+            + 0.1191 * x
+            - 0.00232,
+        vec3<f32>(0.0),
+        vec3<f32>(1.0)
+    );
+}
+
+fn agx_tonemap(x: vec3<f32>) -> vec3<f32> {
+    let safe = sanitize_non_neg_vec3(x, 1.0e6);
+    if all(safe == vec3<f32>(0.0)) {
+        return vec3<f32>(0.0);
+    }
+
+    let agx_mat = mat3x3<f32>(
+        vec3<f32>(0.84247906, 0.04232824, 0.04237565),
+        vec3<f32>(0.07843360, 0.87846864, 0.07843360),
+        vec3<f32>(0.07922375, 0.07916613, 0.87914297)
+    );
+    let agx_mat_inv = mat3x3<f32>(
+        vec3<f32>(1.1968790, -0.05289685, -0.05297164),
+        vec3<f32>(-0.09802088, 1.1519031, -0.09804345),
+        vec3<f32>(-0.09902974, -0.09896118, 1.1510737)
+    );
+
+    let min_ev = -12.473931;
+    let max_ev = 4.0260687;
+    var val = agx_mat * safe;
+    val = clamp(log2(max(val, vec3<f32>(1.0e-10))), vec3<f32>(min_ev), vec3<f32>(max_ev));
+    val = clamp((val - min_ev) / (max_ev - min_ev), vec3<f32>(0.0), vec3<f32>(1.0));
+    val = agx_default_contrast_approx(val);
+    val = max(agx_mat_inv * val, vec3<f32>(0.0));
+    return clamp(pow(val, vec3<f32>(2.2)), vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+fn apply_tonemap(x: vec3<f32>) -> vec3<f32> {
+    let exposure = sanitize_f32(cam.tonemap_params.y, 0.0, 64.0, 1.0);
+    let exposed = sanitize_non_neg_vec3(x, 1.0e6) * exposure;
+    if cam.tonemap_params.x > 0.5 {
+        return aces_tonemap(exposed);
+    }
+    return agx_tonemap(exposed);
 }
 
 fn safe_normalize(v: vec3<f32>, fallback: vec3<f32>) -> vec3<f32> {
@@ -99,28 +168,30 @@ fn distribution_ggx(n_dot_h: f32, roughness: f32) -> f32 {
     let a = roughness * roughness;
     let a2 = a * a;
     let denom = n_dot_h * n_dot_h * (a2 - 1.0) + 1.0;
-    return a2 / (3.14159265 * denom * denom + 0.0001);
+    return a2 / max(3.14159265 * denom * denom, 1.0e-6);
 }
 
-fn geometry_schlick_ggx(n_dot_v: f32, roughness: f32) -> f32 {
-    let r = roughness + 1.0;
-    let k = (r * r) / 8.0;
-    return n_dot_v / (n_dot_v * (1.0 - k) + k + 0.0001);
+fn v_smith_ggx_correlated(n_dot_v: f32, n_dot_l: f32, roughness: f32) -> f32 {
+    let a = roughness * roughness;
+    let a2 = a * a;
+    let ggx_v = n_dot_l * sqrt(n_dot_v * n_dot_v * (1.0 - a2) + a2);
+    let ggx_l = n_dot_v * sqrt(n_dot_l * n_dot_l * (1.0 - a2) + a2);
+    return 0.5 / max(ggx_v + ggx_l, 1.0e-5);
 }
 
-fn fresnel_schlick(cos_theta: f32, f0: vec3<f32>) -> vec3<f32> {
+fn fresnel_schlick_f90(cos_theta: f32, f0: vec3<f32>, f90: f32) -> vec3<f32> {
     let m = clamp(1.0 - cos_theta, 0.0, 1.0);
     let m2 = m * m;
     let m5 = m2 * m2 * m;
-    return f0 + (vec3<f32>(1.0) - f0) * m5;
+    return clamp(f0 + (vec3<f32>(f90) - f0) * m5, vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
-fn fresnel_schlick_roughness(cos_theta: f32, f0: vec3<f32>, roughness: f32) -> vec3<f32> {
-    let max_gloss = max(vec3<f32>(1.0 - roughness), f0);
-    let m = clamp(1.0 - cos_theta, 0.0, 1.0);
-    let m2 = m * m;
-    let m5 = m2 * m2 * m;
-    return f0 + (max_gloss - f0) * m5;
+fn env_brdf_approx(roughness: f32, n_dot_v: f32) -> vec2<f32> {
+    let c0 = vec4<f32>(-1.0, -0.0275, -0.572, 0.022);
+    let c1 = vec4<f32>(1.0, 0.0425, 1.04, -0.04);
+    let r = roughness * c0 + c1;
+    let a004 = min(r.x * r.x, exp2(-9.28 * n_dot_v)) * r.x + r.y;
+    return clamp(vec2<f32>(-1.04, 1.04) * a004 + r.zw, vec2<f32>(0.0), vec2<f32>(1.0));
 }
 
 fn sample_cascade_pcf(
@@ -208,7 +279,12 @@ fn shade_pbr_rgb(in: VertexOut) -> vec3<f32> {
         let wire_lin = srgb_to_linear(wire_srgb);
         return select(wire_lin, wire_srgb, output_srgb);
     }
-    let base_color = srgb_to_linear(in.albedo.rgb);
+    let albedo_srgb = vec3<f32>(
+        sanitize_f32(in.albedo.r, 0.0, 1.0, 0.78),
+        sanitize_f32(in.albedo.g, 0.0, 1.0, 0.80),
+        sanitize_f32(in.albedo.b, 0.0, 1.0, 0.84)
+    );
+    let base_color = clamp(srgb_to_linear(albedo_srgb), vec3<f32>(0.0), vec3<f32>(1.0));
     if cam.fog_params.z > 0.5 {
         return select(base_color, linear_to_srgb(base_color), output_srgb);
     }
@@ -216,43 +292,62 @@ fn shade_pbr_rgb(in: VertexOut) -> vec3<f32> {
     let n = safe_normalize(in.world_normal, vec3<f32>(0.0, 1.0, 0.0));
     let v = safe_normalize(cam.camera_pos.xyz - in.world_pos, vec3<f32>(0.0, 0.0, 1.0));
     let l = safe_normalize(-cam.sun_dir.xyz, vec3<f32>(0.0, 1.0, 0.0));
-    let h_sum = v + l;
-    let h = safe_normalize(h_sum, n);
+    let h = safe_normalize(v + l, n);
 
-    let metallic = clamp(in.pbr_params.x, 0.0, 1.0);
-    let roughness = clamp(in.pbr_params.y, 0.05, 1.0);
+    let metallic = sanitize_f32(in.pbr_params.x, 0.0, 1.0, 0.0);
+    let roughness = sanitize_f32(in.pbr_params.y, 0.05, 1.0, 0.55);
+    let emissive = sanitize_f32(in.pbr_params.z, 0.0, 1.0e4, 0.0);
     let f0 = mix(vec3<f32>(0.04), base_color, metallic);
+    let f90 = clamp(max(f0.r, max(f0.g, f0.b)) * 50.0, 0.0, 1.0);
 
-    let n_dot_l = max(dot(n, l), 0.0);
-    let n_dot_v = max(dot(n, v), 0.001);
-    let n_dot_h = max(dot(n, h), 0.0);
+    let n_dot_l = clamp(dot(n, l), 0.0, 1.0);
+    let n_dot_v = clamp(dot(n, v), 1.0e-4, 1.0);
+    let n_dot_h = clamp(dot(n, h), 0.0, 1.0);
+    let h_dot_v = clamp(dot(h, v), 0.0, 1.0);
+
+    let dfg_v = env_brdf_approx(roughness, n_dot_v);
+    let e_ss_v = clamp(dfg_v.x + dfg_v.y, 0.05, 1.0);
+    // The split-sum albedo is approximate; do not let its compensation amplify energy.
+    let energy_comp = min(vec3<f32>(1.0) + f0 * (1.0 / e_ss_v - 1.0), vec3<f32>(1.0));
+
+    // Fdez-Aguera multi-scatter directional specular albedo (spec_ibl + kd_ibl <= 1.0)
+    let f_ss = f0 * dfg_v.x + vec3<f32>(f90 * dfg_v.y);
+    let e_ms = clamp(1.0 - (dfg_v.x + dfg_v.y), 0.0, 1.0);
+    let f_avg = f0 + (vec3<f32>(1.0) - f0) / 21.0;
+    let f_ms = (f_ss * f_avg) / max(vec3<f32>(1.0) - f_avg * e_ms, vec3<f32>(1.0e-4));
+    let spec_ibl = clamp(f_ss + f_ms * e_ms, vec3<f32>(0.0), vec3<f32>(1.0));
+    let kd_ibl = clamp(vec3<f32>(1.0) - spec_ibl, vec3<f32>(0.0), vec3<f32>(1.0)) * (1.0 - metallic);
 
     let ndf = distribution_ggx(n_dot_h, roughness);
-    let g = geometry_schlick_ggx(n_dot_v, roughness) * geometry_schlick_ggx(max(n_dot_l, 0.001), roughness);
-    let f = fresnel_schlick(max(dot(h, v), 0.0), f0);
+    let vis = v_smith_ggx_correlated(n_dot_v, max(n_dot_l, 1.0e-4), roughness);
+    let ks = fresnel_schlick_f90(h_dot_v, f0, f90);
+    let kd = clamp(vec3<f32>(1.0) - max(ks, spec_ibl), vec3<f32>(0.0), vec3<f32>(1.0)) * (1.0 - metallic);
+    let spec = (ndf * vis) * ks * energy_comp;
 
-    let spec = (ndf * g * f) / (4.0 * n_dot_v * max(n_dot_l, 0.001) + 0.001);
-    let kd = (vec3<f32>(1.0) - f) * (1.0 - metallic);
+    let sun_rgb = sanitize_non_neg_vec3(cam.sun_color.rgb, 1.0e4);
+    let sun_intensity = sanitize_f32(cam.sun_color.w, 0.0, 1.0e4, 1.0);
     let shadow = sample_shadow_pcf(in.world_pos, n, n_dot_l);
-    let direct = (kd * base_color / 3.14159265 + spec) * cam.sun_color.rgb * cam.sun_color.w * n_dot_l * shadow;
+    let direct = (kd * base_color / 3.14159265 + spec) * sun_rgb * sun_intensity * n_dot_l * shadow;
 
-    // Motivated cool studio sky fill from opposite quadrant for sculptural 3-face separation
-    let l_fill = normalize(vec3<f32>(-l.x, 0.42, -l.z));
-    let fill_diff = max(dot(n, l_fill), 0.0) * (1.0 - metallic) * base_color * cam.ambient_sky.rgb * 0.28;
+    // Motivated cool studio sky fill from opposite quadrant with energy-conserving Fresnel balance
+    let l_fill = safe_normalize(vec3<f32>(-l.x, 0.42, -l.z), vec3<f32>(0.0, 1.0, 0.0));
+    let h_fill = safe_normalize(v + l_fill, n);
+    let ks_fill = fresnel_schlick_f90(clamp(dot(h_fill, v), 0.0, 1.0), f0, f90);
+    let kd_fill = clamp(vec3<f32>(1.0) - max(ks_fill, spec_ibl), vec3<f32>(0.0), vec3<f32>(1.0)) * (1.0 - metallic);
+    let fill_diff = max(dot(n, l_fill), 0.0) * kd_fill * base_color * cam.ambient_sky.rgb * 0.28;
 
-    // Analytic UE5-style studio skylight specular IBL so metallic and satin props reflect sky & horizon
+    // Analytic studio skylight specular IBL with roughness-filtered lobe blending toward hemisphere irradiance
     let r_vec = reflect(-v, n);
     let sky_band = smoothstep(-0.15, 0.65, r_vec.y);
     let ry = r_vec.y * 3.8;
     let hor_glow = exp(-(ry * ry));
-    let env_col = mix(cam.ambient_ground.rgb * 0.45, cam.ambient_sky.rgb * 0.88, sky_band)
+    let env_col_sharp = mix(cam.ambient_ground.rgb * 0.45, cam.ambient_sky.rgb * 0.88, sky_band)
         + cam.ambient_sky.rgb * hor_glow * 0.42;
-    let f_ibl = fresnel_schlick_roughness(n_dot_v, f0, roughness);
-    let env_spec = env_col * f_ibl * (1.0 - roughness * 0.62);
-
     let hemi = mix(cam.ambient_ground.rgb, cam.ambient_sky.rgb, n.y * 0.5 + 0.5);
-    let kd_ibl = (vec3<f32>(1.0) - f_ibl) * (1.0 - metallic);
-    var color = direct + fill_diff + kd_ibl * hemi * base_color * 0.34 + env_spec + base_color * in.pbr_params.z;
+    let env_col = mix(env_col_sharp, hemi * 0.72, roughness * roughness * 0.75);
+    let env_spec = env_col * spec_ibl;
+
+    var color = direct + fill_diff + kd_ibl * hemi * base_color * 0.34 + env_spec + base_color * emissive;
 
     if in.pbr_params.w > 0.5 {
         let rim = pow(clamp(1.0 - n_dot_v, 0.0001, 1.0), 2.2);
@@ -261,9 +356,9 @@ fn shade_pbr_rgb(in: VertexOut) -> vec3<f32> {
 
     let dist = length(cam.camera_pos.xyz - in.world_pos);
     let fog_factor = clamp(1.0 - exp(-max(0.0, dist - cam.fog_params.y) * cam.fog_params.x), 0.0, 1.0);
-    color = mix(color, cam.fog_color.rgb, fog_factor);
+    color = mix(sanitize_non_neg_vec3(color, 1.0e6), cam.fog_color.rgb, fog_factor);
 
-    let mapped = aces_tonemap(color);
+    let mapped = apply_tonemap(color);
     return select(mapped, linear_to_srgb(mapped), output_srgb);
 }
 
@@ -276,5 +371,5 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
 @fragment
 fn fs_main_transparent(in: VertexOut) -> @location(0) vec4<f32> {
     let out_rgb = shade_pbr_rgb(in);
-    return vec4<f32>(out_rgb, clamp(in.albedo.a, 0.0, 1.0));
+    return vec4<f32>(out_rgb, sanitize_f32(in.albedo.a, 0.0, 1.0, 1.0));
 }

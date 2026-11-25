@@ -5,7 +5,8 @@ struct SkyUniform {
     ground_color: vec4<f32>,
     sun_dir: vec4<f32>,
     sun_color: vec4<f32>,
-    sky_params: vec4<f32>, // x = output_srgb_flag, y = horizon_glow_strength, z = horizon_softness, w = sun_disc_strength
+    sky_params: vec4<f32>,     // x = output_srgb_flag, y = horizon_glow_strength, z = horizon_softness, w = sun_disc_strength
+    tonemap_params: vec4<f32>, // x = mode (0.0 = AgX, 1.0 = ACES Filmic), y = exposure, zw = reserved
 };
 
 @group(0) @binding(0)
@@ -16,6 +17,22 @@ struct SkyOut {
     @location(0) ndc: vec2<f32>,
 };
 
+fn is_finite_f32(x: f32) -> bool {
+    return x >= -1.0e20 && x <= 1.0e20;
+}
+
+fn sanitize_f32(x: f32, lo: f32, hi: f32, fallback: f32) -> f32 {
+    return select(fallback, clamp(x, lo, hi), is_finite_f32(x));
+}
+
+fn sanitize_non_neg_vec3(v: vec3<f32>, max_val: f32) -> vec3<f32> {
+    return vec3<f32>(
+        sanitize_f32(v.x, 0.0, max_val, 0.0),
+        sanitize_f32(v.y, 0.0, max_val, 0.0),
+        sanitize_f32(v.z, 0.0, max_val, 0.0)
+    );
+}
+
 fn linear_to_srgb(linear: vec3<f32>) -> vec3<f32> {
     let c = clamp(linear, vec3<f32>(0.0), vec3<f32>(1.0));
     let lo = c * 12.92;
@@ -25,12 +42,64 @@ fn linear_to_srgb(linear: vec3<f32>) -> vec3<f32> {
 }
 
 fn aces_tonemap(x: vec3<f32>) -> vec3<f32> {
-    let c = max(x, vec3<f32>(0.0));
+    let c = sanitize_non_neg_vec3(x, 1.0e6);
     return clamp(
         (c * (2.51 * c + 0.03)) / (c * (2.43 * c + 0.59) + 0.14),
         vec3<f32>(0.0),
         vec3<f32>(1.0)
     );
+}
+
+fn agx_default_contrast_approx(x: vec3<f32>) -> vec3<f32> {
+    let x2 = x * x;
+    let x4 = x2 * x2;
+    return clamp(
+        15.5 * x4 * x2
+            - 40.14 * x4 * x
+            + 31.96 * x4
+            - 6.868 * x2 * x
+            + 0.4298 * x2
+            + 0.1191 * x
+            - 0.00232,
+        vec3<f32>(0.0),
+        vec3<f32>(1.0)
+    );
+}
+
+fn agx_tonemap(x: vec3<f32>) -> vec3<f32> {
+    let safe = sanitize_non_neg_vec3(x, 1.0e6);
+    if all(safe == vec3<f32>(0.0)) {
+        return vec3<f32>(0.0);
+    }
+
+    let agx_mat = mat3x3<f32>(
+        vec3<f32>(0.84247906, 0.04232824, 0.04237565),
+        vec3<f32>(0.07843360, 0.87846864, 0.07843360),
+        vec3<f32>(0.07922375, 0.07916613, 0.87914297)
+    );
+    let agx_mat_inv = mat3x3<f32>(
+        vec3<f32>(1.1968790, -0.05289685, -0.05297164),
+        vec3<f32>(-0.09802088, 1.1519031, -0.09804345),
+        vec3<f32>(-0.09902974, -0.09896118, 1.1510737)
+    );
+
+    let min_ev = -12.473931;
+    let max_ev = 4.0260687;
+    var val = agx_mat * safe;
+    val = clamp(log2(max(val, vec3<f32>(1.0e-10))), vec3<f32>(min_ev), vec3<f32>(max_ev));
+    val = clamp((val - min_ev) / (max_ev - min_ev), vec3<f32>(0.0), vec3<f32>(1.0));
+    val = agx_default_contrast_approx(val);
+    val = max(agx_mat_inv * val, vec3<f32>(0.0));
+    return clamp(pow(val, vec3<f32>(2.2)), vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+fn apply_tonemap(x: vec3<f32>) -> vec3<f32> {
+    let exposure = sanitize_f32(sky.tonemap_params.y, 0.0, 64.0, 1.0);
+    let exposed = sanitize_non_neg_vec3(x, 1.0e6) * exposure;
+    if sky.tonemap_params.x > 0.5 {
+        return aces_tonemap(exposed);
+    }
+    return agx_tonemap(exposed);
 }
 
 @vertex
@@ -98,7 +167,7 @@ fn fs_main(in: SkyOut) -> @location(0) vec4<f32> {
         col += sky.sun_color.rgb * (mie_halo + sun_disc) * horizon_occlusion * max(sky.sky_params.w, 0.0);
     }
 
-    let mapped = aces_tonemap(max(col, vec3<f32>(0.0)));
+    let mapped = apply_tonemap(col);
     let out_rgb = select(mapped, linear_to_srgb(mapped), sky.sky_params.x > 0.5);
     return vec4<f32>(out_rgb, 1.0);
 }

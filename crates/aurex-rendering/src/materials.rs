@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 use crate::geometry::GpuVertex;
+use crate::pbr::sanitize_scalar;
 use aurex_core::AssetId;
 use glam::Vec3;
 use serde::{Deserialize, Serialize};
@@ -119,21 +120,36 @@ impl MaterialGraph {
         let mut visited = HashSet::new();
         let defaults = MaterialParams::default();
 
-        let albedo = self
+        let raw_albedo = self
             .eval_input_rgba(output_node.id, &["albedo", "base_color"], &mut visited)
             .unwrap_or(output_node.color);
-        let metallic = self
-            .eval_input_scalar(output_node.id, &["metallic"], &mut visited)
-            .unwrap_or(defaults.metallic)
-            .clamp(0.0, 1.0);
-        let roughness = self
-            .eval_input_scalar(output_node.id, &["roughness"], &mut visited)
-            .unwrap_or(defaults.roughness)
-            .clamp(0.05, 1.0);
-        let emissive = self
-            .eval_input_scalar(output_node.id, &["emissive"], &mut visited)
-            .unwrap_or(output_node.scalar.max(0.0))
-            .max(0.0);
+        let albedo = [
+            sanitize_scalar(raw_albedo[0], 0.0, 1.0, defaults.albedo[0]),
+            sanitize_scalar(raw_albedo[1], 0.0, 1.0, defaults.albedo[1]),
+            sanitize_scalar(raw_albedo[2], 0.0, 1.0, defaults.albedo[2]),
+            sanitize_scalar(raw_albedo[3], 0.0, 1.0, defaults.albedo[3]),
+        ];
+        let metallic = sanitize_scalar(
+            self.eval_input_scalar(output_node.id, &["metallic"], &mut visited)
+                .unwrap_or(defaults.metallic),
+            0.0,
+            1.0,
+            defaults.metallic,
+        );
+        let roughness = sanitize_scalar(
+            self.eval_input_scalar(output_node.id, &["roughness"], &mut visited)
+                .unwrap_or(defaults.roughness),
+            0.05,
+            1.0,
+            defaults.roughness,
+        );
+        let emissive = sanitize_scalar(
+            self.eval_input_scalar(output_node.id, &["emissive"], &mut visited)
+                .unwrap_or(output_node.scalar),
+            0.0,
+            1.0e4,
+            0.0,
+        );
 
         MaterialParams {
             albedo,
