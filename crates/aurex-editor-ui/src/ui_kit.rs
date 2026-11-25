@@ -390,9 +390,9 @@ fn styled_action_button(
             } else if resp.hovered() {
                 pal.accent_hover
             } else {
-                pal.accent
+                pal.primary_fill
             };
-            (bg, bg, pal.on_accent)
+            (bg, pal.accent, pal.on_accent)
         }
         ButtonVariant::Secondary => {
             let bg = if resp.is_pointer_button_down_on() {
@@ -436,17 +436,27 @@ fn styled_action_button(
         ButtonVariant::Primary => {
             paint_drop_shadow(p, rect, radius::MD, 1.6);
             p.rect_filled(rect, radius::MD, fill);
-            let top_col = lerp_color(fill, Color32::WHITE, 0.14);
-            let bot_col = lerp_color(fill, Color32::BLACK, 0.18);
-            paint_vertical_gradient(p, rect.shrink(1.0), top_col, bot_col);
-            paint_top_bevel(p, rect, 4.0, 72);
+            let top_col = lerp_color(fill, Color32::WHITE, 0.05);
+            let bot_col = lerp_color(fill, Color32::BLACK, 0.16);
+            p.add(rounded_gradient_shape(
+                rect.shrink(1.0),
+                5.0,
+                top_col,
+                bot_col,
+            ));
+            paint_top_bevel(p, rect, 4.0, 56);
         }
         ButtonVariant::Secondary => {
             paint_drop_shadow(p, rect, radius::MD, 1.2);
             p.rect_filled(rect, radius::MD, fill);
             let top_col = lerp_color(fill, Color32::WHITE, 0.06);
             let bot_col = lerp_color(fill, Color32::BLACK, 0.16);
-            paint_vertical_gradient(p, rect.shrink(1.0), top_col, bot_col);
+            p.add(rounded_gradient_shape(
+                rect.shrink(1.0),
+                5.0,
+                top_col,
+                bot_col,
+            ));
             paint_top_bevel(p, rect, 4.0, 26);
         }
         ButtonVariant::Ghost | ButtonVariant::Danger => {

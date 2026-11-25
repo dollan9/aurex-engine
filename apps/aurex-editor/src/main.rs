@@ -7,16 +7,125 @@
 use aurex_core::EngineResult;
 use aurex_editor_ui::{AurexEditorApp, NewGameStep, ProjectManagerSection, WorkspaceKind};
 use aurex_project::ProjectManager;
-use aurex_rendering::AurexGpuRenderer;
+use aurex_rendering::{AurexGpuRenderer, GizmoMode, RenderStats};
 use clap::Parser;
 use egui_wgpu::ScreenDescriptor;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tracing_subscriber::EnvFilter;
 use winit::application::ApplicationHandler;
 use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::window::{Window, WindowId};
+
+/// Gentle idle wakeup cadence used strictly for non-blocking IPC polling when no repaint is due.
+const IDLE_IPC_POLL_INTERVAL: Duration = Duration::from_millis(50);
+/// Upper bound beyond which an `egui` `repaint_delay` is treated as "no scheduled repaint".
+const MAX_SCHEDULED_REPAINT_DELAY: Duration = Duration::from_secs(3600);
+const MIN_VIEWPORT_DIMENSION: u32 = 64;
+const MAX_VIEWPORT_DIMENSION: u32 = 4096;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FrameSchedule {
+    control_flow: ControlFlow,
+    request_immediate_redraw: bool,
+    next_repaint_at: Option<Instant>,
+}
+
+/// Computes physical pixel dimensions for the 3D viewport render target using HiDPI scale.
+#[must_use]
+fn compute_physical_viewport_size(logical_size: [u32; 2], scale_factor: f64) -> [u32; 2] {
+    let scale = if scale_factor.is_finite() && scale_factor > 0.0 {
+        scale_factor.clamp(0.5, 4.0)
+    } else {
+        1.0
+    };
+    let w = ((f64::from(logical_size[0].max(MIN_VIEWPORT_DIMENSION)) * scale).round() as u32)
+        .clamp(MIN_VIEWPORT_DIMENSION, MAX_VIEWPORT_DIMENSION);
+    let h = ((f64::from(logical_size[1].max(MIN_VIEWPORT_DIMENSION)) * scale).round() as u32)
+        .clamp(MIN_VIEWPORT_DIMENSION, MAX_VIEWPORT_DIMENSION);
+    [w, h]
+}
+
+/// Returns `true` only when the 3D viewport can be visible (skipped when Project Manager covers the screen).
+#[must_use]
+const fn should_render_3d_viewport(show_project_manager: bool) -> bool {
+    !show_project_manager
+}
+
+/// Maps `GizmoMode` to its renderer identifier without per-frame `String` allocation.
+#[must_use]
+const fn gizmo_mode_str(mode: GizmoMode) -> &'static str {
+    match mode {
+        GizmoMode::Move => "Move",
+        GizmoMode::Rotate => "Rotate",
+        GizmoMode::Scale => "Scale",
+    }
+}
+
+/// Computes the next `winit` `ControlFlow` and repaint deadline honoring `egui` `repaint_delay`,
+/// continuous PIE/simulation cadence, and low-CPU idle IPC polling.
+#[must_use]
+fn compute_frame_schedule(
+    now: Instant,
+    repaint_delay: Duration,
+    continuous_active: bool,
+    ipc_active: bool,
+    target_fps: u32,
+) -> FrameSchedule {
+    let mut desired_repaint_delay = if repaint_delay < MAX_SCHEDULED_REPAINT_DELAY {
+        Some(repaint_delay)
+    } else {
+        None
+    };
+
+    if continuous_active {
+        let fps = f64::from(target_fps.clamp(30, 360));
+        let frame_interval = Duration::from_secs_f64(1.0 / fps);
+        desired_repaint_delay = Some(match desired_repaint_delay {
+            Some(existing) => existing.min(frame_interval),
+            None => frame_interval,
+        });
+    }
+
+    if let Some(delay) = desired_repaint_delay {
+        if delay.is_zero() {
+            return FrameSchedule {
+                control_flow: ControlFlow::WaitUntil(now),
+                request_immediate_redraw: true,
+                next_repaint_at: None,
+            };
+        }
+        let repaint_at = now.checked_add(delay).unwrap_or(now);
+        let wake_at = if ipc_active {
+            let ipc_at = now.checked_add(IDLE_IPC_POLL_INTERVAL).unwrap_or(now);
+            repaint_at.min(ipc_at)
+        } else {
+            repaint_at
+        };
+        return FrameSchedule {
+            control_flow: ControlFlow::WaitUntil(wake_at),
+            request_immediate_redraw: false,
+            next_repaint_at: Some(repaint_at),
+        };
+    }
+
+    if ipc_active {
+        let ipc_at = now.checked_add(IDLE_IPC_POLL_INTERVAL).unwrap_or(now);
+        FrameSchedule {
+            control_flow: ControlFlow::WaitUntil(ipc_at),
+            request_immediate_redraw: false,
+            next_repaint_at: None,
+        }
+    } else {
+        FrameSchedule {
+            control_flow: ControlFlow::Wait,
+            request_immediate_redraw: false,
+            next_repaint_at: None,
+        }
+    }
+}
 
 #[derive(Debug, Parser)]
 #[command(
@@ -133,37 +242,45 @@ fn render_headless_editor_screenshot(args: &EditorArgs, out_path: &Path) -> Engi
         }
     }
 
-    // Create 2x supersampled offscreen 3D viewport texture matching the exact dock viewport aspect.
-    let vp_w = (app.viewport_size_px[0].max(480) * 2).min(2560);
-    let vp_h = (app.viewport_size_px[1].max(270) * 2).min(1440);
-    let vp_tex = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("aurex_headless_vp"),
-        size: wgpu::Extent3d {
-            width: vp_w,
-            height: vp_h,
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-        view_formats: &[],
-    });
-    let vp_view = vp_tex.create_view(&wgpu::TextureViewDescriptor::default());
-    let _stats = gpu_3d.render_world_to_target(
-        &app.session.context.ecs_world,
-        Some(&app.session.context.asset_db),
-        &app.state.viewport_camera,
-        app.state.render_mode,
-        &app.session.context.selected_entities,
-        Some(&format!("{:?}", app.state.gizmo_mode)),
-        &vp_view,
-        vp_w,
-        vp_h,
-    )?;
-    let vp_id = egui_renderer.register_native_texture(&device, &vp_view, wgpu::FilterMode::Linear);
-    app.viewport_texture = Some(vp_id);
+    // Create 2x supersampled offscreen 3D viewport texture only when Project Manager is not covering the screen.
+    let _vp_keepalive = if should_render_3d_viewport(app.state.show_project_manager) {
+        let vp_w = (app.viewport_size_px[0].max(480) * 2).min(2560);
+        let vp_h = (app.viewport_size_px[1].max(270) * 2).min(1440);
+        let vp_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("aurex_headless_vp"),
+            size: wgpu::Extent3d {
+                width: vp_w,
+                height: vp_h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let vp_view = vp_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let gizmo_opt = (!app.state.select_tool_active && app.state.viewport_show_gizmos)
+            .then_some(gizmo_mode_str(app.state.gizmo_mode));
+        let _stats = gpu_3d.render_world_to_target(
+            &app.session.context.ecs_world,
+            Some(&app.session.context.asset_db),
+            &app.state.viewport_camera,
+            app.state.render_mode,
+            &app.session.context.selected_entities,
+            gizmo_opt,
+            &vp_view,
+            vp_w,
+            vp_h,
+        )?;
+        let vp_id =
+            egui_renderer.register_native_texture(&device, &vp_view, wgpu::FilterMode::Linear);
+        app.viewport_texture = Some(vp_id);
+        Some((vp_tex, vp_view))
+    } else {
+        None
+    };
 
     let mut raw_input = egui::RawInput {
         screen_rect: Some(screen_rect),
@@ -309,6 +426,7 @@ struct LiveEditorWindowState {
 struct LiveEditorRunner {
     app: AurexEditorApp,
     windowed: Option<LiveEditorWindowState>,
+    next_repaint_at: Option<Instant>,
 }
 
 impl ApplicationHandler for LiveEditorRunner {
@@ -396,7 +514,8 @@ impl ApplicationHandler for LiveEditorRunner {
             return;
         };
 
-        let vp_size = [960, 540];
+        let vp_size =
+            compute_physical_viewport_size(self.app.viewport_size_px, window.scale_factor());
         let (vp_texture, vp_view) = create_vp_target(&device, vp_size[0], vp_size[1]);
         let tex_id =
             egui_renderer.register_native_texture(&device, &vp_view, wgpu::FilterMode::Linear);
@@ -440,36 +559,72 @@ impl ApplicationHandler for LiveEditorRunner {
                 }
             }
             WindowEvent::RedrawRequested => {
-                let desired = self.app.viewport_size_px;
-                if desired != win_state.vp_size && desired[0] >= 64 && desired[1] >= 64 {
-                    let (t, v) = create_vp_target(&win_state.device, desired[0], desired[1]);
-                    win_state.vp_texture = t;
-                    win_state.vp_view = v;
-                    win_state.vp_size = desired;
-                    let tid = win_state.egui_renderer.register_native_texture(
-                        &win_state.device,
-                        &win_state.vp_view,
-                        wgpu::FilterMode::Linear,
-                    );
-                    self.app.viewport_texture = Some(tid);
-                }
+                let frame_start = Instant::now();
+                let mut render_ms = 0.0f32;
+                let mut render_stats: Option<RenderStats> = None;
 
-                let _ = win_state.gpu_3d.render_world_to_target(
-                    &self.app.session.context.ecs_world,
-                    Some(&self.app.session.context.asset_db),
-                    &self.app.state.viewport_camera,
-                    self.app.state.render_mode,
-                    &self.app.session.context.selected_entities,
-                    Some(&format!("{:?}", self.app.state.gizmo_mode)),
-                    &win_state.vp_view,
-                    win_state.vp_size[0],
-                    win_state.vp_size[1],
-                );
+                if should_render_3d_viewport(self.app.state.show_project_manager) {
+                    if self.app.viewport_size_px[0] >= MIN_VIEWPORT_DIMENSION
+                        && self.app.viewport_size_px[1] >= MIN_VIEWPORT_DIMENSION
+                    {
+                        let desired = compute_physical_viewport_size(
+                            self.app.viewport_size_px,
+                            win_state.window.scale_factor(),
+                        );
+                        if desired != win_state.vp_size {
+                            let (t, v) =
+                                create_vp_target(&win_state.device, desired[0], desired[1]);
+                            win_state.vp_texture = t;
+                            win_state.vp_view = v;
+                            win_state.vp_size = desired;
+                            if let Some(existing_tid) = self.app.viewport_texture {
+                                win_state
+                                    .egui_renderer
+                                    .update_egui_texture_from_wgpu_texture(
+                                        &win_state.device,
+                                        &win_state.vp_view,
+                                        wgpu::FilterMode::Linear,
+                                        existing_tid,
+                                    );
+                            } else {
+                                let tid = win_state.egui_renderer.register_native_texture(
+                                    &win_state.device,
+                                    &win_state.vp_view,
+                                    wgpu::FilterMode::Linear,
+                                );
+                                self.app.viewport_texture = Some(tid);
+                            }
+                        }
+                    }
+
+                    let gizmo_opt = (!self.app.state.select_tool_active
+                        && self.app.state.viewport_show_gizmos)
+                        .then_some(gizmo_mode_str(self.app.state.gizmo_mode));
+                    let render_start = Instant::now();
+                    if let Ok(stats) = win_state.gpu_3d.render_world_to_target(
+                        &self.app.session.context.ecs_world,
+                        Some(&self.app.session.context.asset_db),
+                        &self.app.state.viewport_camera,
+                        self.app.state.render_mode,
+                        &self.app.session.context.selected_entities,
+                        gizmo_opt,
+                        &win_state.vp_view,
+                        win_state.vp_size[0],
+                        win_state.vp_size[1],
+                    ) {
+                        render_stats = Some(stats);
+                    }
+                    render_ms = render_start.elapsed().as_secs_f32() * 1000.0;
+                }
 
                 let raw_input = win_state.egui_winit.take_egui_input(&win_state.window);
                 let mut full_output = win_state.egui_ctx.run_ui(raw_input, |ui| {
                     self.app.render_ui(ui);
                 });
+                let repaint_delay = full_output
+                    .viewport_output
+                    .get(&egui::ViewportId::ROOT)
+                    .map_or(Duration::MAX, |v| v.repaint_delay);
                 win_state.egui_winit.handle_platform_output(
                     &win_state.window,
                     std::mem::take(&mut full_output.platform_output),
@@ -553,11 +708,67 @@ impl ApplicationHandler for LiveEditorRunner {
                     win_state.egui_renderer.free_texture(id);
                 }
                 full_output.textures_delta.clear();
+
+                let frame_ms = frame_start.elapsed().as_secs_f32() * 1000.0;
+                self.app
+                    .record_frame_timing(frame_ms, render_ms, render_stats.as_ref());
+
                 if self.app.exit_requested {
                     event_loop.exit();
+                    return;
+                }
+
+                let schedule = compute_frame_schedule(
+                    Instant::now(),
+                    repaint_delay,
+                    self.app.needs_continuous_redraw(),
+                    self.app.ipc_server.is_some(),
+                    self.app.state.settings.budgets.target_fps,
+                );
+                self.next_repaint_at = schedule.next_repaint_at;
+                event_loop.set_control_flow(schedule.control_flow);
+                if schedule.request_immediate_redraw {
+                    win_state.window.request_redraw();
                 }
             }
             _ => {}
+        }
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        let Some(win_state) = &self.windowed else {
+            return;
+        };
+
+        let handled_ipc = self.app.poll_ipc_counted();
+        let now = Instant::now();
+        let mut need_redraw = handled_ipc > 0;
+
+        if let Some(deadline) = self.next_repaint_at
+            && now >= deadline
+        {
+            self.next_repaint_at = None;
+            need_redraw = true;
+        }
+
+        if need_redraw {
+            win_state.window.request_redraw();
+            return;
+        }
+
+        let wake_at = match (self.next_repaint_at, self.app.ipc_server.is_some()) {
+            (Some(repaint_at), true) => {
+                let ipc_at = now.checked_add(IDLE_IPC_POLL_INTERVAL).unwrap_or(now);
+                Some(repaint_at.min(ipc_at))
+            }
+            (Some(repaint_at), false) => Some(repaint_at),
+            (None, true) => Some(now.checked_add(IDLE_IPC_POLL_INTERVAL).unwrap_or(now)),
+            (None, false) => None,
+        };
+        if let Some(deadline) = wake_at {
+            event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
+        } else {
+            event_loop.set_control_flow(ControlFlow::Wait);
         }
     }
 }
@@ -628,6 +839,7 @@ fn run() -> EngineResult<()> {
     let mut runner = LiveEditorRunner {
         app,
         windowed: None,
+        next_repaint_at: None,
     };
     event_loop.run_app(&mut runner).map_err(|e| {
         aurex_core::EngineError::new(aurex_core::ErrorCode::InternalError, e.to_string())
@@ -642,5 +854,87 @@ fn main() {
     if let Err(err) = run() {
         eprintln!("dorex-editor error: {err}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn physical_viewport_size_scales_with_hidpi_and_clamps() {
+        assert_eq!(compute_physical_viewport_size([960, 540], 1.0), [960, 540]);
+        assert_eq!(compute_physical_viewport_size([960, 540], 1.5), [1440, 810]);
+        assert_eq!(
+            compute_physical_viewport_size([960, 540], 2.0),
+            [1920, 1080]
+        );
+        assert_eq!(compute_physical_viewport_size([10, 10], 1.0), [64, 64]);
+        assert_eq!(
+            compute_physical_viewport_size([3000, 3000], 2.0),
+            [4096, 4096]
+        );
+        assert_eq!(
+            compute_physical_viewport_size([800, 600], f64::NAN),
+            [800, 600]
+        );
+    }
+
+    #[test]
+    fn viewport_3d_skipped_when_project_manager_covers_screen() {
+        assert!(!should_render_3d_viewport(true));
+        assert!(should_render_3d_viewport(false));
+    }
+
+    #[test]
+    fn frame_schedule_honors_repaint_delay_pie_and_idle_ipc() {
+        let now = Instant::now();
+
+        // Immediate egui animation frame
+        let immediate = compute_frame_schedule(now, Duration::ZERO, false, true, 60);
+        assert!(immediate.request_immediate_redraw);
+        assert_eq!(immediate.next_repaint_at, None);
+
+        // Finite egui repaint_delay shorter than IPC interval
+        let anim = compute_frame_schedule(now, Duration::from_millis(20), false, true, 60);
+        assert!(!anim.request_immediate_redraw);
+        assert_eq!(anim.next_repaint_at, Some(now + Duration::from_millis(20)));
+        assert_eq!(
+            anim.control_flow,
+            ControlFlow::WaitUntil(now + Duration::from_millis(20))
+        );
+
+        // Continuous PIE / unpaused simulation wakes at target FPS cadence without mouse movement
+        let pie = compute_frame_schedule(now, Duration::MAX, true, true, 60);
+        assert!(!pie.request_immediate_redraw);
+        assert!(pie.next_repaint_at.is_some());
+        if let ControlFlow::WaitUntil(wake) = pie.control_flow {
+            let delta = wake.saturating_duration_since(now);
+            assert!(delta >= Duration::from_millis(15) && delta <= Duration::from_millis(18));
+        } else {
+            assert!(matches!(pie.control_flow, ControlFlow::WaitUntil(_)));
+        }
+
+        // Idle with IPC active wakes gently via WaitUntil without scheduling an unnecessary UI repaint
+        let idle_ipc = compute_frame_schedule(now, Duration::MAX, false, true, 60);
+        assert!(!idle_ipc.request_immediate_redraw);
+        assert_eq!(idle_ipc.next_repaint_at, None);
+        assert_eq!(
+            idle_ipc.control_flow,
+            ControlFlow::WaitUntil(now + IDLE_IPC_POLL_INTERVAL)
+        );
+
+        // Idle with IPC disabled parks cleanly in ControlFlow::Wait
+        let idle_no_ipc = compute_frame_schedule(now, Duration::MAX, false, false, 60);
+        assert!(!idle_no_ipc.request_immediate_redraw);
+        assert_eq!(idle_no_ipc.next_repaint_at, None);
+        assert_eq!(idle_no_ipc.control_flow, ControlFlow::Wait);
+    }
+
+    #[test]
+    fn gizmo_mode_str_is_static_and_complete() {
+        assert_eq!(gizmo_mode_str(GizmoMode::Move), "Move");
+        assert_eq!(gizmo_mode_str(GizmoMode::Rotate), "Rotate");
+        assert_eq!(gizmo_mode_str(GizmoMode::Scale), "Scale");
     }
 }

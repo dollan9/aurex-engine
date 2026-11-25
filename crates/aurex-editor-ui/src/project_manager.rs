@@ -536,12 +536,9 @@ pub fn render_project_manager(
     exit_requested: &mut bool,
 ) {
     let pal = state.palette();
-    let recent_count = session
-        .context
-        .project_manager
-        .load_registry()
-        .map(|r| r.recent.len())
-        .unwrap_or(0);
+    let recent_count = state
+        .cached_project_entries(&session.context.project_manager)
+        .len();
 
     // Left Navigation Rail (`#141519`, 236px)
     egui::Panel::left("pm_sidebar")
@@ -1565,6 +1562,7 @@ fn create_and_open_project(session: &mut EngineSession, state: &mut EditorUiStat
     };
     match session.context.project_manager.create_project(req) {
         Ok((root, manifest)) => {
+            state.invalidate_project_registry_cache();
             if let Err(err) = session.context.open_project_at(&root) {
                 state.status_banner = format!("Created but open failed: {err}");
             } else {
@@ -1590,12 +1588,9 @@ fn create_and_open_project(session: &mut EngineSession, state: &mut EditorUiStat
 #[allow(clippy::too_many_lines)]
 fn render_projects_view(ui: &mut Ui, session: &mut EngineSession, state: &mut EditorUiState) {
     let pal = state.palette();
-    let mut entries = session
-        .context
-        .project_manager
-        .load_registry()
-        .map(|r| r.recent)
-        .unwrap_or_default();
+    let mut entries = state
+        .cached_project_entries(&session.context.project_manager)
+        .to_vec();
 
     // Clean Filter & Sort Control Bar
     ui.horizontal(|ui| {
@@ -1637,6 +1632,9 @@ fn render_projects_view(ui: &mut Ui, session: &mut EngineSession, state: &mut Ed
             });
 
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if icon_button(ui, &pal, Icon::RefreshCw, false, "Refresh Project Registry").clicked() {
+                state.invalidate_project_registry_cache();
+            }
             if icon_button(
                 ui,
                 &pal,
@@ -1920,6 +1918,9 @@ fn render_projects_view(ui: &mut Ui, session: &mut EngineSession, state: &mut Ed
                                                                 transaction_id: None,
                                                             });
                                                         state.delete_confirm_path = None;
+                                                        if resp.ok {
+                                                            state.invalidate_project_registry_cache();
+                                                        }
                                                         state.status_banner = if resp.ok {
                                                             format!("Deleted '{}'", entry.name)
                                                         } else {
@@ -2019,6 +2020,7 @@ fn open_project_entry(
 ) {
     match session.context.open_project_at(path) {
         Ok(()) => {
+            state.invalidate_project_registry_cache();
             state.show_project_manager = false;
             state.status_banner = format!("Opened {name}");
         }
@@ -2106,6 +2108,9 @@ fn render_duplicate_project(ui: &mut Ui, session: &mut EngineSession, state: &mu
                 agent_id: None,
                 transaction_id: None,
             });
+            if resp.ok {
+                state.invalidate_project_registry_cache();
+            }
             state.status_banner = if resp.ok {
                 "Project duplicated cleanly.".to_string()
             } else {
@@ -2137,6 +2142,9 @@ fn render_rename_project(ui: &mut Ui, session: &mut EngineSession, state: &mut E
                 agent_id: None,
                 transaction_id: None,
             });
+            if resp.ok {
+                state.invalidate_project_registry_cache();
+            }
             state.status_banner = if resp.ok {
                 "Project renamed.".to_string()
             } else {
