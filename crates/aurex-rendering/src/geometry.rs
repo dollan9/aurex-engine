@@ -64,6 +64,9 @@ pub enum PrimitiveKind {
 }
 
 impl PrimitiveKind {
+    /// Total number of built-in primitive variants.
+    pub const COUNT: usize = 6;
+
     /// Parse a primitive shape name from component metadata (e.g. `"cube"`, `"sphere"`).
     #[must_use]
     pub fn from_name(name: &str) -> Option<Self> {
@@ -75,6 +78,33 @@ impl PrimitiveKind {
             "plane" => Some(Self::Plane),
             "cone" => Some(Self::Cone),
             _ => None,
+        }
+    }
+
+    /// Parse a canonical primitive cache key (e.g. `"primitive:cube"`).
+    #[must_use]
+    pub fn from_cache_key(key: &str) -> Option<Self> {
+        match key {
+            "primitive:cube" => Some(Self::Cube),
+            "primitive:sphere" => Some(Self::Sphere),
+            "primitive:capsule" => Some(Self::Capsule),
+            "primitive:cylinder" => Some(Self::Cylinder),
+            "primitive:plane" => Some(Self::Plane),
+            "primitive:cone" => Some(Self::Cone),
+            _ => None,
+        }
+    }
+
+    /// Dense array index in `0..Self::COUNT`.
+    #[must_use]
+    pub const fn index(self) -> usize {
+        match self {
+            Self::Cube => 0,
+            Self::Sphere => 1,
+            Self::Capsule => 2,
+            Self::Cylinder => 3,
+            Self::Plane => 4,
+            Self::Cone => 5,
         }
     }
 

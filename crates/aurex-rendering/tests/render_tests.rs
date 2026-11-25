@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-use aurex_core::EngineResult;
+use aurex_core::{AssetId, EngineResult};
 use aurex_ecs::{AurexWorld, PropertyValue, Transform3D};
 use aurex_rendering::{
     AurexGpuRenderer, CameraMode, CameraProjection, Frustum, GizmoMode, MaterialConnection,
@@ -1001,6 +1001,255 @@ fn headless_gpu_normal_matrix_non_uniform_mirrored_and_degenerate_scales() -> En
     assert_eq!(rgba_edge.len(), (width as usize) * (height as usize) * 4);
     assert!(edge_stats.draw_calls >= 1);
     assert!(rgba_edge.as_chunks::<4>().0.iter().all(|px| px[3] == 255));
+
+    Ok(())
+}
+
+fn shifted_mesh(mut mesh: aurex_assets::MeshData, dx: f32) -> aurex_assets::MeshData {
+    for p in &mut mesh.positions {
+        p[0] += dx;
+    }
+    mesh.bounding_min[0] += dx;
+    mesh.bounding_max[0] += dx;
+    mesh
+}
+
+#[test]
+fn gpu_mesh_deduplication_typed_handles_and_lru_eviction() -> EngineResult<()> {
+    let mut renderer = AurexGpuRenderer::new_headless()?;
+
+    // 1. Primitive keys map to stable typed MeshHandle without duplicate uploads
+    let cube_h_a = renderer
+        .ensure_primitive_mesh(PrimitiveKind::Cube, usize::MAX)
+        .ok_or_else(|| aurex_core::EngineError::invalid_input("failed to upload cube"))?;
+    let cube_mesh = build_primitive_mesh(PrimitiveKind::Cube);
+    let cube_h_b = renderer
+        .ensure_mesh_handle("primitive:cube", &cube_mesh, usize::MAX)
+        .ok_or_else(|| aurex_core::EngineError::invalid_input("failed to lookup cube handle"))?;
+    assert_eq!(cube_h_a, cube_h_b);
+    assert_eq!(
+        renderer.mesh_handle_for_key("primitive:cube"),
+        Some(cube_h_a)
+    );
+
+    // AssetId handle interning uses typed IDs directly
+    let asset_id = AssetId::new();
+    let asset_mesh = shifted_mesh(build_primitive_mesh(PrimitiveKind::Plane), 3.0);
+    let asset_h = renderer
+        .ensure_asset_mesh(asset_id, &asset_mesh, usize::MAX)
+        .ok_or_else(|| aurex_core::EngineError::invalid_input("failed to upload asset mesh"))?;
+    assert!(renderer.is_gpu_mesh_resident(asset_h));
+    assert_ne!(asset_h, cube_h_a);
+
+    // Zero unconditional CPU mesh cache duplication
+    let stats_after_upload = renderer.mesh_cache_stats();
+    assert_eq!(stats_after_upload.cpu_mesh_count, 0);
+    assert_eq!(stats_after_upload.cpu_ram_bytes, 0);
+
+    // 2. Content deduplication across distinct keys shares one GPU buffer at zero extra upload cost
+    let base_sphere = build_primitive_mesh(PrimitiveKind::Sphere);
+    let dup_h1 = renderer
+        .ensure_mesh_handle("dup_sphere_1", &base_sphere, usize::MAX)
+        .ok_or_else(|| aurex_core::EngineError::invalid_input("dup_sphere_1 failed"))?;
+    let stats_one = renderer.mesh_cache_stats();
+
+    renderer.reset_frame_upload_budget();
+    // Budget 0 still succeeds because identical geometry deduplicates to the live GPU buffer
+    let dup_h2 = renderer
+        .ensure_mesh_handle("dup_sphere_2", &base_sphere, 0)
+        .ok_or_else(|| aurex_core::EngineError::invalid_input("dup_sphere_2 dedup failed"))?;
+    assert_ne!(dup_h1, dup_h2);
+    let stats_two = renderer.mesh_cache_stats();
+    assert_eq!(stats_two.gpu_mesh_count, stats_one.gpu_mesh_count + 1);
+    assert_eq!(
+        stats_two.gpu_unique_buffer_count,
+        stats_one.gpu_unique_buffer_count
+    );
+    assert_eq!(stats_two.gpu_vram_bytes, stats_one.gpu_vram_bytes);
+    assert!(stats_two.deduplicated_uploads > stats_one.deduplicated_uploads);
+
+    // 3. LRU eviction respects budget, preserves MRU entries, and frees shared buffers when refcount hits 0
+    let mx = shifted_mesh(build_primitive_mesh(PrimitiveKind::Cylinder), 10.0);
+    let my = shifted_mesh(build_primitive_mesh(PrimitiveKind::Cylinder), 20.0);
+    let mz = shifted_mesh(build_primitive_mesh(PrimitiveKind::Cylinder), 30.0);
+    let mw = shifted_mesh(build_primitive_mesh(PrimitiveKind::Cylinder), 40.0);
+
+    // Clear prior entries down to 0 first to test clean eviction accounting
+    renderer.set_gpu_mesh_cache_budget(0);
+    assert_eq!(renderer.mesh_cache_stats().gpu_vram_bytes, 0);
+    assert_eq!(renderer.mesh_cache_stats().gpu_unique_buffer_count, 0);
+    assert!(!renderer.is_gpu_mesh_resident(dup_h1));
+    assert!(!renderer.is_gpu_mesh_resident(dup_h2));
+
+    let hx = renderer
+        .ensure_mesh_handle("evict_x", &mx, usize::MAX)
+        .ok_or_else(|| aurex_core::EngineError::invalid_input("evict_x failed"))?;
+    let mesh_bytes = renderer
+        .gpu_mesh_entry(hx)
+        .map(|e| e.byte_size)
+        .unwrap_or(0);
+    assert!(mesh_bytes > 0);
+
+    // Room for exactly two cylinders
+    renderer.set_gpu_mesh_cache_budget(mesh_bytes * 2);
+    let hy = renderer
+        .ensure_mesh_handle("evict_y", &my, usize::MAX)
+        .ok_or_else(|| aurex_core::EngineError::invalid_input("evict_y failed"))?;
+    assert!(renderer.is_gpu_mesh_resident(hx));
+    assert!(renderer.is_gpu_mesh_resident(hy));
+
+    // Inserting hz evicts hx (LRU)
+    let hz = renderer
+        .ensure_mesh_handle("evict_z", &mz, usize::MAX)
+        .ok_or_else(|| aurex_core::EngineError::invalid_input("evict_z failed"))?;
+    assert!(!renderer.is_gpu_mesh_resident(hx));
+    assert!(renderer.is_gpu_mesh_resident(hy));
+    assert!(renderer.is_gpu_mesh_resident(hz));
+    assert!(renderer.mesh_cache_stats().gpu_vram_bytes <= mesh_bytes * 2);
+
+    // Touch hy to make it MRU; hz becomes LRU
+    let hy_again = renderer
+        .ensure_mesh_handle("evict_y", &my, 0)
+        .ok_or_else(|| aurex_core::EngineError::invalid_input("touch hy failed"))?;
+    assert_eq!(hy, hy_again);
+
+    // Inserting hw must evict hz (LRU) and retain hy
+    let hw = renderer
+        .ensure_mesh_handle("evict_w", &mw, usize::MAX)
+        .ok_or_else(|| aurex_core::EngineError::invalid_input("evict_w failed"))?;
+    assert!(!renderer.is_gpu_mesh_resident(hz));
+    assert!(renderer.is_gpu_mesh_resident(hy));
+    assert!(renderer.is_gpu_mesh_resident(hw));
+
+    // Re-uploading evict_x preserves its original typed MeshHandle
+    let hx_reloaded = renderer
+        .ensure_mesh_handle("evict_x", &mx, usize::MAX)
+        .ok_or_else(|| aurex_core::EngineError::invalid_input("reload hx failed"))?;
+    assert_eq!(hx_reloaded, hx);
+    assert!(renderer.is_gpu_mesh_resident(hx));
+
+    Ok(())
+}
+
+#[test]
+fn wireframe_avoids_unbounded_cpu_cache_and_bounds_fallback_lru() -> EngineResult<()> {
+    let mut world = AurexWorld::new();
+    for (name, pos, prim) in [
+        ("WireSphere", [-2.0, 0.0, 0.0], "sphere"),
+        ("WireCylinder", [0.0, 0.0, 0.0], "cylinder"),
+        ("WireCapsule", [2.0, 0.0, 0.0], "capsule"),
+    ] {
+        let e = world.spawn_named(
+            name,
+            Transform3D {
+                position: pos,
+                rotation_deg: [0.0, 0.0, 0.0],
+                scale: [1.0, 1.0, 1.0],
+            },
+        );
+        world.add_component(e, "aurex.mesh_renderer")?;
+        world.set_property(
+            e,
+            "aurex.mesh_renderer",
+            "primitive",
+            PropertyValue::Enum {
+                selected: prim.to_string(),
+                variants: vec![prim.to_string()],
+            },
+        )?;
+    }
+
+    let mut camera = ViewportCamera {
+        position: [0.0, 1.8, 6.5],
+        yaw_deg: 0.0,
+        pitch_deg: -12.0,
+        orbit_target: [0.0, 0.0, 0.0],
+        orbit_distance: 6.5,
+        mode: CameraMode::FreeFly,
+        projection: CameraProjection::default(),
+    };
+    camera.look_at([0.0, 0.0, 0.0]);
+
+    // 1. Hardware wireframe path (when adapter supports POLYGON_MODE_LINE): zero CPU mesh cache
+    let mut hw_renderer = AurexGpuRenderer::new_headless()?;
+    let (wire_rgba, _) = hw_renderer.render_world_to_rgba(
+        &world,
+        None,
+        &camera,
+        RenderMode::Wireframe,
+        &[],
+        None,
+        160,
+        120,
+    )?;
+    assert_eq!(wire_rgba.len(), 160 * 120 * 4);
+    let hw_stats = hw_renderer.mesh_cache_stats();
+    if hw_stats.hardware_wireframe_pipeline {
+        assert_eq!(hw_stats.cpu_mesh_count, 0);
+        assert_eq!(hw_stats.cpu_ram_bytes, 0);
+    }
+
+    // 2. Software fallback path (device without POLYGON_MODE_LINE): bounded CPU LRU cache only in Wireframe
+    let instance =
+        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::HighPerformance,
+        compatible_surface: None,
+        force_fallback_adapter: false,
+        ..Default::default()
+    }))
+    .map_err(|e| {
+        aurex_core::EngineError::new(aurex_core::ErrorCode::RenderFailure, e.to_string())
+    })?;
+    let (device, queue) =
+        pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).map_err(
+            |e| aurex_core::EngineError::new(aurex_core::ErrorCode::RenderFailure, e.to_string()),
+        )?;
+
+    let mut sw_renderer = AurexGpuRenderer::from_device(
+        Arc::new(device),
+        Arc::new(queue),
+        wgpu::TextureFormat::Rgba8Unorm,
+    )?;
+    let sphere_bytes = build_primitive_mesh(PrimitiveKind::Sphere).approx_byte_size();
+    sw_renderer.set_cpu_mesh_cache_budget(sphere_bytes);
+
+    // Lit rendering never populates cpu_mesh_cache
+    let _ = sw_renderer.render_world_to_rgba(
+        &world,
+        None,
+        &camera,
+        RenderMode::Lit,
+        &[],
+        None,
+        160,
+        120,
+    )?;
+    let lit_stats = sw_renderer.mesh_cache_stats();
+    assert!(!lit_stats.hardware_wireframe_pipeline);
+    assert_eq!(lit_stats.cpu_mesh_count, 0);
+    assert_eq!(lit_stats.cpu_ram_bytes, 0);
+
+    // Wireframe rendering populates cpu_mesh_cache lazily and enforces LRU eviction under budget
+    let (sw_wire_rgba, _) = sw_renderer.render_world_to_rgba(
+        &world,
+        None,
+        &camera,
+        RenderMode::Wireframe,
+        &[],
+        None,
+        160,
+        120,
+    )?;
+    assert_eq!(sw_wire_rgba.len(), 160 * 120 * 4);
+    let sw_wire_stats = sw_renderer.mesh_cache_stats();
+    assert!(sw_wire_stats.cpu_evictions >= 2);
+    assert!(sw_wire_stats.cpu_mesh_count <= 1);
+
+    sw_renderer.clear_cpu_mesh_cache();
+    let cleared = sw_renderer.mesh_cache_stats();
+    assert_eq!(cleared.cpu_mesh_count, 0);
+    assert_eq!(cleared.cpu_ram_bytes, 0);
 
     Ok(())
 }

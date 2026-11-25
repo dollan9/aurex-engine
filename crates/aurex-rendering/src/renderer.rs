@@ -3,15 +3,18 @@
 use crate::camera::{Frustum, RenderMode, ViewportCamera};
 use crate::geometry::{
     GizmoMode, GpuVertex, LineVertex, PrimitiveKind, build_aabb_lines, build_gizmo_lines,
-    build_grid_lines, build_primitive_mesh, build_wireframe_lines, mesh_to_gpu_vertices,
-    transform_aabb,
+    build_grid_lines, build_primitive_mesh, build_wireframe_lines, transform_aabb,
+};
+use crate::mesh_cache::{
+    BoundedCpuMeshCache, GpuEnsureResult, GpuMeshCache, GpuMeshEntry, MeshCacheStats, MeshHandle,
+    MeshSourceKey, align_up,
 };
 use aurex_assets::{AssetDatabase, MeshData};
-use aurex_core::{EngineError, EngineResult, EntityUuid, ErrorCode, RenderingProfile};
+use aurex_core::{AssetId, EngineError, EngineResult, EntityUuid, ErrorCode, RenderingProfile};
 use aurex_ecs::{AurexWorld, DynamicComponents, EntityMeta, Hierarchy, PropertyValue, Transform3D};
 use bytemuck::{Pod, Zeroable};
 use glam::{DVec3, Mat3, Mat4, Vec3, Vec4};
-use std::collections::HashMap;
+use std::collections::HashSet;
 use std::num::NonZeroU64;
 use std::path::Path;
 use std::sync::{Arc, mpsc};
@@ -336,18 +339,6 @@ struct LineCameraUniform {
     color_params: [f32; 4],
 }
 
-/// Cached GPU vertex/index buffers and bounds for a single mesh.
-#[derive(Debug)]
-pub struct GpuMeshEntry {
-    pub vertex_buffer: wgpu::Buffer,
-    pub index_buffer: wgpu::Buffer,
-    pub vertex_count: u32,
-    pub index_count: u32,
-    pub byte_size: usize,
-    pub bounding_min: [f32; 3],
-    pub bounding_max: [f32; 3],
-}
-
 /// Per-frame rendering telemetry reported to the editor and tests.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RenderStats {
@@ -360,7 +351,7 @@ pub struct RenderStats {
 }
 
 struct DrawCommand {
-    mesh_key: String,
+    mesh: MeshHandle,
     instance: ObjectInstance,
     distance_sq: f32,
 }
@@ -388,6 +379,7 @@ pub struct AurexGpuRenderer {
 
     pbr_pipeline: wgpu::RenderPipeline,
     pbr_transparent_pipeline: wgpu::RenderPipeline,
+    pbr_wireframe_pipeline: Option<wgpu::RenderPipeline>,
     shadow_pipeline: wgpu::RenderPipeline,
     sky_pipeline: wgpu::RenderPipeline,
     lines_pipeline: wgpu::RenderPipeline,
@@ -402,8 +394,9 @@ pub struct AurexGpuRenderer {
     instance_staging: Vec<ObjectInstance>,
     draw_cmds: Vec<DrawCommand>,
     transparent_draw_cmds: Vec<DrawCommand>,
-    draw_batches: Vec<(String, u32, u32)>,
-    transparent_draw_batches: Vec<(String, u32, u32)>,
+    draw_batches: Vec<(MeshHandle, u32, u32)>,
+    transparent_draw_batches: Vec<(MeshHandle, u32, u32)>,
+    selected_set: HashSet<EntityUuid>,
     line_staging: Vec<LineVertex>,
 
     sky_uniform_buffer: wgpu::Buffer,
@@ -416,8 +409,8 @@ pub struct AurexGpuRenderer {
     depth_target: Option<CachedTextureTarget>,
     offscreen_color: Option<CachedOffscreenColor>,
 
-    mesh_cache: HashMap<String, GpuMeshEntry>,
-    cpu_mesh_cache: HashMap<String, MeshData>,
+    mesh_cache: GpuMeshCache,
+    cpu_mesh_cache: BoundedCpuMeshCache,
     frame_uploaded_bytes: usize,
 }
 
@@ -439,14 +432,25 @@ impl AurexGpuRenderer {
             )
         })?;
 
-        let (device, queue) =
-            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
-                .map_err(|e| {
-                    EngineError::new(
-                        ErrorCode::RenderFailure,
-                        format!("Failed to create wgpu device: {e}"),
-                    )
-                })?;
+        let required_features = if adapter
+            .features()
+            .contains(wgpu::Features::POLYGON_MODE_LINE)
+        {
+            wgpu::Features::POLYGON_MODE_LINE
+        } else {
+            wgpu::Features::empty()
+        };
+
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            required_features,
+            ..Default::default()
+        }))
+        .map_err(|e| {
+            EngineError::new(
+                ErrorCode::RenderFailure,
+                format!("Failed to create wgpu device: {e}"),
+            )
+        })?;
 
         Self::from_device(
             Arc::new(device),
@@ -651,6 +655,51 @@ impl AurexGpuRenderer {
                 multiview_mask: None,
                 cache: None,
             });
+
+        let pbr_wireframe_pipeline = if device
+            .features()
+            .contains(wgpu::Features::POLYGON_MODE_LINE)
+        {
+            Some(
+                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some("aurex_pbr_wireframe_pipeline"),
+                    layout: Some(&pbr_layout),
+                    vertex: wgpu::VertexState {
+                        module: &pbr_shader,
+                        entry_point: Some("vs_main"),
+                        compilation_options: wgpu::PipelineCompilationOptions::default(),
+                        buffers: &[Some(GpuVertex::layout()), Some(ObjectInstance::layout())],
+                    },
+                    primitive: wgpu::PrimitiveState {
+                        topology: wgpu::PrimitiveTopology::TriangleList,
+                        strip_index_format: None,
+                        front_face: wgpu::FrontFace::Ccw,
+                        cull_mode: None,
+                        unclipped_depth: false,
+                        polygon_mode: wgpu::PolygonMode::Line,
+                        conservative: false,
+                    },
+                    depth_stencil: Some(wgpu::DepthStencilState {
+                        format: wgpu::TextureFormat::Depth32Float,
+                        depth_write_enabled: Some(true),
+                        depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                        stencil: wgpu::StencilState::default(),
+                        bias: wgpu::DepthBiasState::default(),
+                    }),
+                    multisample: wgpu::MultisampleState::default(),
+                    fragment: Some(wgpu::FragmentState {
+                        module: &pbr_shader,
+                        entry_point: Some("fs_main"),
+                        compilation_options: wgpu::PipelineCompilationOptions::default(),
+                        targets: &opaque_color_target,
+                    }),
+                    multiview_mask: None,
+                    cache: None,
+                }),
+            )
+        } else {
+            None
+        };
 
         let shadow_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("aurex_shadow_pipeline"),
@@ -863,6 +912,7 @@ impl AurexGpuRenderer {
             rendering_profile: RenderingProfile::Balanced,
             pbr_pipeline,
             pbr_transparent_pipeline,
+            pbr_wireframe_pipeline,
             shadow_pipeline,
             sky_pipeline,
             lines_pipeline,
@@ -877,6 +927,7 @@ impl AurexGpuRenderer {
             transparent_draw_cmds: Vec::with_capacity(32),
             draw_batches: Vec::with_capacity(32),
             transparent_draw_batches: Vec::with_capacity(16),
+            selected_set: HashSet::with_capacity(32),
             line_staging: Vec::with_capacity(512),
             sky_uniform_buffer,
             sky_bind_group,
@@ -885,8 +936,8 @@ impl AurexGpuRenderer {
             line_vertex_buffer: None,
             depth_target: None,
             offscreen_color: None,
-            mesh_cache: HashMap::new(),
-            cpu_mesh_cache: HashMap::new(),
+            mesh_cache: GpuMeshCache::default(),
+            cpu_mesh_cache: BoundedCpuMeshCache::default(),
             frame_uploaded_bytes: 0,
         })
     }
@@ -914,57 +965,131 @@ impl AurexGpuRenderer {
         self.frame_uploaded_bytes = 0;
     }
 
-    /// Ensure a mesh is uploaded to GPU buffers, respecting `frame_upload_budget` bytes.
+    /// Ensure a mesh is uploaded (or deduplicated) in GPU buffers under `frame_upload_budget`.
     pub fn ensure_mesh(&mut self, key: &str, mesh: &MeshData, frame_upload_budget: usize) -> bool {
-        if self.mesh_cache.contains_key(key) {
-            return true;
+        self.ensure_mesh_handle(key, mesh, frame_upload_budget)
+            .is_some()
+    }
+
+    /// Intern `key` and ensure its mesh is resident in GPU buffers, returning its typed `MeshHandle`.
+    pub fn ensure_mesh_handle(
+        &mut self,
+        key: &str,
+        mesh: &MeshData,
+        frame_upload_budget: usize,
+    ) -> Option<MeshHandle> {
+        let handle = self.mesh_cache.intern_str(key)?;
+        self.upload_for_handle(handle, key, mesh, frame_upload_budget)
+            .then_some(handle)
+    }
+
+    /// Ensure a built-in primitive mesh is resident in GPU buffers without string key allocations.
+    pub fn ensure_primitive_mesh(
+        &mut self,
+        kind: PrimitiveKind,
+        frame_upload_budget: usize,
+    ) -> Option<MeshHandle> {
+        if let Some(handle) = self.mesh_cache.get_resident_primitive_and_touch(kind) {
+            return Some(handle);
         }
-        if mesh.positions.is_empty() || mesh.indices.is_empty() {
-            return false;
+        let handle = self.mesh_cache.intern_primitive(kind)?;
+        let mesh = build_primitive_mesh(kind);
+        self.upload_for_handle(handle, kind.cache_key(), &mesh, frame_upload_budget)
+            .then_some(handle)
+    }
+
+    /// Ensure an `AssetId` mesh payload is resident in GPU buffers without string key allocations.
+    pub fn ensure_asset_mesh(
+        &mut self,
+        asset_id: AssetId,
+        mesh: &MeshData,
+        frame_upload_budget: usize,
+    ) -> Option<MeshHandle> {
+        let handle = self.mesh_cache.intern_asset(asset_id)?;
+        let label = format!("asset:{asset_id}");
+        self.upload_for_handle(handle, &label, mesh, frame_upload_budget)
+            .then_some(handle)
+    }
+
+    /// Look up the typed `MeshHandle` for a previously interned key without allocating.
+    #[must_use]
+    pub fn mesh_handle_for_key(&self, key: &str) -> Option<MeshHandle> {
+        self.mesh_cache.lookup_str(key)
+    }
+
+    /// Return whether `handle` currently has resident GPU buffers.
+    #[must_use]
+    pub fn is_gpu_mesh_resident(&self, handle: MeshHandle) -> bool {
+        self.mesh_cache.is_resident(handle)
+    }
+
+    /// Borrow the resident `GpuMeshEntry` for `handle`, if present in VRAM.
+    #[must_use]
+    pub fn gpu_mesh_entry(&self, handle: MeshHandle) -> Option<&GpuMeshEntry> {
+        self.mesh_cache.get(handle)
+    }
+
+    /// Set the GPU mesh cache VRAM byte budget and immediately evict excess LRU entries.
+    pub fn set_gpu_mesh_cache_budget(&mut self, max_bytes: usize) -> usize {
+        self.mesh_cache.set_max_bytes(max_bytes)
+    }
+
+    /// Evict least-recently-used GPU meshes until VRAM usage fits within the configured budget.
+    pub fn evict_gpu_meshes_over_budget(&mut self) -> usize {
+        self.mesh_cache.evict_over_budget(None)
+    }
+
+    /// Set the bounded CPU wireframe fallback cache byte budget and evict excess LRU entries.
+    pub fn set_cpu_mesh_cache_budget(&mut self, max_bytes: usize) -> usize {
+        self.cpu_mesh_cache.set_max_bytes(max_bytes)
+    }
+
+    /// Release all entries in the bounded CPU wireframe fallback cache.
+    pub fn clear_cpu_mesh_cache(&mut self) {
+        self.cpu_mesh_cache.clear();
+    }
+
+    /// Snapshot current residency, deduplication, and eviction statistics for GPU and CPU mesh caches.
+    #[must_use]
+    pub fn mesh_cache_stats(&self) -> MeshCacheStats {
+        MeshCacheStats {
+            gpu_mesh_count: self.mesh_cache.resident_count(),
+            gpu_unique_buffer_count: self.mesh_cache.unique_buffer_count(),
+            gpu_vram_bytes: self.mesh_cache.vram_bytes(),
+            gpu_budget_bytes: self.mesh_cache.max_bytes(),
+            gpu_evictions: self.mesh_cache.evictions(),
+            deduplicated_uploads: self.mesh_cache.deduplicated_uploads(),
+            cpu_mesh_count: self.cpu_mesh_cache.count(),
+            cpu_ram_bytes: self.cpu_mesh_cache.ram_bytes(),
+            cpu_budget_bytes: self.cpu_mesh_cache.max_bytes(),
+            cpu_evictions: self.cpu_mesh_cache.evictions(),
+            hardware_wireframe_pipeline: self.pbr_wireframe_pipeline.is_some(),
         }
+    }
 
-        let gpu_vertices = mesh_to_gpu_vertices(mesh);
-        let vertex_bytes = bytemuck::cast_slice::<GpuVertex, u8>(&gpu_vertices);
-        let index_bytes = bytemuck::cast_slice::<u32, u8>(&mesh.indices);
-        let vb_size = align_up(vertex_bytes.len(), 4);
-        let ib_size = align_up(index_bytes.len(), 4);
-        let total_bytes = vb_size + ib_size;
-
-        if self.frame_uploaded_bytes.saturating_add(total_bytes) > frame_upload_budget {
-            return false;
+    fn upload_for_handle(
+        &mut self,
+        handle: MeshHandle,
+        label: &str,
+        mesh: &MeshData,
+        frame_upload_budget: usize,
+    ) -> bool {
+        let remaining = frame_upload_budget.saturating_sub(self.frame_uploaded_bytes);
+        match self.mesh_cache.ensure_resident(
+            handle,
+            label,
+            mesh,
+            remaining,
+            &self.device,
+            &self.queue,
+        ) {
+            GpuEnsureResult::Hit => true,
+            GpuEnsureResult::Uploaded(bytes) => {
+                self.frame_uploaded_bytes = self.frame_uploaded_bytes.saturating_add(bytes);
+                true
+            }
+            GpuEnsureResult::SkippedBudgetOrEmpty => false,
         }
-
-        let vertex_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some(key),
-            size: vb_size as u64,
-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        self.queue.write_buffer(&vertex_buffer, 0, vertex_bytes);
-
-        let index_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some(key),
-            size: ib_size as u64,
-            usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        self.queue.write_buffer(&index_buffer, 0, index_bytes);
-
-        self.frame_uploaded_bytes = self.frame_uploaded_bytes.saturating_add(total_bytes);
-        self.cpu_mesh_cache.insert(key.to_string(), mesh.clone());
-        self.mesh_cache.insert(
-            key.to_string(),
-            GpuMeshEntry {
-                vertex_buffer,
-                index_buffer,
-                vertex_count: gpu_vertices.len() as u32,
-                index_count: mesh.indices.len() as u32,
-                byte_size: total_bytes,
-                bounding_min: mesh.bounding_min,
-                bounding_max: mesh.bounding_max,
-            },
-        );
-        true
     }
 
     /// Render the active `AurexWorld` into an existing `wgpu::TextureView` (e.g. an `egui` viewport).
@@ -988,6 +1113,7 @@ impl AurexGpuRenderer {
         }
 
         self.frame_uploaded_bytes = 0;
+        self.mesh_cache.begin_frame();
         self.ensure_depth_target(width, height);
 
         let aspect = width as f32 / height as f32;
@@ -1070,6 +1196,8 @@ impl AurexGpuRenderer {
 
         self.draw_cmds.clear();
         self.transparent_draw_cmds.clear();
+        self.selected_set.clear();
+        self.selected_set.extend(selected.iter().copied());
         self.line_staging.clear();
         self.line_staging.extend(build_grid_lines(16, 1.0, 4));
         let mut culled_objects = 0_u32;
@@ -1083,7 +1211,7 @@ impl AurexGpuRenderer {
                 continue;
             }
             let model = compute_world_model(world, meta.uuid);
-            let is_selected = selected.contains(&meta.uuid);
+            let is_selected = self.selected_set.contains(&meta.uuid);
             if is_selected && gizmo_origin.is_none() {
                 let pos = model.transform_point3(Vec3::ZERO);
                 gizmo_origin = Some(pos.to_array());
@@ -1122,10 +1250,10 @@ impl AurexGpuRenderer {
                 continue;
             }
 
-            let Some(mesh_key) = self.resolve_entity_mesh(mesh_comp, asset_db) else {
+            let Some(mesh_handle) = self.resolve_entity_mesh(mesh_comp, asset_db) else {
                 continue;
             };
-            let Some(entry) = self.mesh_cache.get(&mesh_key) else {
+            let Some(entry) = self.mesh_cache.get(mesh_handle) else {
                 continue;
             };
 
@@ -1173,15 +1301,15 @@ impl AurexGpuRenderer {
                 ));
             }
 
-            if render_mode == RenderMode::Wireframe {
-                if let Some(cpu_mesh) = self.cpu_mesh_cache.get(&mesh_key) {
+            if render_mode == RenderMode::Wireframe && self.pbr_wireframe_pipeline.is_none() {
+                if let Some(cpu_mesh) = self.resolve_wireframe_cpu_mesh(mesh_handle, asset_db) {
                     let wire_col = if is_selected {
                         [0.98, 0.72, 0.22, 1.0]
                     } else {
                         [0.82, 0.90, 0.98, 1.0]
                     };
                     self.line_staging
-                        .extend(build_wireframe_lines(cpu_mesh, model, wire_col));
+                        .extend(build_wireframe_lines(&cpu_mesh, model, wire_col));
                 }
                 continue;
             }
@@ -1202,16 +1330,17 @@ impl AurexGpuRenderer {
                 Some(PropertyValue::Float(v)) => (*v as f32).max(0.0),
                 _ => 0.0,
             };
-            let is_transparent = match mesh_comp.fields.get("alpha_mode") {
-                Some(PropertyValue::Enum { selected, .. }) => {
-                    selected.eq_ignore_ascii_case("blend")
-                        || selected.eq_ignore_ascii_case("transparent")
-                }
-                Some(PropertyValue::String(s)) => {
-                    s.eq_ignore_ascii_case("blend") || s.eq_ignore_ascii_case("transparent")
-                }
-                _ => false,
-            };
+            let is_transparent = render_mode != RenderMode::Wireframe
+                && match mesh_comp.fields.get("alpha_mode") {
+                    Some(PropertyValue::Enum { selected, .. }) => {
+                        selected.eq_ignore_ascii_case("blend")
+                            || selected.eq_ignore_ascii_case("transparent")
+                    }
+                    Some(PropertyValue::String(s)) => {
+                        s.eq_ignore_ascii_case("blend") || s.eq_ignore_ascii_case("transparent")
+                    }
+                    _ => false,
+                };
             let obj_center = Vec3::from_array([
                 (world_min[0] + world_max[0]) * 0.5,
                 (world_min[1] + world_max[1]) * 0.5,
@@ -1221,7 +1350,7 @@ impl AurexGpuRenderer {
 
             let normal_matrix = compute_normal_matrix(model).to_cols_array_2d();
             let cmd = DrawCommand {
-                mesh_key,
+                mesh: mesh_handle,
                 instance: ObjectInstance {
                     model: model.to_cols_array_2d(),
                     albedo,
@@ -1260,41 +1389,42 @@ impl AurexGpuRenderer {
             self.ensure_instance_capacity(total_instances);
         }
         if !self.draw_cmds.is_empty() {
-            self.draw_cmds.sort_by(|a, b| a.mesh_key.cmp(&b.mesh_key));
+            self.draw_cmds.sort_unstable_by_key(|cmd| cmd.mesh);
 
-            let mut run_key = self.draw_cmds[0].mesh_key.clone();
+            let mut run_handle = self.draw_cmds[0].mesh;
             let mut run_start = 0_u32;
             for (idx, cmd) in self.draw_cmds.iter().enumerate() {
-                if cmd.mesh_key != run_key {
+                if cmd.mesh != run_handle {
                     let end = idx as u32;
-                    self.draw_batches.push((run_key, run_start, end));
-                    run_key = cmd.mesh_key.clone();
+                    self.draw_batches.push((run_handle, run_start, end));
+                    run_handle = cmd.mesh;
                     run_start = end;
                 }
                 self.instance_staging.push(cmd.instance);
             }
             let total_opaque = self.draw_cmds.len() as u32;
-            self.draw_batches.push((run_key, run_start, total_opaque));
+            self.draw_batches
+                .push((run_handle, run_start, total_opaque));
         }
         if !self.transparent_draw_cmds.is_empty() {
             self.transparent_draw_cmds
                 .sort_by(|a, b| b.distance_sq.total_cmp(&a.distance_sq));
             let base_offset = self.instance_staging.len() as u32;
-            let mut run_key = self.transparent_draw_cmds[0].mesh_key.clone();
+            let mut run_handle = self.transparent_draw_cmds[0].mesh;
             let mut run_start = base_offset;
             for (idx, cmd) in self.transparent_draw_cmds.iter().enumerate() {
                 let abs_idx = base_offset + (idx as u32);
-                if cmd.mesh_key != run_key {
+                if cmd.mesh != run_handle {
                     self.transparent_draw_batches
-                        .push((run_key, run_start, abs_idx));
-                    run_key = cmd.mesh_key.clone();
+                        .push((run_handle, run_start, abs_idx));
+                    run_handle = cmd.mesh;
                     run_start = abs_idx;
                 }
                 self.instance_staging.push(cmd.instance);
             }
             let end_offset = self.instance_staging.len() as u32;
             self.transparent_draw_batches
-                .push((run_key, run_start, end_offset));
+                .push((run_handle, run_start, end_offset));
         }
         if !self.instance_staging.is_empty() {
             self.queue.write_buffer(
@@ -1359,8 +1489,8 @@ impl AurexGpuRenderer {
             spass.set_pipeline(&self.shadow_pipeline);
             spass.set_bind_group(0, &self.shadow_bind_group, &[]);
             spass.set_vertex_buffer(1, self.instance_buffer.slice(..));
-            for (mesh_key, start, end) in &self.draw_batches {
-                let Some(entry) = self.mesh_cache.get(mesh_key) else {
+            for (mesh_handle, start, end) in &self.draw_batches {
+                let Some(entry) = self.mesh_cache.get(*mesh_handle) else {
                     continue;
                 };
                 spass.set_vertex_buffer(0, entry.vertex_buffer.slice(..));
@@ -1399,13 +1529,17 @@ impl AurexGpuRenderer {
                 multiview_mask: None,
             });
 
-            // 1. Instanced opaque PBR meshes (BlendState::REPLACE, depth writes enabled)
+            // 1. Instanced opaque PBR meshes (or hardware PolygonMode::Line wireframe when supported)
             if !self.draw_batches.is_empty() {
-                pass.set_pipeline(&self.pbr_pipeline);
+                let active_pipeline = match (render_mode, &self.pbr_wireframe_pipeline) {
+                    (RenderMode::Wireframe, Some(wire_pipeline)) => wire_pipeline,
+                    _ => &self.pbr_pipeline,
+                };
+                pass.set_pipeline(active_pipeline);
                 pass.set_bind_group(0, &self.camera_bind_group, &[]);
                 pass.set_vertex_buffer(1, self.instance_buffer.slice(..));
-                for (mesh_key, start, end) in &self.draw_batches {
-                    let Some(entry) = self.mesh_cache.get(mesh_key) else {
+                for (mesh_handle, start, end) in &self.draw_batches {
+                    let Some(entry) = self.mesh_cache.get(*mesh_handle) else {
                         continue;
                     };
                     let instance_count = end.saturating_sub(*start);
@@ -1433,8 +1567,8 @@ impl AurexGpuRenderer {
                 pass.set_pipeline(&self.pbr_transparent_pipeline);
                 pass.set_bind_group(0, &self.camera_bind_group, &[]);
                 pass.set_vertex_buffer(1, self.instance_buffer.slice(..));
-                for (mesh_key, start, end) in &self.transparent_draw_batches {
-                    let Some(entry) = self.mesh_cache.get(mesh_key) else {
+                for (mesh_handle, start, end) in &self.transparent_draw_batches {
+                    let Some(entry) = self.mesh_cache.get(*mesh_handle) else {
                         continue;
                     };
                     let instance_count = end.saturating_sub(*start);
@@ -1463,6 +1597,7 @@ impl AurexGpuRenderer {
         }
 
         self.queue.submit(std::iter::once(encoder.finish()));
+        let _ = self.mesh_cache.end_frame_and_evict();
         Ok(stats)
     }
 
@@ -1654,17 +1789,17 @@ impl AurexGpuRenderer {
         &mut self,
         mesh_comp: &aurex_ecs::ComponentInstance,
         asset_db: Option<&AssetDatabase>,
-    ) -> Option<String> {
+    ) -> Option<MeshHandle> {
         if let Some(PropertyValue::AssetRef(Some(asset_id))) = mesh_comp.fields.get("mesh_asset") {
-            let key = format!("asset:{asset_id}");
-            if self.mesh_cache.contains_key(&key) {
-                return Some(key);
+            if let Some(handle) = self.mesh_cache.get_resident_asset_and_touch(*asset_id) {
+                return Some(handle);
             }
             if let Some(db) = asset_db
                 && let Ok(mesh_data) = db.load_mesh_data(*asset_id)
-                && self.ensure_mesh(&key, &mesh_data, DEFAULT_FRAME_UPLOAD_BUDGET)
+                && let Some(handle) =
+                    self.ensure_asset_mesh(*asset_id, &mesh_data, DEFAULT_FRAME_UPLOAD_BUDGET)
             {
-                return Some(key);
+                return Some(handle);
             }
         }
 
@@ -1674,14 +1809,23 @@ impl AurexGpuRenderer {
             _ => "cube",
         };
         let kind = PrimitiveKind::from_name(prim_name)?;
-        let key = kind.cache_key().to_string();
-        if !self.mesh_cache.contains_key(&key) {
-            let mesh = build_primitive_mesh(kind);
-            if !self.ensure_mesh(&key, &mesh, DEFAULT_FRAME_UPLOAD_BUDGET) {
-                return None;
-            }
+        self.ensure_primitive_mesh(kind, DEFAULT_FRAME_UPLOAD_BUDGET)
+    }
+
+    fn resolve_wireframe_cpu_mesh(
+        &mut self,
+        handle: MeshHandle,
+        asset_db: Option<&AssetDatabase>,
+    ) -> Option<Arc<MeshData>> {
+        if let Some(cached) = self.cpu_mesh_cache.get_and_touch(handle) {
+            return Some(cached);
         }
-        Some(key)
+        let mesh = match self.mesh_cache.source_of(handle)? {
+            MeshSourceKey::Primitive(kind) => build_primitive_mesh(kind),
+            MeshSourceKey::Asset(asset_id) => asset_db?.load_mesh_data(asset_id).ok()?,
+            MeshSourceKey::Named => return None,
+        };
+        Some(self.cpu_mesh_cache.insert(handle, mesh))
     }
 
     fn ensure_depth_target(&mut self, width: u32, height: u32) {
@@ -1815,14 +1959,6 @@ fn stable_shadow_view(
         focus
     };
     glam::camera::rh::view::look_at_mat4(snapped_focus - dir * 26.0, snapped_focus, up)
-}
-
-fn align_up(value: usize, align: usize) -> usize {
-    if align <= 1 {
-        value
-    } else {
-        value.div_ceil(align) * align
-    }
 }
 
 fn compute_world_model(world: &AurexWorld, uuid: EntityUuid) -> Mat4 {

@@ -4,6 +4,7 @@
 pub mod camera;
 pub mod geometry;
 pub mod materials;
+pub mod mesh_cache;
 pub mod renderer;
 
 pub use camera::{CameraMode, CameraProjection, Frustum, FrustumPlane, RenderMode, ViewportCamera};
@@ -16,10 +17,13 @@ pub use materials::{
     MaterialConnection, MaterialGraph, MaterialNode, MaterialNodeKind, MaterialParams, Particle,
     ParticleEmitterConfig, ParticleSystemRuntime,
 };
+pub use mesh_cache::{
+    DEFAULT_CPU_MESH_CACHE_BYTES, DEFAULT_GPU_MESH_CACHE_BYTES, GpuMeshEntry, MeshCacheStats,
+    MeshHandle,
+};
 pub use renderer::{
-    AurexGpuRenderer, GpuMeshEntry, RenderStats, aces_filmic_tonemap,
-    alpha_blend_color_target_state, compute_normal_matrix, evaluate_sky_ray_dir,
-    linear_to_srgb_channel, linear_to_srgb_rgb, linear_to_srgb_rgba, opaque_color_target_state,
-    sky_view_projection_inverse, srgb_to_linear_channel, srgb_to_linear_rgb, srgb_to_linear_rgba,
-    transform_world_normal,
+    AurexGpuRenderer, RenderStats, aces_filmic_tonemap, alpha_blend_color_target_state,
+    compute_normal_matrix, evaluate_sky_ray_dir, linear_to_srgb_channel, linear_to_srgb_rgb,
+    linear_to_srgb_rgba, opaque_color_target_state, sky_view_projection_inverse,
+    srgb_to_linear_channel, srgb_to_linear_rgb, srgb_to_linear_rgba, transform_world_normal,
 };

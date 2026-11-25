@@ -155,8 +155,17 @@ fn sample_shadow_pcf(world_pos: vec3<f32>, normal: vec3<f32>, n_dot_l: f32) -> f
 }
 
 fn shade_pbr_rgb(in: VertexOut) -> vec3<f32> {
-    let base_color = srgb_to_linear(in.albedo.rgb);
     let output_srgb = cam.camera_pos.w > 0.5;
+    if cam.fog_params.w > 0.5 {
+        let wire_srgb = select(
+            vec3<f32>(0.82, 0.90, 0.98),
+            vec3<f32>(0.98, 0.72, 0.22),
+            in.pbr_params.w > 0.5
+        );
+        let wire_lin = srgb_to_linear(wire_srgb);
+        return select(wire_lin, wire_srgb, output_srgb);
+    }
+    let base_color = srgb_to_linear(in.albedo.rgb);
     if cam.fog_params.z > 0.5 {
         return select(base_color, linear_to_srgb(base_color), output_srgb);
     }
