@@ -7,9 +7,10 @@ use aurex_rendering::{
     MaterialGraph, MaterialNode, MaterialNodeKind, MeshLodSelector, ParticleEmitterConfig,
     ParticleSystemRuntime, PrimitiveKind, RenderMode, ViewportCamera, aces_filmic_tonemap,
     alpha_blend_color_target_state, build_gizmo_lines, build_grid_lines, build_primitive_mesh,
-    evaluate_sky_ray_dir, linear_to_srgb_channel, linear_to_srgb_rgb, linear_to_srgb_rgba,
-    opaque_color_target_state, ray_aabb_intersect, sky_view_projection_inverse,
-    srgb_to_linear_channel, srgb_to_linear_rgb, srgb_to_linear_rgba,
+    compute_normal_matrix, evaluate_sky_ray_dir, linear_to_srgb_channel, linear_to_srgb_rgb,
+    linear_to_srgb_rgba, opaque_color_target_state, ray_aabb_intersect,
+    sky_view_projection_inverse, srgb_to_linear_channel, srgb_to_linear_rgb, srgb_to_linear_rgba,
+    transform_world_normal,
 };
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -771,6 +772,235 @@ fn headless_gpu_opaque_blend_srgb_parity_and_sky_horizon_regression() -> EngineR
             rgba_sw_srgb[center_idx + ch]
         );
     }
+
+    Ok(())
+}
+
+#[test]
+fn headless_gpu_normal_matrix_non_uniform_mirrored_and_degenerate_scales() -> EngineResult<()> {
+    let mut renderer = AurexGpuRenderer::new_headless()?;
+    let width = 256_u32;
+    let height = 256_u32;
+    let aspect = (width as f32) / (height as f32);
+
+    let mut camera = ViewportCamera {
+        position: [0.0, 5.5, 4.5],
+        yaw_deg: 0.0,
+        pitch_deg: -50.0,
+        orbit_target: [0.0, 0.0, 0.0],
+        orbit_distance: 7.0,
+        mode: CameraMode::FreeFly,
+        projection: CameraProjection::default(),
+    };
+    camera.look_at([0.0, 0.0, 0.0]);
+
+    let spawn_sun_above = |world: &mut AurexWorld| -> EngineResult<()> {
+        let sun = world.spawn_named(
+            "OverheadSun",
+            Transform3D {
+                position: [0.0, 12.0, 0.0],
+                // Transform3D rotation_deg [-90, 0, 0] aims -Z straight down along -Y.
+                rotation_deg: [-90.0, 0.0, 0.0],
+                scale: [1.0, 1.0, 1.0],
+            },
+        );
+        world.add_component(sun, "aurex.light")?;
+        world.set_property(
+            sun,
+            "aurex.light",
+            "kind",
+            PropertyValue::Enum {
+                selected: "directional".to_string(),
+                variants: vec!["directional".to_string()],
+            },
+        )?;
+        world.set_property(sun, "aurex.light", "intensity", PropertyValue::Float(4.0))?;
+        Ok(())
+    };
+
+    // 1. Flattened ellipsoid (`scale = [10.0, 0.2, 1.0]`): at local 45-deg slope (nx=0.707, ny=0.707),
+    // inverse-transpose keeps the world normal nearly straight +Y (cos ~ 0.9998) and orthogonal to
+    // transformed tangents, whereas buggy `(model * n)` produces ~ (0.9998, 0.02, 0) and goes dark.
+    let sphere_mesh = build_primitive_mesh(PrimitiveKind::Sphere);
+    let sphere_r = sphere_mesh.bounding_max[1];
+    let ellipsoid_tr = Transform3D {
+        position: [0.0, 0.0, 0.0],
+        rotation_deg: [0.0, 0.0, 0.0],
+        scale: [10.0, 0.2, 1.0],
+    };
+    let local_n = glam::Vec3::new(0.5_f32.sqrt(), 0.5_f32.sqrt(), 0.0);
+    let local_t = glam::Vec3::new(-0.5_f32.sqrt(), 0.5_f32.sqrt(), 0.0);
+    let model = ellipsoid_tr.model_matrix();
+    let normal_mat = compute_normal_matrix(model);
+    let world_n = transform_world_normal(normal_mat, local_n);
+    let world_t = model.transform_vector3(local_t).normalize();
+    assert!(world_n.dot(world_t).abs() < 1.0e-5);
+    assert!(world_n.y > 0.999);
+
+    let sample_world = model.transform_point3(local_n * sphere_r);
+    let ndc = camera.view_proj(aspect).project_point3(sample_world);
+    let px = (((ndc.x * 0.5 + 0.5) * (width as f32)).round() as usize).min(width as usize - 1);
+    let py = (((-ndc.y * 0.5 + 0.5) * (height as f32)).round() as usize).min(height as usize - 1);
+    let sample_idx = (py * (width as usize) + px) * 4;
+
+    let mut world_ellipsoid = AurexWorld::new();
+    spawn_sun_above(&mut world_ellipsoid)?;
+    let ellipsoid = world_ellipsoid.spawn_named("FlattenedEllipsoid", ellipsoid_tr);
+    world_ellipsoid.add_component(ellipsoid, "aurex.mesh_renderer")?;
+    world_ellipsoid.set_property(
+        ellipsoid,
+        "aurex.mesh_renderer",
+        "primitive",
+        PropertyValue::Enum {
+            selected: "sphere".to_string(),
+            variants: vec!["sphere".to_string()],
+        },
+    )?;
+    world_ellipsoid.set_property(
+        ellipsoid,
+        "aurex.mesh_renderer",
+        "albedo",
+        PropertyValue::ColorRgba([0.85, 0.85, 0.85, 1.0]),
+    )?;
+    world_ellipsoid.set_property(
+        ellipsoid,
+        "aurex.mesh_renderer",
+        "metallic",
+        PropertyValue::Float(0.0),
+    )?;
+    world_ellipsoid.set_property(
+        ellipsoid,
+        "aurex.mesh_renderer",
+        "roughness",
+        PropertyValue::Float(0.85),
+    )?;
+
+    let (rgba_ellipsoid, _) = renderer.render_world_to_rgba(
+        &world_ellipsoid,
+        None,
+        &camera,
+        RenderMode::Lit,
+        &[],
+        None,
+        width,
+        height,
+    )?;
+
+    // Reference horizontal plane at the exact same Y height (true normal = (0, 1, 0))
+    let mut world_plane = AurexWorld::new();
+    spawn_sun_above(&mut world_plane)?;
+    let ref_plane = world_plane.spawn_named(
+        "RefPlane",
+        Transform3D {
+            position: [0.0, sample_world.y, 0.0],
+            rotation_deg: [0.0, 0.0, 0.0],
+            scale: [24.0, 1.0, 24.0],
+        },
+    );
+    world_plane.add_component(ref_plane, "aurex.mesh_renderer")?;
+    world_plane.set_property(
+        ref_plane,
+        "aurex.mesh_renderer",
+        "primitive",
+        PropertyValue::Enum {
+            selected: "plane".to_string(),
+            variants: vec!["plane".to_string()],
+        },
+    )?;
+    world_plane.set_property(
+        ref_plane,
+        "aurex.mesh_renderer",
+        "albedo",
+        PropertyValue::ColorRgba([0.85, 0.85, 0.85, 1.0]),
+    )?;
+    world_plane.set_property(
+        ref_plane,
+        "aurex.mesh_renderer",
+        "metallic",
+        PropertyValue::Float(0.0),
+    )?;
+    world_plane.set_property(
+        ref_plane,
+        "aurex.mesh_renderer",
+        "roughness",
+        PropertyValue::Float(0.85),
+    )?;
+
+    let (rgba_plane, _) = renderer.render_world_to_rgba(
+        &world_plane,
+        None,
+        &camera,
+        RenderMode::Lit,
+        &[],
+        None,
+        width,
+        height,
+    )?;
+
+    let lum = |buf: &[u8], idx: usize| -> f32 {
+        0.2126 * f32::from(buf[idx])
+            + 0.7152 * f32::from(buf[idx + 1])
+            + 0.0722 * f32::from(buf[idx + 2])
+    };
+    let lum_ellipsoid = lum(&rgba_ellipsoid, sample_idx);
+    let lum_plane = lum(&rgba_plane, sample_idx);
+    assert!(
+        lum_ellipsoid > 140.0,
+        "Expected brightly lit flattened ellipsoid slope, got luminance {lum_ellipsoid}"
+    );
+    assert!(
+        (lum_ellipsoid - lum_plane).abs() < 20.0,
+        "Expected flattened ellipsoid slope ({lum_ellipsoid}) to match flat horizontal plane ({lum_plane})"
+    );
+
+    // 2. Mirrored negative scales (`[-1.0, 2.0, 1.0]` & `[-1.0, -2.0, 1.0]`) and degenerate zero scales
+    let mut world_edge = AurexWorld::new();
+    spawn_sun_above(&mut world_edge)?;
+    for (name, pos, scale) in [
+        ("MirroredOdd", [-2.2, 0.0, 0.0], [-1.0, 2.0, 1.0]),
+        ("MirroredEven", [0.0, 0.0, 0.0], [-1.0, -2.0, 1.0]),
+        ("CollapsedY", [2.2, 0.0, 0.0], [2.0, 0.0, 1.0]),
+        ("CollapsedAll", [0.0, 1.5, -1.5], [0.0, 0.0, 0.0]),
+    ] {
+        let e = world_edge.spawn_named(
+            name,
+            Transform3D {
+                position: pos,
+                rotation_deg: [15.0, 25.0, 0.0],
+                scale,
+            },
+        );
+        world_edge.add_component(e, "aurex.mesh_renderer")?;
+        world_edge.set_property(
+            e,
+            "aurex.mesh_renderer",
+            "primitive",
+            PropertyValue::Enum {
+                selected: "cube".to_string(),
+                variants: vec!["cube".to_string()],
+            },
+        )?;
+        world_edge.set_property(
+            e,
+            "aurex.mesh_renderer",
+            "albedo",
+            PropertyValue::ColorRgba([0.75, 0.45, 0.25, 1.0]),
+        )?;
+    }
+
+    let (rgba_edge, edge_stats) = renderer.render_world_to_rgba(
+        &world_edge,
+        None,
+        &camera,
+        RenderMode::Lit,
+        &[],
+        None,
+        width,
+        height,
+    )?;
+    assert_eq!(rgba_edge.len(), (width as usize) * (height as usize) * 4);
+    assert!(edge_stats.draw_calls >= 1);
+    assert!(rgba_edge.as_chunks::<4>().0.iter().all(|px| px[3] == 255));
 
     Ok(())
 }
