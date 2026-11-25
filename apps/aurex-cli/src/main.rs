@@ -5,7 +5,7 @@
 
 use aurex_assets::AssetStreamingCache;
 use aurex_commands::{CommandRequest, IpcClient, IpcServer};
-use aurex_core::{ChunkCoord, EngineResult, EntityUuid, SpeciesId};
+use aurex_core::{ChunkCoord, EngineResult, EntityUuid, ErrorCode, SpeciesId};
 use aurex_living_world::{
     EmergentWorldRules, LivingWorldSimulation, NpcTemplate, PopulationGroup, SpeciesDefinition,
     make_npc_from_entity,
@@ -195,17 +195,20 @@ fn run_benchmarks(all: bool, npcs: usize, creatures: u64) -> EngineResult<Value>
         }
         let spawn_ms = t_spawn.elapsed().as_secs_f64() * 1000.0;
 
-        let t_step = Instant::now();
+        let mut step_latencies_ms = Vec::with_capacity(10);
         for _ in 0..10 {
+            let step_started = Instant::now();
             sim.step(0.05);
+            step_latencies_ms.push(step_started.elapsed().as_secs_f64() * 1000.0);
         }
-        let ten_steps_ms = t_step.elapsed().as_secs_f64() * 1000.0;
-        let rss_mb = profiler.refresh_system_telemetry().process_rss_mb;
+        let (avg_ms, latency_summary) = summarize_step_latencies(&mut step_latencies_ms);
+        let rss_mb = fresh_process_rss_mb()?;
         npc_results.push(json!({
             "npc_count": count,
-            "spawn_ms": (spawn_ms * 100.0).round() / 100.0,
-            "avg_step_ms": ((ten_steps_ms / 10.0) * 1000.0).round() / 1000.0,
+            "spawn_ms": round_decimals(spawn_ms, 2),
+            "avg_step_ms": round_decimals(avg_ms, 3),
             "process_rss_mb": rss_mb,
+            "step_latency_ms": latency_summary,
         }));
     }
 
@@ -235,15 +238,20 @@ fn run_benchmarks(all: bool, npcs: usize, creatures: u64) -> EngineResult<Value>
             grp.velocity = [0.5, 0.0, 0.25];
             sim.add_population_group(grp);
         }
-        let t_step = Instant::now();
+        let mut step_latencies_ms = Vec::with_capacity(20);
         for _ in 0..20 {
+            let step_started = Instant::now();
             sim.step(0.05);
+            step_latencies_ms.push(step_started.elapsed().as_secs_f64() * 1000.0);
         }
-        let avg_ms = (t_step.elapsed().as_secs_f64() * 1000.0) / 20.0;
+        let (avg_ms, latency_summary) = summarize_step_latencies(&mut step_latencies_ms);
+        let rss_mb = fresh_process_rss_mb()?;
         creature_results.push(json!({
             "creature_count": sim.total_living_population(),
             "group_count": sim.population_groups.len(),
-            "avg_step_ms": (avg_ms * 1000.0).round() / 1000.0,
+            "avg_step_ms": round_decimals(avg_ms, 3),
+            "process_rss_mb": rss_mb,
+            "step_latency_ms": latency_summary,
         }));
     }
 
@@ -292,6 +300,58 @@ fn run_benchmarks(all: bool, npcs: usize, creatures: u64) -> EngineResult<Value>
     }))
 }
 
+fn round_decimals(value: f64, decimals: i32) -> f64 {
+    let factor = 10.0_f64.powi(decimals);
+    (value * factor).round() / factor
+}
+
+fn parse_proc_statm_resident_pages(statm: &str) -> Option<u64> {
+    statm
+        .split_whitespace()
+        .nth(1)
+        .and_then(|value| value.parse::<u64>().ok())
+}
+
+fn fresh_process_rss_mb() -> EngineResult<f64> {
+    let statm = fs::read_to_string("/proc/self/statm")?;
+    let resident_pages = parse_proc_statm_resident_pages(&statm).ok_or_else(|| {
+        aurex_core::EngineError::new(ErrorCode::IoFailure, "invalid /proc/self/statm")
+    })?;
+    // Standard 4 KiB base page size on x86_64 Linux targets.
+    const PAGE_SIZE_BYTES: f64 = 4096.0;
+    Ok(round_decimals(
+        (resident_pages as f64 * PAGE_SIZE_BYTES) / (1024.0 * 1024.0),
+        2,
+    ))
+}
+
+fn summarize_step_latencies(samples: &mut [f64]) -> (f64, Value) {
+    let avg_ms = if samples.is_empty() {
+        0.0
+    } else {
+        samples.iter().sum::<f64>() / samples.len() as f64
+    };
+    (avg_ms, percentile_summary(samples))
+}
+
+fn percentile_summary(samples: &mut [f64]) -> Value {
+    samples.sort_by(f64::total_cmp);
+    let percentile = |p: f64| {
+        if samples.is_empty() {
+            return 0.0;
+        }
+        let index = ((samples.len() as f64 * p).ceil() as usize)
+            .saturating_sub(1)
+            .min(samples.len() - 1);
+        round_decimals(samples[index], 3)
+    };
+    json!({
+        "p50": percentile(0.50),
+        "p95": percentile(0.95),
+        "p99": percentile(0.99),
+    })
+}
+
 fn main() {
     match run_cli() {
         Ok(val) => match serde_json::to_string_pretty(&val) {
@@ -313,5 +373,50 @@ fn main() {
             );
             std::process::exit(1);
         }
+    }
+}
+
+#[cfg(test)]
+mod benchmark_tests {
+    use super::{
+        fresh_process_rss_mb, parse_proc_statm_resident_pages, percentile_summary,
+        summarize_step_latencies,
+    };
+    use aurex_core::EngineResult;
+
+    #[test]
+    fn percentile_summary_reports_nearest_rank_values() {
+        let mut empty: [f64; 0] = [];
+        let empty_summary = percentile_summary(&mut empty);
+        assert_eq!(empty_summary["p50"], 0.0);
+        assert_eq!(empty_summary["p95"], 0.0);
+        assert_eq!(empty_summary["p99"], 0.0);
+
+        let mut values = [9.0, 1.0, 5.0, 2.0, 10.0, 3.0, 8.0, 4.0, 7.0, 6.0];
+        let (avg, summary) = summarize_step_latencies(&mut values);
+        assert!((avg - 5.5).abs() < 1e-9);
+        assert_eq!(summary["p50"], 5.0);
+        assert_eq!(summary["p95"], 10.0);
+        assert_eq!(summary["p99"], 10.0);
+    }
+
+    #[test]
+    fn proc_statm_parser_handles_valid_and_invalid_input() {
+        assert_eq!(
+            parse_proc_statm_resident_pages("12345 4096 1024 100 0 2048 0"),
+            Some(4096)
+        );
+        assert_eq!(parse_proc_statm_resident_pages(""), None);
+        assert_eq!(parse_proc_statm_resident_pages("12345"), None);
+        assert_eq!(parse_proc_statm_resident_pages("12345 bad"), None);
+    }
+
+    #[test]
+    fn rss_reader_returns_a_fresh_process_measurement() -> EngineResult<()> {
+        let first = fresh_process_rss_mb()?;
+        let second = fresh_process_rss_mb()?;
+        assert!(first.is_finite() && first >= 0.0);
+        assert!(second.is_finite() && second >= 0.0);
+        Ok(())
     }
 }
