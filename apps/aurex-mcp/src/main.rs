@@ -61,6 +61,50 @@ impl JsonRpcResponse {
     }
 }
 
+/// Supported Model Context Protocol (MCP) versions in order of preference.
+pub const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2024-11-05", "2024-10-07"];
+
+/// Default protocol version used for negotiation counter-offers.
+pub const DEFAULT_PROTOCOL_VERSION: &str = "2024-11-05";
+
+/// Negotiate an MCP protocol version from client initialization parameters.
+///
+/// According to the MCP lifecycle specification:
+/// - If the client requests a supported version, that version is accepted.
+/// - If the client requests an unknown version string, the server counter-offers with `DEFAULT_PROTOCOL_VERSION`.
+/// - If the `protocolVersion` parameter is missing or not a string, a JSON-RPC error payload (`code: -32602`) is returned.
+pub fn negotiate_protocol_version(params: &Value) -> Result<&'static str, Value> {
+    let req_version = params.get("protocolVersion");
+    match req_version {
+        Some(Value::String(s)) => {
+            if s == "latest" {
+                return Ok(DEFAULT_PROTOCOL_VERSION);
+            }
+            if let Some(&matched) = SUPPORTED_PROTOCOL_VERSIONS.iter().find(|&&v| v == s) {
+                Ok(matched)
+            } else {
+                // MCP lifecycle specification: counter-offer a supported version when the client's requested version is unsupported.
+                Ok(DEFAULT_PROTOCOL_VERSION)
+            }
+        }
+        Some(_) => Err(json!({
+            "code": -32602,
+            "message": "Invalid 'protocolVersion' parameter: expected a string",
+            "data": {
+                "reason": "INVALID_PROTOCOL_VERSION_TYPE"
+            }
+        })),
+        None => Err(json!({
+            "code": -32602,
+            "message": "Missing required 'protocolVersion' parameter in initialize request",
+            "data": {
+                "reason": "MISSING_PROTOCOL_VERSION",
+                "supported": SUPPORTED_PROTOCOL_VERSIONS,
+            }
+        })),
+    }
+}
+
 fn command_request(command_id: &str, params: Value) -> CommandRequest {
     CommandRequest {
         command_id: command_id.to_owned(),
@@ -115,22 +159,28 @@ fn handle_rpc(
 ) -> Option<JsonRpcResponse> {
     let id = req.id?;
     match req.method.as_str() {
-        "initialize" => Some(JsonRpcResponse {
-            jsonrpc: "2.0",
-            id,
-            result: Some(json!({
-                "protocolVersion": "2024-11-05",
-                "capabilities": {
-                    "tools": { "listChanged": false },
-                    "resources": { "subscribe": false, "listChanged": false }
-                },
-                "serverInfo": {
-                    "name": "dorex-mcp",
-                    "version": env!("CARGO_PKG_VERSION")
-                }
-            })),
-            error: None,
-        }),
+        "initialize" => {
+            let negotiated_version = match negotiate_protocol_version(&req.params) {
+                Ok(version) => version,
+                Err(error) => return Some(JsonRpcResponse::failure(id, error)),
+            };
+            Some(JsonRpcResponse {
+                jsonrpc: "2.0",
+                id,
+                result: Some(json!({
+                    "protocolVersion": negotiated_version,
+                    "capabilities": {
+                        "tools": { "listChanged": false },
+                        "resources": { "subscribe": false, "listChanged": false }
+                    },
+                    "serverInfo": {
+                        "name": "dorex-mcp",
+                        "version": env!("CARGO_PKG_VERSION")
+                    }
+                })),
+                error: None,
+            })
+        }
         "tools/list" => {
             let tools: Vec<Value> = session
                 .engine
@@ -257,7 +307,7 @@ fn run_mcp() -> EngineResult<()> {
                 jsonrpc: Some("2.0".into()),
                 id: Some(json!(1)),
                 method: "initialize".into(),
-                params: json!({}),
+                params: json!({ "protocolVersion": DEFAULT_PROTOCOL_VERSION }),
             },
         );
         let list = handle_rpc(

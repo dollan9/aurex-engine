@@ -1,9 +1,17 @@
 #![forbid(unsafe_code)]
 
+use crate::schema::{
+    COMMAND_CATALOG_VERSION, COMMAND_SCHEMA_VERSION, JSON_SCHEMA_DRAFT_2020_12,
+    SchemaValidationError, validate_against_schema,
+};
 use aurex_core::CommandId;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+
+fn default_schema_version() -> String {
+    COMMAND_SCHEMA_VERSION.to_owned()
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -20,6 +28,8 @@ pub enum CommandPermission {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CommandMetadata {
     pub id: CommandId,
+    #[serde(default = "default_schema_version")]
+    pub schema_version: String,
     pub description: String,
     pub category: String,
     pub permission: CommandPermission,
@@ -29,6 +39,13 @@ pub struct CommandMetadata {
     pub input_schema: Value,
     pub output_schema: Value,
     pub examples: Vec<Value>,
+}
+
+impl CommandMetadata {
+    /// Validate a JSON parameter payload against this command's versioned input schema.
+    pub fn validate_params(&self, params: &Value) -> Result<(), SchemaValidationError> {
+        validate_against_schema(&self.id.0, &self.schema_version, &self.input_schema, params)
+    }
 }
 
 /// Machine-readable catalog of every command exposed across GUI, CLI, MCP, and API.
@@ -73,6 +90,26 @@ impl CommandRegistry {
     pub fn count(&self) -> usize {
         self.commands.len()
     }
+
+    #[must_use]
+    pub fn schema_version(&self) -> &'static str {
+        COMMAND_SCHEMA_VERSION
+    }
+
+    #[must_use]
+    pub fn catalog_version(&self) -> &'static str {
+        COMMAND_CATALOG_VERSION
+    }
+
+    /// Validate parameters for a registered command ID. Returns `None` if the command is unknown.
+    pub fn validate_command_params(
+        &self,
+        command_id: &str,
+        params: &Value,
+    ) -> Option<Result<(), SchemaValidationError>> {
+        self.get(command_id)
+            .map(|meta| meta.validate_params(params))
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -83,31 +120,78 @@ fn def(
     permission: CommandPermission,
     project_scoped: bool,
     supports_undo: bool,
-    input_schema: Value,
-    output_schema: Value,
+    input_props: Value,
+    input_required: &[&str],
+    output_props: Value,
+    output_required: &[&str],
     example: Value,
 ) -> CommandMetadata {
     CommandMetadata {
         id: CommandId::new(id),
+        schema_version: COMMAND_SCHEMA_VERSION.to_owned(),
         description: description.to_string(),
         category: category.to_string(),
         permission,
         project_scoped,
         supports_undo,
         supports_transaction: supports_undo,
-        input_schema,
-        output_schema,
+        input_schema: input_obj(id, input_props, input_required),
+        output_schema: output_obj(id, output_props, output_required),
         examples: vec![example],
     }
 }
 
-fn obj(props: Value, required: &[&str]) -> Value {
+fn input_obj(id: &str, props: Value, required: &[&str]) -> Value {
     json!({
+        "$schema": JSON_SCHEMA_DRAFT_2020_12,
+        "$id": format!("https://dorex.engine/schemas/commands/{id}/input/v{COMMAND_SCHEMA_VERSION}.json"),
+        "x-schema-version": COMMAND_SCHEMA_VERSION,
+        "type": "object",
+        "properties": props,
+        "required": required,
+        "additionalProperties": false
+    })
+}
+
+fn output_obj(id: &str, props: Value, required: &[&str]) -> Value {
+    json!({
+        "$schema": JSON_SCHEMA_DRAFT_2020_12,
+        "$id": format!("https://dorex.engine/schemas/commands/{id}/output/v{COMMAND_SCHEMA_VERSION}.json"),
+        "x-schema-version": COMMAND_SCHEMA_VERSION,
         "type": "object",
         "properties": props,
         "required": required
     })
 }
+
+fn non_empty_str() -> Value {
+    json!({ "type": "string", "minLength": 1 })
+}
+
+fn uuid_str() -> Value {
+    json!({ "type": "string", "format": "uuid" })
+}
+
+fn vec3_schema() -> Value {
+    json!({
+        "type": "array",
+        "items": { "type": "number" },
+        "minItems": 3,
+        "maxItems": 3
+    })
+}
+
+fn vec2_schema() -> Value {
+    json!({
+        "type": "array",
+        "items": { "type": "number" },
+        "minItems": 2,
+        "maxItems": 2
+    })
+}
+
+const EXAMPLE_UUID: &str = "00000000-0000-4000-8000-000000000001";
+const EXAMPLE_UUID_2: &str = "00000000-0000-4000-8000-000000000002";
 
 fn builtin_commands() -> Vec<CommandMetadata> {
     vec![
@@ -118,8 +202,23 @@ fn builtin_commands() -> Vec<CommandMetadata> {
             CommandPermission::ReadOnly,
             false,
             false,
-            obj(json!({}), &[]),
-            obj(json!({"project_loaded": {"type": "boolean"}}), &[]),
+            json!({}),
+            &[],
+            json!({
+                "project_loaded": { "type": "boolean" },
+                "project_name": { "type": ["string", "null"] },
+                "entity_count": { "type": "integer" },
+                "playing": { "type": "boolean" },
+                "registered_commands": { "type": "integer" },
+                "schema_version": { "type": "string" },
+                "catalog_version": { "type": "string" }
+            }),
+            &[
+                "project_loaded",
+                "entity_count",
+                "playing",
+                "registered_commands",
+            ],
             json!({}),
         ),
         def(
@@ -129,8 +228,14 @@ fn builtin_commands() -> Vec<CommandMetadata> {
             CommandPermission::ReadOnly,
             false,
             false,
-            obj(json!({}), &[]),
-            obj(json!({"commands": {"type": "array"}}), &[]),
+            json!({}),
+            &[],
+            json!({
+                "schema_version": { "type": "string" },
+                "catalog_version": { "type": "string" },
+                "commands": { "type": "array", "items": { "type": "object" } }
+            }),
+            &["schema_version", "catalog_version", "commands"],
             json!({}),
         ),
         def(
@@ -140,12 +245,36 @@ fn builtin_commands() -> Vec<CommandMetadata> {
             CommandPermission::ProjectAdmin,
             false,
             false,
-            obj(
-                json!({"name": {"type": "string"}, "location": {"type": "string"}, "template": {"type": "string"}, "starter_content": {"type": "boolean"}}),
-                &["name", "location"],
-            ),
-            obj(json!({"project_root": {"type": "string"}}), &[]),
-            json!({"name": "MyGame", "location": "/tmp", "template": "empty_project"}),
+            json!({
+                "name": non_empty_str(),
+                "location": non_empty_str(),
+                "template": {
+                    "type": "string",
+                    "enum": [
+                        "empty_project",
+                        "first_person",
+                        "third_person",
+                        "top_down",
+                        "open_world",
+                        "survival",
+                        "rpg",
+                        "sandbox",
+                        "simulation",
+                        "living_world",
+                        "multiplayer",
+                        "custom_template"
+                    ]
+                },
+                "starter_content": { "type": "boolean" }
+            }),
+            &["name", "location"],
+            json!({
+                "project_root": { "type": "string" },
+                "project_id": { "type": "string" },
+                "name": { "type": "string" }
+            }),
+            &["project_root", "project_id", "name"],
+            json!({"name": "MyGame", "location": "/tmp", "template": "empty_project", "starter_content": false}),
         ),
         def(
             "project.open",
@@ -154,8 +283,10 @@ fn builtin_commands() -> Vec<CommandMetadata> {
             CommandPermission::ProjectAdmin,
             false,
             false,
-            obj(json!({"path": {"type": "string"}}), &["path"]),
-            obj(json!({"name": {"type": "string"}}), &[]),
+            json!({"path": non_empty_str()}),
+            &["path"],
+            json!({"project_root": { "type": "string" }, "name": { "type": ["string", "null"] }}),
+            &["project_root"],
             json!({"path": "/tmp/mygame"}),
         ),
         def(
@@ -165,8 +296,14 @@ fn builtin_commands() -> Vec<CommandMetadata> {
             CommandPermission::ReadOnly,
             true,
             false,
-            obj(json!({}), &[]),
-            obj(json!({"manifest": {"type": "object"}}), &[]),
+            json!({}),
+            &[],
+            json!({
+                "project_root": { "type": ["string", "null"] },
+                "manifest": { "type": ["object", "null"] },
+                "asset_count": { "type": "integer" }
+            }),
+            &["asset_count"],
             json!({}),
         ),
         def(
@@ -176,12 +313,15 @@ fn builtin_commands() -> Vec<CommandMetadata> {
             CommandPermission::ProjectAdmin,
             false,
             false,
-            obj(
-                json!({"source": {"type": "string"}, "dest_parent": {"type": "string"}, "new_name": {"type": "string"}}),
-                &["source", "dest_parent", "new_name"],
-            ),
-            obj(json!({"project_root": {"type": "string"}}), &[]),
-            json!({}),
+            json!({
+                "source": non_empty_str(),
+                "dest_parent": non_empty_str(),
+                "new_name": non_empty_str()
+            }),
+            &["source", "dest_parent", "new_name"],
+            json!({"project_root": { "type": "string" }, "project_id": { "type": "string" }}),
+            &["project_root", "project_id"],
+            json!({"source": "/tmp/mygame", "dest_parent": "/tmp", "new_name": "MyGameCopy"}),
         ),
         def(
             "project.rename",
@@ -190,12 +330,11 @@ fn builtin_commands() -> Vec<CommandMetadata> {
             CommandPermission::ProjectAdmin,
             false,
             false,
-            obj(
-                json!({"path": {"type": "string"}, "new_name": {"type": "string"}}),
-                &["path", "new_name"],
-            ),
-            obj(json!({"name": {"type": "string"}}), &[]),
-            json!({}),
+            json!({"path": non_empty_str(), "new_name": non_empty_str()}),
+            &["path", "new_name"],
+            json!({"name": { "type": "string" }}),
+            &["name"],
+            json!({"path": "/tmp/mygame", "new_name": "RenamedGame"}),
         ),
         def(
             "world.create",
@@ -204,11 +343,13 @@ fn builtin_commands() -> Vec<CommandMetadata> {
             CommandPermission::SceneWrite,
             true,
             true,
-            obj(
-                json!({"name": {"type": "string"}, "seed": {"type": "integer"}}),
-                &["name"],
-            ),
-            obj(json!({"world_id": {"type": "string"}}), &[]),
+            json!({
+                "name": non_empty_str(),
+                "seed": { "type": "integer", "minimum": 0 }
+            }),
+            &["name"],
+            json!({"world_id": { "type": "string" }, "path": { "type": "string" }}),
+            &["world_id", "path"],
             json!({"name": "Overworld", "seed": 42}),
         ),
         def(
@@ -218,8 +359,10 @@ fn builtin_commands() -> Vec<CommandMetadata> {
             CommandPermission::SceneWrite,
             true,
             false,
-            obj(json!({"path": {"type": "string"}}), &["path"]),
-            obj(json!({"entity_count": {"type": "integer"}}), &[]),
+            json!({"path": non_empty_str()}),
+            &["path"],
+            json!({"entity_count": { "type": "integer" }}),
+            &["entity_count"],
             json!({"path": "worlds/main.aurex_world.json"}),
         ),
         def(
@@ -229,8 +372,10 @@ fn builtin_commands() -> Vec<CommandMetadata> {
             CommandPermission::SceneWrite,
             true,
             false,
-            obj(json!({"path": {"type": "string"}}), &[]),
-            obj(json!({"saved_path": {"type": "string"}}), &[]),
+            json!({"path": non_empty_str()}),
+            &[],
+            json!({"saved_path": { "type": "string" }}),
+            &["saved_path"],
             json!({}),
         ),
         def(
@@ -240,8 +385,10 @@ fn builtin_commands() -> Vec<CommandMetadata> {
             CommandPermission::ReadOnly,
             true,
             false,
-            obj(json!({}), &[]),
-            obj(json!({"entities": {"type": "array"}}), &[]),
+            json!({}),
+            &[],
+            json!({"world": { "type": "object" }}),
+            &["world"],
             json!({}),
         ),
         def(
@@ -251,12 +398,55 @@ fn builtin_commands() -> Vec<CommandMetadata> {
             CommandPermission::SceneWrite,
             true,
             true,
-            obj(
-                json!({"seed": {"type": "integer"}, "size_chunks": {"type": "integer"}}),
-                &[],
-            ),
-            obj(json!({"generated": {"type": "boolean"}}), &[]),
-            json!({"seed": 1337, "size_chunks": 8}),
+            json!({
+                "seed": { "type": "integer", "minimum": 0 },
+                "size_chunks": { "type": "integer", "minimum": 1, "maximum": 16 }
+            }),
+            &[],
+            json!({
+                "generated": { "type": "boolean" },
+                "seed": { "type": "integer" },
+                "settlements": { "type": "integer" },
+                "buildings": { "type": "integer" },
+                "factions": { "type": "integer" },
+                "scatter_instances": { "type": "integer" }
+            }),
+            &["generated", "seed"],
+            json!({"seed": 1337, "size_chunks": 4}),
+        ),
+        def(
+            "terrain.sculpt",
+            "World",
+            "Apply a terrain sculpting, splat material painting, or voxel excavation brush stroke at a world position.",
+            CommandPermission::SceneWrite,
+            true,
+            false,
+            json!({
+                "position": vec3_schema(),
+                "brush_kind": {
+                    "type": "string",
+                    "enum": ["raise", "lower", "smooth", "flatten", "paint_material", "dig_voxel"]
+                },
+                "radius": { "type": "number", "exclusiveMinimum": 0.0 },
+                "strength": { "type": "number", "minimum": 0.0 },
+                "target_height": { "type": "number" },
+                "material_channel": { "type": "integer", "minimum": 0, "maximum": 3 },
+                "falloff": { "type": "number", "minimum": 0.0, "maximum": 1.0 }
+            }),
+            &["position"],
+            json!({
+                "modified_samples": { "type": "integer" },
+                "chunk_count": { "type": "integer" },
+                "sampled_height": { "type": "number" },
+                "brush_kind": { "type": "string" }
+            }),
+            &[
+                "modified_samples",
+                "chunk_count",
+                "sampled_height",
+                "brush_kind",
+            ],
+            json!({"position": [0.0, 0.0, 0.0], "brush_kind": "raise", "radius": 4.0, "strength": 1.0}),
         ),
         def(
             "asset.import",
@@ -265,12 +455,14 @@ fn builtin_commands() -> Vec<CommandMetadata> {
             CommandPermission::AssetWrite,
             true,
             false,
-            obj(
-                json!({"source_path": {"type": "string"}, "tags": {"type": "array"}}),
-                &["source_path"],
-            ),
-            obj(json!({"asset_id": {"type": "string"}}), &[]),
-            json!({"source_path": "crate.glb"}),
+            json!({
+                "source_path": non_empty_str(),
+                "tags": { "type": "array", "items": { "type": "string" } }
+            }),
+            &["source_path"],
+            json!({"asset_id": { "type": "string" }, "metadata": { "type": "object" }}),
+            &["asset_id", "metadata"],
+            json!({"source_path": "crate.glb", "tags": ["prop"]}),
         ),
         def(
             "asset.inspect",
@@ -279,9 +471,11 @@ fn builtin_commands() -> Vec<CommandMetadata> {
             CommandPermission::ReadOnly,
             true,
             false,
-            obj(json!({"asset_id": {"type": "string"}}), &["asset_id"]),
-            obj(json!({"metadata": {"type": "object"}}), &[]),
-            json!({}),
+            json!({"asset_id": uuid_str()}),
+            &["asset_id"],
+            json!({"metadata": { "type": "object" }}),
+            &["metadata"],
+            json!({"asset_id": EXAMPLE_UUID}),
         ),
         def(
             "asset.list",
@@ -290,8 +484,10 @@ fn builtin_commands() -> Vec<CommandMetadata> {
             CommandPermission::ReadOnly,
             true,
             false,
-            obj(json!({}), &[]),
-            obj(json!({"assets": {"type": "array"}}), &[]),
+            json!({}),
+            &[],
+            json!({"assets": { "type": "array", "items": { "type": "object" } }}),
+            &["assets"],
             json!({}),
         ),
         def(
@@ -301,9 +497,15 @@ fn builtin_commands() -> Vec<CommandMetadata> {
             CommandPermission::AssetWrite,
             true,
             false,
-            obj(json!({"asset_id": {"type": "string"}}), &["asset_id"]),
-            obj(json!({"optimized": {"type": "boolean"}}), &[]),
-            json!({}),
+            json!({"asset_id": uuid_str()}),
+            &["asset_id"],
+            json!({
+                "optimized": { "type": "boolean" },
+                "asset_id": { "type": "string" },
+                "byte_size": { "type": "integer" }
+            }),
+            &["optimized", "asset_id"],
+            json!({"asset_id": EXAMPLE_UUID}),
         ),
         def(
             "entity.create",
@@ -312,11 +514,18 @@ fn builtin_commands() -> Vec<CommandMetadata> {
             CommandPermission::SceneWrite,
             true,
             true,
-            obj(
-                json!({"name": {"type": "string"}, "position": {"type": "array"}, "primitive": {"type": "string"}, "asset_id": {"type": "string"}}),
-                &["name"],
-            ),
-            obj(json!({"entity_uuid": {"type": "string"}}), &[]),
+            json!({
+                "name": non_empty_str(),
+                "position": vec3_schema(),
+                "primitive": {
+                    "type": "string",
+                    "enum": ["none", "cube", "sphere", "capsule", "cylinder", "plane", "cone"]
+                },
+                "asset_id": uuid_str()
+            }),
+            &["name"],
+            json!({"entity_uuid": { "type": "string" }}),
+            &["entity_uuid"],
             json!({"name": "Crate", "position": [0.0, 1.0, 0.0], "primitive": "cube"}),
         ),
         def(
@@ -326,9 +535,11 @@ fn builtin_commands() -> Vec<CommandMetadata> {
             CommandPermission::SceneWrite,
             true,
             true,
-            obj(json!({"entity_uuid": {"type": "string"}}), &["entity_uuid"]),
-            obj(json!({"deleted": {"type": "boolean"}}), &[]),
-            json!({}),
+            json!({"entity_uuid": uuid_str()}),
+            &["entity_uuid"],
+            json!({"deleted": { "type": "boolean" }}),
+            &["deleted"],
+            json!({"entity_uuid": EXAMPLE_UUID}),
         ),
         def(
             "entity.transform",
@@ -337,12 +548,16 @@ fn builtin_commands() -> Vec<CommandMetadata> {
             CommandPermission::SceneWrite,
             true,
             true,
-            obj(
-                json!({"entity_uuid": {"type": "string"}, "position": {"type": "array"}, "rotation_deg": {"type": "array"}, "scale": {"type": "array"}}),
-                &["entity_uuid"],
-            ),
-            obj(json!({"transform": {"type": "object"}}), &[]),
-            json!({}),
+            json!({
+                "entity_uuid": uuid_str(),
+                "position": vec3_schema(),
+                "rotation_deg": vec3_schema(),
+                "scale": vec3_schema()
+            }),
+            &["entity_uuid"],
+            json!({"transform": { "type": "object" }}),
+            &["transform"],
+            json!({"entity_uuid": EXAMPLE_UUID, "position": [1.0, 2.0, 3.0]}),
         ),
         def(
             "entity.add_component",
@@ -351,12 +566,11 @@ fn builtin_commands() -> Vec<CommandMetadata> {
             CommandPermission::SceneWrite,
             true,
             true,
-            obj(
-                json!({"entity_uuid": {"type": "string"}, "type_id": {"type": "string"}}),
-                &["entity_uuid", "type_id"],
-            ),
-            obj(json!({"attached": {"type": "boolean"}}), &[]),
-            json!({}),
+            json!({"entity_uuid": uuid_str(), "type_id": non_empty_str()}),
+            &["entity_uuid", "type_id"],
+            json!({"attached": { "type": "boolean" }}),
+            &["attached"],
+            json!({"entity_uuid": EXAMPLE_UUID, "type_id": "aurex.mesh_renderer"}),
         ),
         def(
             "entity.remove_component",
@@ -365,12 +579,11 @@ fn builtin_commands() -> Vec<CommandMetadata> {
             CommandPermission::SceneWrite,
             true,
             true,
-            obj(
-                json!({"entity_uuid": {"type": "string"}, "type_id": {"type": "string"}}),
-                &["entity_uuid", "type_id"],
-            ),
-            obj(json!({"removed": {"type": "boolean"}}), &[]),
-            json!({}),
+            json!({"entity_uuid": uuid_str(), "type_id": non_empty_str()}),
+            &["entity_uuid", "type_id"],
+            json!({"removed": { "type": "boolean" }}),
+            &["removed"],
+            json!({"entity_uuid": EXAMPLE_UUID, "type_id": "aurex.mesh_renderer"}),
         ),
         def(
             "entity.set_property",
@@ -379,12 +592,21 @@ fn builtin_commands() -> Vec<CommandMetadata> {
             CommandPermission::SceneWrite,
             true,
             true,
-            obj(
-                json!({"entity_uuid": {"type": "string"}, "type_id": {"type": "string"}, "field": {"type": "string"}, "value": {}}),
-                &["entity_uuid", "type_id", "field", "value"],
-            ),
-            obj(json!({"updated": {"type": "boolean"}}), &[]),
-            json!({}),
+            json!({
+                "entity_uuid": uuid_str(),
+                "type_id": non_empty_str(),
+                "field": non_empty_str(),
+                "value": {}
+            }),
+            &["entity_uuid", "type_id", "field", "value"],
+            json!({"updated": { "type": "boolean" }}),
+            &["updated"],
+            json!({
+                "entity_uuid": EXAMPLE_UUID,
+                "type_id": "aurex.mesh_renderer",
+                "field": "visible",
+                "value": { "Bool": true }
+            }),
         ),
         def(
             "entity.inspect",
@@ -393,9 +615,11 @@ fn builtin_commands() -> Vec<CommandMetadata> {
             CommandPermission::ReadOnly,
             true,
             false,
-            obj(json!({"entity_uuid": {"type": "string"}}), &["entity_uuid"]),
-            obj(json!({"entity": {"type": "object"}}), &[]),
-            json!({}),
+            json!({"entity_uuid": uuid_str()}),
+            &["entity_uuid"],
+            json!({"entity": { "type": "object" }}),
+            &["entity"],
+            json!({"entity_uuid": EXAMPLE_UUID}),
         ),
         def(
             "component.register",
@@ -404,12 +628,36 @@ fn builtin_commands() -> Vec<CommandMetadata> {
             CommandPermission::ScriptWrite,
             true,
             true,
-            obj(
-                json!({"type_id": {"type": "string"}, "display_name": {"type": "string"}, "category": {"type": "string"}, "fields": {"type": "array"}}),
-                &["type_id", "display_name"],
-            ),
-            obj(json!({"registered": {"type": "boolean"}}), &[]),
-            json!({}),
+            json!({
+                "type_id": non_empty_str(),
+                "display_name": non_empty_str(),
+                "category": non_empty_str(),
+                "fields": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "name": non_empty_str(),
+                            "display_name": non_empty_str(),
+                            "kind": {
+                                "type": "string",
+                                "enum": ["bool", "int", "float", "string", "vec3"]
+                            }
+                        },
+                        "required": ["name"],
+                        "additionalProperties": false
+                    }
+                }
+            }),
+            &["type_id", "display_name"],
+            json!({"registered": { "type": "boolean" }}),
+            &["registered"],
+            json!({
+                "type_id": "game.health",
+                "display_name": "Health",
+                "category": "Gameplay",
+                "fields": [{"name": "hp", "kind": "float"}]
+            }),
         ),
         def(
             "component.list",
@@ -418,8 +666,10 @@ fn builtin_commands() -> Vec<CommandMetadata> {
             CommandPermission::ReadOnly,
             true,
             false,
-            obj(json!({}), &[]),
-            obj(json!({"components": {"type": "array"}}), &[]),
+            json!({}),
+            &[],
+            json!({"components": { "type": "array", "items": { "type": "object" } }}),
+            &["components"],
             json!({}),
         ),
         def(
@@ -429,11 +679,10 @@ fn builtin_commands() -> Vec<CommandMetadata> {
             CommandPermission::ScriptWrite,
             true,
             false,
-            obj(
-                json!({"name": {"type": "string"}, "code": {"type": "string"}}),
-                &["name"],
-            ),
-            obj(json!({"path": {"type": "string"}}), &[]),
+            json!({"name": non_empty_str(), "code": { "type": "string" }}),
+            &["name"],
+            json!({"path": { "type": "string" }}),
+            &["path"],
             json!({"name": "spin_cube"}),
         ),
         def(
@@ -443,11 +692,10 @@ fn builtin_commands() -> Vec<CommandMetadata> {
             CommandPermission::ScriptWrite,
             true,
             false,
-            obj(json!({}), &[]),
-            obj(
-                json!({"success": {"type": "boolean"}, "diagnostics": {"type": "array"}}),
-                &[],
-            ),
+            json!({}),
+            &[],
+            json!({"success": { "type": "boolean" }, "diagnostics": { "type": "array" }}),
+            &["success", "diagnostics"],
             json!({}),
         ),
         def(
@@ -457,8 +705,10 @@ fn builtin_commands() -> Vec<CommandMetadata> {
             CommandPermission::ScriptWrite,
             true,
             true,
-            obj(json!({"name": {"type": "string"}}), &["name"]),
-            obj(json!({"graph_path": {"type": "string"}}), &[]),
+            json!({"name": non_empty_str()}),
+            &["name"],
+            json!({"graph_path": { "type": "string" }}),
+            &["graph_path"],
             json!({"name": "DoorTrigger"}),
         ),
         def(
@@ -468,12 +718,17 @@ fn builtin_commands() -> Vec<CommandMetadata> {
             CommandPermission::ScriptWrite,
             true,
             true,
-            obj(
-                json!({"graph_path": {"type": "string"}, "node_kind": {"type": "string"}, "position": {"type": "array"}, "config": {"type": "object"}}),
-                &["graph_path", "node_kind"],
-            ),
-            obj(json!({"node_id": {"type": "string"}}), &[]),
-            json!({}),
+            json!({
+                "graph_path": non_empty_str(),
+                "node_kind": non_empty_str(),
+                "node_id": non_empty_str(),
+                "position": vec2_schema(),
+                "config": { "type": "object" }
+            }),
+            &["graph_path", "node_kind"],
+            json!({"node_id": { "type": "string" }}),
+            &["node_id"],
+            json!({"graph_path": "blueprints/door_trigger.aurex_bp.json", "node_kind": "Branch", "position": [120.0, 80.0]}),
         ),
         def(
             "blueprint.connect_nodes",
@@ -482,12 +737,23 @@ fn builtin_commands() -> Vec<CommandMetadata> {
             CommandPermission::ScriptWrite,
             true,
             true,
-            obj(
-                json!({"graph_path": {"type": "string"}, "from_node": {"type": "string"}, "from_pin": {"type": "string"}, "to_node": {"type": "string"}, "to_pin": {"type": "string"}}),
-                &["graph_path", "from_node", "from_pin", "to_node", "to_pin"],
-            ),
-            obj(json!({"connected": {"type": "boolean"}}), &[]),
-            json!({}),
+            json!({
+                "graph_path": non_empty_str(),
+                "from_node": non_empty_str(),
+                "from_pin": non_empty_str(),
+                "to_node": non_empty_str(),
+                "to_pin": non_empty_str()
+            }),
+            &["graph_path", "from_node", "from_pin", "to_node", "to_pin"],
+            json!({"connected": { "type": "boolean" }}),
+            &["connected"],
+            json!({
+                "graph_path": "blueprints/door_trigger.aurex_bp.json",
+                "from_node": "node_1",
+                "from_pin": "exec_out",
+                "to_node": "node_2",
+                "to_pin": "exec_in"
+            }),
         ),
         def(
             "blueprint.inspect",
@@ -496,9 +762,11 @@ fn builtin_commands() -> Vec<CommandMetadata> {
             CommandPermission::ReadOnly,
             true,
             false,
-            obj(json!({"graph_path": {"type": "string"}}), &["graph_path"]),
-            obj(json!({"graph": {"type": "object"}}), &[]),
-            json!({}),
+            json!({"graph_path": non_empty_str()}),
+            &["graph_path"],
+            json!({"graph": { "type": "object" }}),
+            &["graph"],
+            json!({"graph_path": "blueprints/door_trigger.aurex_bp.json"}),
         ),
         def(
             "npc.create",
@@ -507,12 +775,16 @@ fn builtin_commands() -> Vec<CommandMetadata> {
             CommandPermission::SimulationControl,
             true,
             true,
-            obj(
-                json!({"name": {"type": "string"}, "entity_uuid": {"type": "string"}, "species": {"type": "string"}}),
-                &["name"],
-            ),
-            obj(json!({"npc_id": {"type": "string"}}), &[]),
-            json!({}),
+            json!({
+                "name": non_empty_str(),
+                "entity_uuid": uuid_str(),
+                "species": non_empty_str(),
+                "randomize": { "type": "boolean" }
+            }),
+            &["name"],
+            json!({"npc_id": { "type": "string" }}),
+            &["npc_id"],
+            json!({"name": "Scout", "species": "human"}),
         ),
         def(
             "npc.configure",
@@ -521,12 +793,24 @@ fn builtin_commands() -> Vec<CommandMetadata> {
             CommandPermission::SimulationControl,
             true,
             true,
-            obj(
-                json!({"npc_id": {"type": "string"}, "fields": {"type": "object"}}),
-                &["npc_id", "fields"],
-            ),
-            obj(json!({"updated": {"type": "boolean"}}), &[]),
-            json!({}),
+            json!({
+                "npc_id": uuid_str(),
+                "fields": {
+                    "type": "object",
+                    "properties": {
+                        "aggression": { "type": "number" },
+                        "empathy": { "type": "number" },
+                        "courage": { "type": "number" },
+                        "occupation": { "type": "string" },
+                        "brain_graph_id": { "type": "string" }
+                    },
+                    "additionalProperties": false
+                }
+            }),
+            &["npc_id", "fields"],
+            json!({"updated": { "type": "boolean" }}),
+            &["updated"],
+            json!({"npc_id": EXAMPLE_UUID, "fields": {"aggression": 0.4, "occupation": "Guard"}}),
         ),
         def(
             "npc.inspect",
@@ -535,9 +819,11 @@ fn builtin_commands() -> Vec<CommandMetadata> {
             CommandPermission::ReadOnly,
             true,
             false,
-            obj(json!({"npc_id": {"type": "string"}}), &["npc_id"]),
-            obj(json!({"npc": {"type": "object"}}), &[]),
-            json!({}),
+            json!({"npc_id": uuid_str()}),
+            &["npc_id"],
+            json!({"npc": { "type": "object" }}),
+            &["npc"],
+            json!({"npc_id": EXAMPLE_UUID}),
         ),
         def(
             "brain.create_graph",
@@ -546,9 +832,11 @@ fn builtin_commands() -> Vec<CommandMetadata> {
             CommandPermission::ScriptWrite,
             true,
             true,
-            obj(json!({"name": {"type": "string"}}), &["name"]),
-            obj(json!({"graph_path": {"type": "string"}}), &[]),
-            json!({}),
+            json!({"name": non_empty_str()}),
+            &["name"],
+            json!({"graph_path": { "type": "string" }}),
+            &["graph_path"],
+            json!({"name": "GuardBrain"}),
         ),
         def(
             "brain.add_node",
@@ -557,12 +845,11 @@ fn builtin_commands() -> Vec<CommandMetadata> {
             CommandPermission::ScriptWrite,
             true,
             true,
-            obj(
-                json!({"graph_path": {"type": "string"}, "node_kind": {"type": "string"}}),
-                &["graph_path", "node_kind"],
-            ),
-            obj(json!({"node_id": {"type": "string"}}), &[]),
-            json!({}),
+            json!({"graph_path": non_empty_str(), "node_kind": non_empty_str()}),
+            &["graph_path", "node_kind"],
+            json!({"node_id": { "type": "string" }}),
+            &["node_id"],
+            json!({"graph_path": "brains/guardbrain.aurex_brain.json", "node_kind": "Perception"}),
         ),
         def(
             "faction.create",
@@ -571,12 +858,11 @@ fn builtin_commands() -> Vec<CommandMetadata> {
             CommandPermission::SimulationControl,
             true,
             true,
-            obj(
-                json!({"name": {"type": "string"}, "ideology": {"type": "string"}}),
-                &["name"],
-            ),
-            obj(json!({"faction_id": {"type": "string"}}), &[]),
-            json!({}),
+            json!({"name": non_empty_str(), "ideology": non_empty_str()}),
+            &["name"],
+            json!({"faction_id": { "type": "string" }}),
+            &["faction_id"],
+            json!({"name": "Iron Guild", "ideology": "Mercantile"}),
         ),
         def(
             "simulation.start",
@@ -585,9 +871,11 @@ fn builtin_commands() -> Vec<CommandMetadata> {
             CommandPermission::SimulationControl,
             true,
             false,
-            obj(json!({"headless": {"type": "boolean"}}), &[]),
-            obj(json!({"running": {"type": "boolean"}}), &[]),
-            json!({}),
+            json!({"headless": { "type": "boolean" }}),
+            &[],
+            json!({"running": { "type": "boolean" }, "headless": { "type": "boolean" }}),
+            &["running"],
+            json!({"headless": true}),
         ),
         def(
             "simulation.pause",
@@ -596,8 +884,10 @@ fn builtin_commands() -> Vec<CommandMetadata> {
             CommandPermission::SimulationControl,
             true,
             false,
-            obj(json!({}), &[]),
-            obj(json!({"paused": {"type": "boolean"}}), &[]),
+            json!({}),
+            &[],
+            json!({"paused": { "type": "boolean" }}),
+            &["paused"],
             json!({}),
         ),
         def(
@@ -607,11 +897,10 @@ fn builtin_commands() -> Vec<CommandMetadata> {
             CommandPermission::SimulationControl,
             true,
             false,
-            obj(json!({"seconds": {"type": "number"}}), &["seconds"]),
-            obj(
-                json!({"sim_tick": {"type": "integer"}, "elapsed_sim_seconds": {"type": "number"}}),
-                &[],
-            ),
+            json!({"seconds": { "type": "number", "minimum": 0.0 }}),
+            &["seconds"],
+            json!({"sim_tick": { "type": "integer" }, "elapsed_sim_seconds": { "type": "number" }}),
+            &["sim_tick", "elapsed_sim_seconds"],
             json!({"seconds": 3600.0}),
         ),
         def(
@@ -621,8 +910,16 @@ fn builtin_commands() -> Vec<CommandMetadata> {
             CommandPermission::ReadOnly,
             true,
             false,
-            obj(json!({}), &[]),
-            obj(json!({"summary": {"type": "object"}}), &[]),
+            json!({}),
+            &[],
+            json!({
+                "sim_tick": { "type": "integer" },
+                "elapsed_sim_seconds": { "type": "number" },
+                "paused": { "type": "boolean" },
+                "npc_count": { "type": "integer" },
+                "faction_count": { "type": "integer" }
+            }),
+            &["sim_tick", "elapsed_sim_seconds", "paused"],
             json!({}),
         ),
         def(
@@ -632,12 +929,11 @@ fn builtin_commands() -> Vec<CommandMetadata> {
             CommandPermission::SceneWrite,
             true,
             false,
-            obj(
-                json!({"entity_uuids": {"type": "array"}}),
-                &["entity_uuids"],
-            ),
-            obj(json!({"selected_count": {"type": "integer"}}), &[]),
-            json!({}),
+            json!({"entity_uuids": { "type": "array", "items": uuid_str() }}),
+            &["entity_uuids"],
+            json!({"selected_count": { "type": "integer" }}),
+            &["selected_count"],
+            json!({"entity_uuids": [EXAMPLE_UUID]}),
         ),
         def(
             "editor.viewport",
@@ -646,12 +942,11 @@ fn builtin_commands() -> Vec<CommandMetadata> {
             CommandPermission::SceneWrite,
             false,
             false,
-            obj(
-                json!({"render_mode": {"type": "string"}, "capture_path": {"type": "string"}}),
-                &[],
-            ),
-            obj(json!({"ok": {"type": "boolean"}}), &[]),
-            json!({}),
+            json!({"render_mode": non_empty_str(), "capture_path": non_empty_str()}),
+            &[],
+            json!({"ok": { "type": "boolean" }, "render_mode": { "type": "string" }}),
+            &["ok"],
+            json!({"render_mode": "lit"}),
         ),
         def(
             "editor.undo",
@@ -660,8 +955,10 @@ fn builtin_commands() -> Vec<CommandMetadata> {
             CommandPermission::SceneWrite,
             true,
             false,
-            obj(json!({}), &[]),
-            obj(json!({"undone": {"type": "boolean"}}), &[]),
+            json!({}),
+            &[],
+            json!({"undone": { "type": "boolean" }}),
+            &["undone"],
             json!({}),
         ),
         def(
@@ -671,8 +968,10 @@ fn builtin_commands() -> Vec<CommandMetadata> {
             CommandPermission::SceneWrite,
             true,
             false,
-            obj(json!({}), &[]),
-            obj(json!({"redone": {"type": "boolean"}}), &[]),
+            json!({}),
+            &[],
+            json!({"redone": { "type": "boolean" }}),
+            &["redone"],
             json!({}),
         ),
         def(
@@ -682,8 +981,10 @@ fn builtin_commands() -> Vec<CommandMetadata> {
             CommandPermission::SimulationControl,
             true,
             false,
-            obj(json!({}), &[]),
-            obj(json!({"playing": {"type": "boolean"}}), &[]),
+            json!({}),
+            &[],
+            json!({"playing": { "type": "boolean" }}),
+            &["playing"],
             json!({}),
         ),
         def(
@@ -693,8 +994,10 @@ fn builtin_commands() -> Vec<CommandMetadata> {
             CommandPermission::SimulationControl,
             true,
             false,
-            obj(json!({}), &[]),
-            obj(json!({"playing": {"type": "boolean"}}), &[]),
+            json!({}),
+            &[],
+            json!({"playing": { "type": "boolean" }}),
+            &["playing"],
             json!({}),
         ),
         def(
@@ -704,11 +1007,14 @@ fn builtin_commands() -> Vec<CommandMetadata> {
             CommandPermission::BuildExport,
             true,
             false,
-            obj(
-                json!({"platform": {"type": "string"}, "profile": {"type": "string"}, "output_dir": {"type": "string"}}),
-                &[],
-            ),
-            obj(json!({"output_dir": {"type": "string"}}), &[]),
+            json!({
+                "platform": non_empty_str(),
+                "profile": non_empty_str(),
+                "output_dir": non_empty_str()
+            }),
+            &[],
+            json!({"output_dir": { "type": "string" }, "platform": { "type": "string" }}),
+            &["output_dir"],
             json!({"platform": "linux_x64", "profile": "release"}),
         ),
         def(
@@ -718,11 +1024,10 @@ fn builtin_commands() -> Vec<CommandMetadata> {
             CommandPermission::ReadOnly,
             false,
             false,
-            obj(json!({}), &[]),
-            obj(
-                json!({"frame_summary": {"type": "object"}, "system": {"type": "object"}}),
-                &[],
-            ),
+            json!({}),
+            &[],
+            json!({"frame_summary": { "type": "object" }, "system": { "type": "object" }}),
+            &["frame_summary", "system"],
             json!({}),
         ),
         def(
@@ -732,9 +1037,11 @@ fn builtin_commands() -> Vec<CommandMetadata> {
             CommandPermission::ScriptWrite,
             true,
             false,
-            obj(json!({"suite": {"type": "string"}}), &[]),
-            obj(json!({"passed": {"type": "boolean"}}), &[]),
-            json!({}),
+            json!({"suite": non_empty_str()}),
+            &[],
+            json!({"passed": { "type": "boolean" }}),
+            &["passed"],
+            json!({"suite": "scripts"}),
         ),
         def(
             "entity.duplicate",
@@ -743,12 +1050,11 @@ fn builtin_commands() -> Vec<CommandMetadata> {
             CommandPermission::SceneWrite,
             true,
             true,
-            obj(
-                json!({"entity_uuid": {"type": "string"}, "offset": {"type": "array"}}),
-                &["entity_uuid"],
-            ),
-            obj(json!({"entity_uuid": {"type": "string"}}), &[]),
-            json!({}),
+            json!({"entity_uuid": uuid_str(), "offset": vec3_schema()}),
+            &["entity_uuid"],
+            json!({"entity_uuid": { "type": "string" }}),
+            &["entity_uuid"],
+            json!({"entity_uuid": EXAMPLE_UUID, "offset": [0.5, 0.0, 0.5]}),
         ),
         def(
             "entity.reparent",
@@ -757,12 +1063,14 @@ fn builtin_commands() -> Vec<CommandMetadata> {
             CommandPermission::SceneWrite,
             true,
             true,
-            obj(
-                json!({"entity_uuid": {"type": "string"}, "parent_uuid": {"type": "string"}}),
-                &["entity_uuid"],
-            ),
-            obj(json!({"reparented": {"type": "boolean"}}), &[]),
-            json!({}),
+            json!({
+                "entity_uuid": uuid_str(),
+                "parent_uuid": { "type": ["string", "null"] }
+            }),
+            &["entity_uuid"],
+            json!({"reparented": { "type": "boolean" }}),
+            &["reparented"],
+            json!({"entity_uuid": EXAMPLE_UUID, "parent_uuid": EXAMPLE_UUID_2}),
         ),
         def(
             "prefab.create",
@@ -771,12 +1079,11 @@ fn builtin_commands() -> Vec<CommandMetadata> {
             CommandPermission::AssetWrite,
             true,
             true,
-            obj(
-                json!({"name": {"type": "string"}, "entity_uuid": {"type": "string"}}),
-                &["name", "entity_uuid"],
-            ),
-            obj(json!({"prefab_id": {"type": "string"}}), &[]),
-            json!({}),
+            json!({"name": non_empty_str(), "entity_uuid": uuid_str()}),
+            &["name", "entity_uuid"],
+            json!({"prefab_id": { "type": "string" }}),
+            &["prefab_id"],
+            json!({"name": "CratePrefab", "entity_uuid": EXAMPLE_UUID}),
         ),
         def(
             "prefab.instantiate",
@@ -785,12 +1092,11 @@ fn builtin_commands() -> Vec<CommandMetadata> {
             CommandPermission::SceneWrite,
             true,
             true,
-            obj(
-                json!({"prefab_id": {"type": "string"}, "position": {"type": "array"}}),
-                &["prefab_id"],
-            ),
-            obj(json!({"spawned_uuids": {"type": "array"}}), &[]),
-            json!({}),
+            json!({"prefab_id": non_empty_str(), "position": vec3_schema()}),
+            &["prefab_id"],
+            json!({"spawned_uuids": { "type": "array", "items": { "type": "string" } }}),
+            &["spawned_uuids"],
+            json!({"prefab_id": "crate_prefab", "position": [0.0, 0.0, 0.0]}),
         ),
         def(
             "project.delete",
@@ -799,12 +1105,11 @@ fn builtin_commands() -> Vec<CommandMetadata> {
             CommandPermission::ProjectAdmin,
             false,
             false,
-            obj(
-                json!({"path": {"type": "string"}, "confirm": {"type": "boolean"}}),
-                &["path", "confirm"],
-            ),
-            obj(json!({"deleted": {"type": "boolean"}}), &[]),
-            json!({}),
+            json!({"path": non_empty_str(), "confirm": { "type": "boolean" }}),
+            &["path", "confirm"],
+            json!({"deleted": { "type": "boolean" }}),
+            &["deleted"],
+            json!({"path": "/tmp/mygame", "confirm": true}),
         ),
         def(
             "project.validate",
@@ -813,12 +1118,11 @@ fn builtin_commands() -> Vec<CommandMetadata> {
             CommandPermission::ReadOnly,
             false,
             false,
-            obj(json!({"path": {"type": "string"}}), &[]),
-            obj(
-                json!({"valid": {"type": "boolean"}, "warnings": {"type": "array"}}),
-                &[],
-            ),
-            json!({}),
+            json!({"path": non_empty_str()}),
+            &[],
+            json!({"valid": { "type": "boolean" }, "warnings": { "type": "array" }}),
+            &["valid", "warnings"],
+            json!({"path": "/tmp/mygame"}),
         ),
         def(
             "brain.connect_nodes",
@@ -827,12 +1131,21 @@ fn builtin_commands() -> Vec<CommandMetadata> {
             CommandPermission::ScriptWrite,
             true,
             true,
-            obj(
-                json!({"graph_path": {"type": "string"}, "from_node": {"type": "string"}, "to_node": {"type": "string"}, "weight": {"type": "number"}}),
-                &["graph_path", "from_node", "to_node"],
-            ),
-            obj(json!({"connected": {"type": "boolean"}}), &[]),
-            json!({}),
+            json!({
+                "graph_path": non_empty_str(),
+                "from_node": non_empty_str(),
+                "to_node": non_empty_str(),
+                "weight": { "type": "number" }
+            }),
+            &["graph_path", "from_node", "to_node"],
+            json!({"connected": { "type": "boolean" }}),
+            &["connected"],
+            json!({
+                "graph_path": "brains/guardbrain.aurex_brain.json",
+                "from_node": "brain_node_1",
+                "to_node": "brain_node_2",
+                "weight": 1.0
+            }),
         ),
         def(
             "brain.inspect",
@@ -841,9 +1154,11 @@ fn builtin_commands() -> Vec<CommandMetadata> {
             CommandPermission::ReadOnly,
             true,
             false,
-            obj(json!({"graph_path": {"type": "string"}}), &["graph_path"]),
-            obj(json!({"graph": {"type": "object"}}), &[]),
-            json!({}),
+            json!({"graph_path": non_empty_str()}),
+            &["graph_path"],
+            json!({"graph": { "type": "object" }}),
+            &["graph"],
+            json!({"graph_path": "brains/guardbrain.aurex_brain.json"}),
         ),
         def(
             "save.snapshot",
@@ -852,9 +1167,11 @@ fn builtin_commands() -> Vec<CommandMetadata> {
             CommandPermission::SceneWrite,
             true,
             false,
-            obj(json!({"snapshot_id": {"type": "string"}}), &[]),
-            obj(json!({"snapshot": {"type": "object"}}), &[]),
-            json!({}),
+            json!({"snapshot_id": non_empty_str()}),
+            &[],
+            json!({"snapshot": { "type": "object" }}),
+            &["snapshot"],
+            json!({"snapshot_id": "checkpoint_1"}),
         ),
         def(
             "save.restore",
@@ -863,9 +1180,42 @@ fn builtin_commands() -> Vec<CommandMetadata> {
             CommandPermission::SceneWrite,
             true,
             false,
-            obj(json!({"snapshot_id": {"type": "string"}}), &["snapshot_id"]),
-            obj(json!({"restored": {"type": "boolean"}}), &[]),
-            json!({}),
+            json!({"snapshot_id": non_empty_str()}),
+            &["snapshot_id"],
+            json!({"restored": { "type": "boolean" }, "entity_count": { "type": "integer" }}),
+            &["restored"],
+            json!({"snapshot_id": "checkpoint_1"}),
         ),
     ]
+}
+
+#[cfg(test)]
+mod contract_tests {
+    use super::*;
+
+    #[test]
+    fn catalog_entries_have_versioned_schemas_and_validate_examples() {
+        let registry = CommandRegistry::with_builtin_commands();
+        assert!(registry.count() > 0);
+        assert!(registry.get("terrain.sculpt").is_some());
+        for command in registry.list() {
+            assert_eq!(
+                command.schema_version, COMMAND_SCHEMA_VERSION,
+                "{}",
+                command.id.0
+            );
+            assert_eq!(
+                command.input_schema["x-schema-version"],
+                COMMAND_SCHEMA_VERSION
+            );
+            for example in &command.examples {
+                assert!(
+                    command.validate_params(example).is_ok(),
+                    "invalid example for {}: {:?}",
+                    command.id.0,
+                    command.validate_params(example)
+                );
+            }
+        }
+    }
 }

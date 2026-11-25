@@ -111,6 +111,7 @@ fn handle_connection(
                 error: Some(crate::engine::CommandErrorInfo {
                     code: ErrorCode::InvalidInput,
                     message: format!("Malformed IPC request: {e}"),
+                    details: None,
                 }),
                 undo_token: None,
                 duration_us: 0,
@@ -128,6 +129,7 @@ fn handle_connection(
             error: Some(crate::engine::CommandErrorInfo {
                 code: ErrorCode::PermissionDenied,
                 message: "Invalid IPC auth token".to_string(),
+                details: None,
             }),
             undo_token: None,
             duration_us: 0,

@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 use crate::registry::{CommandPermission, CommandRegistry};
+use crate::schema::{COMMAND_CATALOG_VERSION, COMMAND_SCHEMA_VERSION, SchemaValidationError};
 use aurex_assets::AssetDatabase;
 use aurex_core::{EngineError, EngineResult, EntityUuid, ErrorCode};
 use aurex_ecs::{
@@ -21,10 +22,14 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 use uuid::Uuid;
 
+fn default_request_params() -> Value {
+    Value::Object(serde_json::Map::new())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CommandRequest {
     pub command_id: String,
-    #[serde(default)]
+    #[serde(default = "default_request_params")]
     pub params: Value,
     #[serde(default)]
     pub dry_run: bool,
@@ -38,6 +43,8 @@ pub struct CommandRequest {
 pub struct CommandErrorInfo {
     pub code: ErrorCode,
     pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -114,6 +121,11 @@ pub trait LiveCommandHooks: Send {
         ctx: &mut CommandContext,
         req: &CommandRequest,
     ) -> Option<EngineResult<Value>>;
+
+    /// Canonical list of command IDs handled by this hook provider for catalog parity checks.
+    fn handled_command_ids(&self) -> &'static [&'static str] {
+        &[]
+    }
 }
 
 /// Mutable state owned by the active Editor, CLI session, or MCP server.
@@ -226,6 +238,50 @@ impl CommandEngine {
         }
     }
 
+    /// Canonical list of built-in command IDs dispatched directly by `CommandEngine`.
+    #[must_use]
+    pub fn builtin_command_ids() -> &'static [&'static str] {
+        &[
+            "engine.status",
+            "engine.list_commands",
+            "project.create",
+            "project.open",
+            "project.inspect",
+            "project.duplicate",
+            "project.rename",
+            "project.delete",
+            "project.validate",
+            "world.create",
+            "world.open",
+            "world.save",
+            "world.inspect",
+            "asset.import",
+            "asset.inspect",
+            "asset.list",
+            "asset.optimize",
+            "entity.create",
+            "entity.delete",
+            "entity.transform",
+            "entity.add_component",
+            "entity.remove_component",
+            "entity.duplicate",
+            "entity.reparent",
+            "prefab.create",
+            "prefab.instantiate",
+            "entity.set_property",
+            "entity.inspect",
+            "component.register",
+            "component.list",
+            "script.create",
+            "editor.select",
+            "editor.undo",
+            "editor.redo",
+            "game.play",
+            "game.stop",
+            "performance.profile",
+        ]
+    }
+
     pub fn begin_transaction(&mut self, ctx: &mut CommandContext) -> Uuid {
         ctx.sync_world_doc_from_ecs();
         let tx = Uuid::now_v7();
@@ -303,10 +359,15 @@ impl CommandEngine {
             );
         }
 
+        if let Err(validation_err) = meta.validate_params(&req.params) {
+            return self.finish_validation_err(ctx, &req, start, validation_err);
+        }
+
         if req.dry_run {
             let dry_data = json!({
                 "dry_run": true,
                 "command_id": req.command_id,
+                "schema_version": meta.schema_version,
                 "permission": meta.permission,
                 "valid": true
             });
@@ -394,6 +455,36 @@ impl CommandEngine {
             error: Some(CommandErrorInfo {
                 code: err.code(),
                 message: err.to_string(),
+                details: None,
+            }),
+            undo_token: None,
+            duration_us: start.elapsed().as_micros() as u64,
+        }
+    }
+
+    fn finish_validation_err(
+        &self,
+        ctx: &mut CommandContext,
+        req: &CommandRequest,
+        start: Instant,
+        err: SchemaValidationError,
+    ) -> CommandResponse {
+        let message = err.summary();
+        ctx.audit_log.record(
+            req.agent_id.as_deref(),
+            &req.command_id,
+            req.dry_run,
+            false,
+            message.clone(),
+        );
+        CommandResponse {
+            ok: false,
+            command_id: req.command_id.clone(),
+            data: Value::Null,
+            error: Some(CommandErrorInfo {
+                code: ErrorCode::InvalidInput,
+                message,
+                details: Some(err.to_details_json()),
             }),
             undo_token: None,
             duration_us: start.elapsed().as_micros() as u64,
@@ -414,10 +505,19 @@ impl CommandEngine {
                     "entity_count": ctx.ecs_world.entity_count(),
                     "playing": ctx.pie_session.is_some(),
                     "registered_commands": self.registry.count(),
+                    "schema_version": COMMAND_SCHEMA_VERSION,
+                    "catalog_version": COMMAND_CATALOG_VERSION,
                 }),
                 None,
             )),
-            "engine.list_commands" => Ok((json!({ "commands": self.registry.list() }), None)),
+            "engine.list_commands" => Ok((
+                json!({
+                    "schema_version": COMMAND_SCHEMA_VERSION,
+                    "catalog_version": COMMAND_CATALOG_VERSION,
+                    "commands": self.registry.list(),
+                }),
+                None,
+            )),
             "project.create" => {
                 let name = req_str(p, "name")?;
                 let location = PathBuf::from(req_str(p, "location")?);
@@ -651,7 +751,15 @@ impl CommandEngine {
             }
             "entity.create" => {
                 let name = req_str(p, "name")?;
-                let pos = parse_vec3(p.get("position")).unwrap_or([0.0, 0.0, 0.0]);
+                let pos = opt_vec3(p, "position")?.unwrap_or([0.0, 0.0, 0.0]);
+                let asset_uuid = if let Some(asset_str) = p.get("asset_id").and_then(Value::as_str)
+                {
+                    Some(Uuid::parse_str(asset_str).map_err(|e| {
+                        EngineError::invalid_input(format!("Invalid asset_id: {e}"))
+                    })?)
+                } else {
+                    None
+                };
                 let uuid = ctx
                     .ecs_world
                     .spawn_named(&name, Transform3D::from_translation(pos[0], pos[1], pos[2]));
@@ -675,9 +783,7 @@ impl CommandEngine {
                         },
                     )?;
                 }
-                if let Some(asset_str) = p.get("asset_id").and_then(Value::as_str)
-                    && let Ok(parsed) = Uuid::parse_str(asset_str)
-                {
+                if let Some(parsed) = asset_uuid {
                     if ctx
                         .ecs_world
                         .world
@@ -718,18 +824,21 @@ impl CommandEngine {
                     .identities
                     .get_entity(uuid)
                     .ok_or_else(|| EngineError::not_found("Entity not found"))?;
+                let next_pos = opt_vec3(p, "position")?;
+                let next_rot = opt_vec3(p, "rotation_deg")?;
+                let next_scale = opt_vec3(p, "scale")?;
                 let mut tr = ctx
                     .ecs_world
                     .world
                     .get_mut::<Transform3D>(entity)
                     .ok_or_else(|| EngineError::not_found("Transform3D missing"))?;
-                if let Some(pos) = parse_vec3(p.get("position")) {
+                if let Some(pos) = next_pos {
                     tr.position = pos;
                 }
-                if let Some(rot) = parse_vec3(p.get("rotation_deg")) {
+                if let Some(rot) = next_rot {
                     tr.rotation_deg = rot;
                 }
-                if let Some(scale) = parse_vec3(p.get("scale")) {
+                if let Some(scale) = next_scale {
                     tr.scale = scale;
                 }
                 let updated = *tr;
@@ -755,7 +864,7 @@ impl CommandEngine {
             "entity.duplicate" => {
                 let src_uuid = EntityUuid::parse(&req_str(p, "entity_uuid")?)
                     .map_err(|e| EngineError::invalid_input(e.to_string()))?;
-                let offset = parse_vec3(p.get("offset")).unwrap_or([0.5, 0.0, 0.5]);
+                let offset = opt_vec3(p, "offset")?.unwrap_or([0.5, 0.0, 0.5]);
                 ctx.sync_world_doc_from_ecs();
                 let src_ser = ctx
                     .world_doc
@@ -842,7 +951,7 @@ impl CommandEngine {
             }
             "prefab.instantiate" => {
                 let prefab_id = req_str(p, "prefab_id")?;
-                let pos = parse_vec3(p.get("position")).unwrap_or([0.0, 0.0, 0.0]);
+                let pos = opt_vec3(p, "position")?.unwrap_or([0.0, 0.0, 0.0]);
                 ctx.sync_world_doc_from_ecs();
                 if !ctx.world_doc.prefabs.contains_key(&prefab_id)
                     && let Some(root) = &ctx.active_project_root
@@ -992,6 +1101,10 @@ impl CommandEngine {
                 }
                 Ok((json!({ "playing": false }), None))
             }
+            "terrain.sculpt" => Err(EngineError::new(
+                ErrorCode::UnsupportedOperation,
+                "terrain.sculpt is catalogued but no terrain mutation backend is available in this runtime",
+            )),
             "performance.profile" => {
                 ctx.profiler.refresh_system_telemetry();
                 Ok((
@@ -1017,16 +1130,26 @@ fn req_str(p: &Value, key: &str) -> EngineResult<String> {
         .ok_or_else(|| EngineError::invalid_input(format!("Missing string parameter '{key}'")))
 }
 
-fn parse_vec3(v: Option<&Value>) -> Option<[f32; 3]> {
-    let arr = v?.as_array()?;
+fn opt_vec3(p: &Value, key: &str) -> EngineResult<Option<[f32; 3]>> {
+    let Some(raw) = p.get(key) else {
+        return Ok(None);
+    };
+    let arr = raw.as_array().ok_or_else(|| {
+        EngineError::invalid_input(format!("Parameter '{key}' must be a 3-number array"))
+    })?;
     if arr.len() != 3 {
-        return None;
+        return Err(EngineError::invalid_input(format!(
+            "Parameter '{key}' must contain exactly 3 numbers"
+        )));
     }
-    Some([
-        arr[0].as_f64()? as f32,
-        arr[1].as_f64()? as f32,
-        arr[2].as_f64()? as f32,
-    ])
+    let mut out = [0.0f32; 3];
+    for (idx, val) in arr.iter().enumerate() {
+        let num = val.as_f64().filter(|n| n.is_finite()).ok_or_else(|| {
+            EngineError::invalid_input(format!("Parameter '{key}[{idx}]' must be a finite number"))
+        })?;
+        out[idx] = num as f32;
+    }
+    Ok(Some(out))
 }
 
 fn parse_template(s: &str) -> ProjectTemplateKind {
@@ -1055,7 +1178,10 @@ fn parse_fields_array(arr: &Value) -> EngineResult<Vec<FieldDescriptor>> {
         let name = item
             .get("name")
             .and_then(Value::as_str)
-            .unwrap_or("value")
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                EngineError::invalid_input("Each field requires a non-empty string 'name'")
+            })?
             .to_string();
         let display_name = item
             .get("display_name")
@@ -1066,9 +1192,14 @@ fn parse_fields_array(arr: &Value) -> EngineResult<Vec<FieldDescriptor>> {
         let (kind, default_value) = match kind_str {
             "bool" => (PropertyKind::Bool, PropertyValue::Bool(false)),
             "int" => (PropertyKind::Int, PropertyValue::Int(0)),
+            "float" => (PropertyKind::Float, PropertyValue::Float(0.0)),
             "string" => (PropertyKind::String, PropertyValue::String(String::new())),
             "vec3" => (PropertyKind::Vec3, PropertyValue::Vec3([0.0, 0.0, 0.0])),
-            _ => (PropertyKind::Float, PropertyValue::Float(0.0)),
+            other => {
+                return Err(EngineError::invalid_input(format!(
+                    "Unsupported field kind '{other}'"
+                )));
+            }
         };
         out.push(FieldDescriptor {
             name,
