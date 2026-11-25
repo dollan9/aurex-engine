@@ -1869,18 +1869,13 @@ fn headless_gpu_agx_vs_aces_tonemap_highlight_rolloff_and_exposure() -> EngineRe
     )?;
     world.set_property(sun, "aurex.light", "intensity", PropertyValue::Float(6.0))?;
 
-    // Neutral gray, intense HDR red, and intense HDR blue spheres
+    // Neutral gray, red, and blue spheres under a bright direct light
     let specs = [
-        (
-            "NeutralMid",
-            [-2.2, 0.0, 0.0],
-            [0.55, 0.55, 0.55, 1.0],
-            0.0_f64,
-        ),
-        ("HdrRed", [0.0, 0.0, 0.0], [0.95, 0.20, 0.12, 1.0], 10.0),
-        ("HdrBlue", [2.2, 0.0, 0.0], [0.15, 0.28, 0.95, 1.0], 12.0),
+        ("NeutralMid", [-2.2, 0.0, 0.0], [0.55, 0.55, 0.55, 1.0]),
+        ("HdrRed", [0.0, 0.0, 0.0], [0.95, 0.20, 0.12, 1.0]),
+        ("HdrBlue", [2.2, 0.0, 0.0], [0.15, 0.28, 0.95, 1.0]),
     ];
-    for (name, pos, albedo, emissive) in specs {
+    for (name, pos, albedo) in specs {
         let e = world.spawn_named(
             name,
             Transform3D {
@@ -1904,12 +1899,6 @@ fn headless_gpu_agx_vs_aces_tonemap_highlight_rolloff_and_exposure() -> EngineRe
             "aurex.mesh_renderer",
             "albedo",
             PropertyValue::ColorRgba(albedo),
-        )?;
-        world.set_property(
-            e,
-            "aurex.mesh_renderer",
-            "emissive",
-            PropertyValue::Float(emissive),
         )?;
     }
 

@@ -168,7 +168,8 @@ fn distribution_ggx(n_dot_h: f32, roughness: f32) -> f32 {
     let a = roughness * roughness;
     let a2 = a * a;
     let denom = n_dot_h * n_dot_h * (a2 - 1.0) + 1.0;
-    return a2 / max(3.14159265 * denom * denom, 1.0e-6);
+    let safe_denom = max(denom, 1.0e-8);
+    return a2 / (3.14159265 * safe_denom * safe_denom);
 }
 
 fn v_smith_ggx_correlated(n_dot_v: f32, n_dot_l: f32, roughness: f32) -> f32 {
@@ -306,10 +307,6 @@ fn shade_pbr_rgb(in: VertexOut) -> vec3<f32> {
     let h_dot_v = clamp(dot(h, v), 0.0, 1.0);
 
     let dfg_v = env_brdf_approx(roughness, n_dot_v);
-    let e_ss_v = clamp(dfg_v.x + dfg_v.y, 0.05, 1.0);
-    // The split-sum albedo is approximate; do not let its compensation amplify energy.
-    let energy_comp = min(vec3<f32>(1.0) + f0 * (1.0 / e_ss_v - 1.0), vec3<f32>(1.0));
-
     // Fdez-Aguera multi-scatter directional specular albedo (spec_ibl + kd_ibl <= 1.0)
     let f_ss = f0 * dfg_v.x + vec3<f32>(f90 * dfg_v.y);
     let e_ms = clamp(1.0 - (dfg_v.x + dfg_v.y), 0.0, 1.0);
@@ -322,7 +319,9 @@ fn shade_pbr_rgb(in: VertexOut) -> vec3<f32> {
     let vis = v_smith_ggx_correlated(n_dot_v, max(n_dot_l, 1.0e-4), roughness);
     let ks = fresnel_schlick_f90(h_dot_v, f0, f90);
     let kd = clamp(vec3<f32>(1.0) - max(ks, spec_ibl), vec3<f32>(0.0), vec3<f32>(1.0)) * (1.0 - metallic);
-    let spec = (ndf * vis) * ks * energy_comp;
+    // Multi-scatter compensation is used for the uniform/low-frequency IBL term below;
+    // keep the direct-light BRDF single-scatter because the IBL irradiance assumption is invalid here.
+    let spec = (ndf * vis) * ks;
 
     let sun_rgb = sanitize_non_neg_vec3(cam.sun_color.rgb, 1.0e4);
     let sun_intensity = sanitize_f32(cam.sun_color.w, 0.0, 1.0e4, 1.0);
