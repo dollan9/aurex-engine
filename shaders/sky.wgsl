@@ -30,6 +30,10 @@ fn vs_main(@builtin(vertex_index) idx: u32) -> SkyOut {
 @fragment
 fn fs_main(in: SkyOut) -> @location(0) vec4<f32> {
     let t = clamp(in.ndc.y * 0.5 + 0.5, 0.0, 1.0);
-    let col = mix(sky.ground_color.rgb, mix(sky.horizon_color.rgb, sky.zenith_color.rgb, smoothstep(0.45, 1.0, t)), smoothstep(0.25, 0.55, t));
+    let upper = mix(sky.horizon_color.rgb, sky.zenith_color.rgb, smoothstep(0.46, 0.98, t));
+    var col = mix(sky.ground_color.rgb, upper, smoothstep(0.28, 0.54, t));
+    // Subtle UE5-style atmospheric horizon band glow
+    let horizon_band = exp(-pow((t - 0.50) * 9.0, 2.0));
+    col += sky.horizon_color.rgb * horizon_band * 0.22;
     return vec4<f32>(col, 1.0);
 }

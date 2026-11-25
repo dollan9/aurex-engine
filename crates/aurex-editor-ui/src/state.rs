@@ -7,8 +7,8 @@ use aurex_core::{EngineSettings, EntityUuid, FeatureStatus, RenderingProfile};
 use aurex_gameplay::{GameplayModuleId, RuntimeUiCanvas, RuntimeUiWidget, RuntimeUiWidgetKind};
 use aurex_project::{ModuleSelection, NetworkMode, ProjectTemplateKind, TargetPlatform};
 use aurex_rendering::{
-    CameraMode, GizmoMode, MaterialGraph, ParticleEmitterConfig, ParticleSystemRuntime, RenderMode,
-    ViewportCamera,
+    CameraMode, GizmoMode, MaterialConnection, MaterialGraph, MaterialNode, ParticleEmitterConfig,
+    ParticleSystemRuntime, RenderMode, ViewportCamera,
 };
 use aurex_scripting::ScriptDiagnostic;
 use egui_dock::DockState;
@@ -897,6 +897,38 @@ impl Default for EditorUiState {
         );
         ui_canvas.compute_layout(1280.0, 720.0);
 
+        let mut base_color = MaterialNode::color_constant(1, [0.56, 0.60, 0.68, 1.0]);
+        base_color.label = "Base Color".to_string();
+        let mut metallic = MaterialNode::scalar(2, 0.35);
+        metallic.label = "Metallic".to_string();
+        let mut roughness = MaterialNode::scalar(3, 0.32);
+        roughness.label = "Roughness".to_string();
+        let mut pbr_out = MaterialNode::pbr_output(4);
+        pbr_out.label = "PBR Surface".to_string();
+        let material_graph = MaterialGraph {
+            nodes: vec![base_color, metallic, roughness, pbr_out],
+            connections: vec![
+                MaterialConnection {
+                    from_node: 1,
+                    from_slot: "rgba".to_string(),
+                    to_node: 4,
+                    to_slot: "base_color".to_string(),
+                },
+                MaterialConnection {
+                    from_node: 2,
+                    from_slot: "value".to_string(),
+                    to_node: 4,
+                    to_slot: "metallic".to_string(),
+                },
+                MaterialConnection {
+                    from_node: 3,
+                    from_slot: "value".to_string(),
+                    to_node: 4,
+                    to_slot: "roughness".to_string(),
+                },
+            ],
+        };
+
         Self {
             show_project_manager: true,
             pm_section: ProjectManagerSection::RecentProjects,
@@ -960,7 +992,7 @@ impl Default for EditorUiState {
             asset_browser: AssetBrowserState::default(),
             npc_tab: NpcEditorTab::Overview,
             npc_search: String::new(),
-            material_graph: MaterialGraph::default(),
+            material_graph,
             terrain_brush_radius: 4.0,
             terrain_brush_strength: 0.4,
             terrain_brush_kind: 0,

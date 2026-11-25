@@ -470,51 +470,80 @@ fn build_cone(radius: f32, height: f32, sectors: u32) -> MeshData {
     finalize_mesh("cone", positions, normals, uvs, indices)
 }
 
-/// Generate a world-space XZ reference grid as line segments.
+/// Generate a world-space XZ studio reference grid as line segments with soft horizon edge fade.
 #[must_use]
 pub fn build_grid_lines(half_extent: i32, spacing: f32, major_every: i32) -> Vec<LineVertex> {
     let extent = half_extent.max(1);
     let step = spacing.max(0.05);
     let major = major_every.max(1);
     let max_coord = extent as f32 * step;
-    let minor_col = [0.28, 0.30, 0.34, 0.65];
-    let major_col = [0.42, 0.45, 0.50, 0.85];
-    let x_axis_col = [0.85, 0.28, 0.28, 0.95];
-    let z_axis_col = [0.28, 0.52, 0.90, 0.95];
+    let minor_col = [0.20, 0.22, 0.27, 0.45];
+    let major_col = [0.31, 0.35, 0.43, 0.72];
+    let x_axis_col = [0.84, 0.30, 0.34, 0.92];
+    let z_axis_col = [0.35, 0.56, 0.96, 0.92];
+    let edge_fade = [0.10, 0.12, 0.16, 0.0];
+    let y = 0.005_f32;
 
     let mut lines = Vec::new();
     for i in -extent..=extent {
         let c = i as f32 * step;
+        let radial = (i.unsigned_abs() as f32 / extent as f32).clamp(0.0, 1.0);
+        let fade = 1.0 - radial * radial * 0.55;
+        let tint = |base: [f32; 4]| -> [f32; 4] {
+            [
+                edge_fade[0] + (base[0] - edge_fade[0]) * fade,
+                edge_fade[1] + (base[1] - edge_fade[1]) * fade,
+                edge_fade[2] + (base[2] - edge_fade[2]) * fade,
+                base[3] * fade,
+            ]
+        };
+
         let col_z = if i == 0 {
             z_axis_col
         } else if i % major == 0 {
-            major_col
+            tint(major_col)
         } else {
-            minor_col
+            tint(minor_col)
         };
         lines.push(LineVertex {
-            position: [c, 0.002, -max_coord],
+            position: [c, y, -max_coord],
+            color: edge_fade,
+        });
+        lines.push(LineVertex {
+            position: [c, y, 0.0],
             color: col_z,
         });
         lines.push(LineVertex {
-            position: [c, 0.002, max_coord],
+            position: [c, y, 0.0],
             color: col_z,
+        });
+        lines.push(LineVertex {
+            position: [c, y, max_coord],
+            color: edge_fade,
         });
 
         let col_x = if i == 0 {
             x_axis_col
         } else if i % major == 0 {
-            major_col
+            tint(major_col)
         } else {
-            minor_col
+            tint(minor_col)
         };
         lines.push(LineVertex {
-            position: [-max_coord, 0.002, c],
+            position: [-max_coord, y, c],
+            color: edge_fade,
+        });
+        lines.push(LineVertex {
+            position: [0.0, y, c],
             color: col_x,
         });
         lines.push(LineVertex {
-            position: [max_coord, 0.002, c],
+            position: [0.0, y, c],
             color: col_x,
+        });
+        lines.push(LineVertex {
+            position: [max_coord, y, c],
+            color: edge_fade,
         });
     }
     lines

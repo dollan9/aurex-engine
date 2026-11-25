@@ -33,7 +33,7 @@ pub fn render_active_workspace(
     let pal = state.palette();
     let status = state.active_workspace.backend_status();
 
-    // Clean Workstation Header
+    // Clean Workstation Header (surface status badge only for non-final backends)
     ui.horizontal(|ui| {
         ui.label(
             RichText::new(state.active_workspace.label())
@@ -46,14 +46,12 @@ pub fn render_active_workspace(
             state.active_workspace.category().label(),
             SemanticTone::Neutral,
         );
-        let tone = match status {
-            FeatureStatus::Implemented | FeatureStatus::Tested | FeatureStatus::Verified => {
-                SemanticTone::Success
-            }
-            FeatureStatus::InDevelopment => SemanticTone::Warning,
-            _ => SemanticTone::Neutral,
-        };
-        semantic_badge(ui, &pal, status.label(), tone);
+        if !matches!(
+            status,
+            FeatureStatus::Implemented | FeatureStatus::Tested | FeatureStatus::Verified
+        ) {
+            semantic_badge(ui, &pal, status.label(), SemanticTone::Warning);
+        }
     });
     ui.add_space(4.0);
     ui.separator();
@@ -325,6 +323,8 @@ fn render_brain_editor_workspace(
             .map(|pair| GraphEdgeView {
                 from_id: pair[0].id.clone(),
                 to_id: pair[1].id.clone(),
+                from_pin: 0,
+                to_pin: 0,
             })
             .collect();
         (nv, ev)
@@ -458,6 +458,8 @@ fn render_visual_scripting_workspace(
             .map(|w| GraphEdgeView {
                 from_id: w.from_node.clone(),
                 to_id: w.to_node.clone(),
+                from_pin: 0,
+                to_pin: 0,
             })
             .collect();
         (nv, ev)

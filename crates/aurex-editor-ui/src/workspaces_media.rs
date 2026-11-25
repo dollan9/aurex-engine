@@ -347,35 +347,171 @@ pub fn render_effects_workspace(ui: &mut Ui, state: &mut EditorUiState) {
 /// Shared Node Editor view for PBR Material Graph.
 pub fn render_material_graph_actions(ui: &mut Ui, state: &mut EditorUiState) {
     let pal = state.palette();
+    let eval = state.material_graph.evaluate_pbr_params();
+
+    // Compact live evaluated PBR surface preview strip
+    egui::Frame::new()
+        .fill(pal.panel)
+        .corner_radius(crate::theme::radius::MD)
+        .stroke(egui::Stroke::new(1.0, pal.border))
+        .inner_margin(egui::Margin::symmetric(10, 6))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 12.0;
+                let swatch_col = egui::Color32::from_rgb(
+                    (eval.albedo[0].clamp(0.0, 1.0) * 255.0) as u8,
+                    (eval.albedo[1].clamp(0.0, 1.0) * 255.0) as u8,
+                    (eval.albedo[2].clamp(0.0, 1.0) * 255.0) as u8,
+                );
+                let (sw_rect, _) =
+                    ui.allocate_exact_size(egui::Vec2::splat(20.0), egui::Sense::hover());
+                ui.painter().circle_filled(sw_rect.center(), 9.0, swatch_col);
+                ui.painter().circle_stroke(
+                    sw_rect.center(),
+                    9.0,
+                    egui::Stroke::new(1.0, pal.border),
+                );
+                ui.label(
+                    RichText::new("Evaluated PBR Surface")
+                        .font(type_scale::body_medium())
+                        .color(pal.text_primary),
+                );
+                ui.label(
+                    RichText::new(format!(
+                        "Base #{:02X}{:02X}{:02X}   Metallic {:.2}   Roughness {:.2}   Emissive {:.2}",
+                        swatch_col.r(),
+                        swatch_col.g(),
+                        swatch_col.b(),
+                        eval.metallic,
+                        eval.roughness,
+                        eval.emissive
+                    ))
+                    .font(type_scale::technical())
+                    .color(pal.text_secondary),
+                );
+            });
+        });
+    ui.add_space(space::SM);
+
+    let mut input_row = 0usize;
+    let mut math_row = 0usize;
     let nodes: Vec<GraphNodeView> = state
         .material_graph
         .nodes
         .iter()
-        .enumerate()
-        .map(|(idx, n)| GraphNodeView {
-            id: n.id.to_string(),
-            title: n.label.clone(),
-            subtitle: format!("{:?}", n.kind),
-            category: match n.kind {
-                MaterialNodeKind::PbrOutput => NodeCategory::Action,
-                MaterialNodeKind::ColorConstant => NodeCategory::Data,
-                _ => NodeCategory::Flow,
-            },
-            position: [40.0 + (idx as f32) * 210.0, 80.0],
-            inputs: vec!["In".to_string()],
-            outputs: vec!["Out".to_string()],
-            active_debug: false,
+        .map(|n| {
+            let (category, pos, inputs, outputs, subtitle) = match n.kind {
+                MaterialNodeKind::PbrOutput => (
+                    NodeCategory::Action,
+                    [268.0, 68.0],
+                    vec![
+                        "Base Color".to_string(),
+                        "Metallic".to_string(),
+                        "Roughness".to_string(),
+                        "Emissive".to_string(),
+                    ],
+                    vec![],
+                    "Final PBR shader output".to_string(),
+                ),
+                MaterialNodeKind::ColorConstant => {
+                    let y = 32.0 + (input_row as f32) * 86.0;
+                    input_row += 1;
+                    (
+                        NodeCategory::Data,
+                        [28.0, y],
+                        vec![],
+                        vec!["RGBA".to_string()],
+                        format!(
+                            "RGB ({:.2}, {:.2}, {:.2})",
+                            n.color[0], n.color[1], n.color[2]
+                        ),
+                    )
+                }
+                MaterialNodeKind::Scalar => {
+                    let y = 32.0 + (input_row as f32) * 86.0;
+                    input_row += 1;
+                    (
+                        NodeCategory::Data,
+                        [28.0, y],
+                        vec![],
+                        vec!["Value".to_string()],
+                        format!("Scalar = {:.2}", n.scalar),
+                    )
+                }
+                MaterialNodeKind::TextureSample => {
+                    let y = 32.0 + (input_row as f32) * 86.0;
+                    input_row += 1;
+                    (
+                        NodeCategory::Perception,
+                        [28.0, y],
+                        vec!["UV".to_string()],
+                        vec!["RGBA".to_string()],
+                        "2D Texture Sample".to_string(),
+                    )
+                }
+                MaterialNodeKind::Multiply | MaterialNodeKind::Lerp => {
+                    let y = 52.0 + (math_row as f32) * 102.0;
+                    math_row += 1;
+                    let ins = if n.kind == MaterialNodeKind::Lerp {
+                        vec!["A".to_string(), "B".to_string(), "Alpha".to_string()]
+                    } else {
+                        vec!["A".to_string(), "B".to_string()]
+                    };
+                    (
+                        NodeCategory::Flow,
+                        [148.0, y],
+                        ins,
+                        vec!["Out".to_string()],
+                        format!("{:?} Operator", n.kind),
+                    )
+                }
+                MaterialNodeKind::Fresnel => {
+                    let y = 52.0 + (math_row as f32) * 102.0;
+                    math_row += 1;
+                    (
+                        NodeCategory::Flow,
+                        [148.0, y],
+                        vec!["Power".to_string()],
+                        vec!["Mask".to_string()],
+                        format!("Fresnel ({:.2})", n.scalar),
+                    )
+                }
+            };
+            GraphNodeView {
+                id: n.id.to_string(),
+                title: n.label.clone(),
+                subtitle,
+                category,
+                position: pos,
+                inputs,
+                outputs,
+                active_debug: false,
+            }
         })
         .collect();
+
     let edges: Vec<GraphEdgeView> = state
         .material_graph
         .connections
         .iter()
-        .map(|c| GraphEdgeView {
-            from_id: c.from_node.to_string(),
-            to_id: c.to_node.to_string(),
+        .map(|c| {
+            let to_pin = match c.to_slot.to_ascii_lowercase().as_str() {
+                "albedo" | "base_color" | "a" | "lhs" | "uv" | "power" => 0,
+                "metallic" | "b" | "rhs" => 1,
+                "roughness" | "t" | "alpha" | "factor" => 2,
+                "emissive" => 3,
+                _ => 0,
+            };
+            GraphEdgeView {
+                from_id: c.from_node.to_string(),
+                to_id: c.to_node.to_string(),
+                from_pin: 0,
+                to_pin,
+            }
         })
         .collect();
+
     let lib = vec![
         NodeTemplateEntry {
             kind_id: "color".into(),
@@ -387,7 +523,31 @@ pub fn render_material_graph_actions(ui: &mut Ui, state: &mut EditorUiState) {
             kind_id: "scalar".into(),
             title: "Scalar Parameter".into(),
             category: NodeCategory::Data,
-            description: "Metallic or roughness scalar parameter.".into(),
+            description: "Metallic, roughness, or emissive scalar parameter.".into(),
+        },
+        NodeTemplateEntry {
+            kind_id: "texture".into(),
+            title: "Texture Sample".into(),
+            category: NodeCategory::Perception,
+            description: "Samples an imported 2D PBR texture map.".into(),
+        },
+        NodeTemplateEntry {
+            kind_id: "multiply".into(),
+            title: "Multiply".into(),
+            category: NodeCategory::Flow,
+            description: "Multiplies two color or scalar channels.".into(),
+        },
+        NodeTemplateEntry {
+            kind_id: "lerp".into(),
+            title: "Linear Interpolate".into(),
+            category: NodeCategory::Flow,
+            description: "Blends inputs A and B using an Alpha mask.".into(),
+        },
+        NodeTemplateEntry {
+            kind_id: "fresnel".into(),
+            title: "Fresnel Rim".into(),
+            category: NodeCategory::Flow,
+            description: "View-angle rim falloff mask for dielectric and studio sheen.".into(),
         },
         NodeTemplateEntry {
             kind_id: "pbr_output".into(),
@@ -407,12 +567,61 @@ pub fn render_material_graph_actions(ui: &mut Ui, state: &mut EditorUiState) {
         &lib,
     );
     if let Some(kind_id) = act.spawn_template {
-        let id = (state.material_graph.nodes.len() as u32) + 1;
+        let id = state
+            .material_graph
+            .nodes
+            .iter()
+            .map(|n| n.id)
+            .max()
+            .unwrap_or(0)
+            + 1;
         let node = match kind_id.as_str() {
             "scalar" => MaterialNode::scalar(id, 0.35),
             "pbr_output" => MaterialNode::pbr_output(id),
+            "texture" => MaterialNode {
+                id,
+                kind: MaterialNodeKind::TextureSample,
+                label: "Texture Sample".to_string(),
+                color: [0.75, 0.78, 0.82, 1.0],
+                scalar: 1.0,
+                texture_asset: None,
+            },
+            "multiply" => MaterialNode {
+                id,
+                kind: MaterialNodeKind::Multiply,
+                label: "Multiply".to_string(),
+                color: [1.0, 1.0, 1.0, 1.0],
+                scalar: 1.0,
+                texture_asset: None,
+            },
+            "lerp" => MaterialNode {
+                id,
+                kind: MaterialNodeKind::Lerp,
+                label: "Lerp".to_string(),
+                color: [0.5, 0.5, 0.5, 1.0],
+                scalar: 0.5,
+                texture_asset: None,
+            },
+            "fresnel" => MaterialNode {
+                id,
+                kind: MaterialNodeKind::Fresnel,
+                label: "Fresnel".to_string(),
+                color: [1.0, 1.0, 1.0, 1.0],
+                scalar: 3.0,
+                texture_asset: None,
+            },
             _ => MaterialNode::color_constant(id, [0.39, 0.55, 0.96, 1.0]),
         };
         state.material_graph.nodes.push(node);
+    }
+    if let Some(del_id) = act.delete_selected
+        && let Ok(num_id) = del_id.parse::<u32>()
+    {
+        state.material_graph.nodes.retain(|n| n.id != num_id);
+        state
+            .material_graph
+            .connections
+            .retain(|c| c.from_node != num_id && c.to_node != num_id);
+        state.node_canvas.selected_node_id = None;
     }
 }

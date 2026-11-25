@@ -16,8 +16,8 @@ use crate::state::{
 use crate::theme::{EditorThemeMode, radius, space, type_scale};
 use crate::ui_kit::{
     SemanticTone, danger_button, icon_button, icon_button_toned, mini_icon_button, panel_section,
-    primary_button, property_row, search_field, secondary_button, semantic_badge, tab_button,
-    toggle_switch, toolbar_divider, vec3_input,
+    primary_button, property_row, scalar_drag_f64, scalar_drag_i64, search_field, secondary_button,
+    semantic_badge, tab_button, toggle_switch, toolbar_divider, toolbar_pill_group, vec3_input,
 };
 use aurex_commands::CommandRequest;
 use aurex_core::{AssetId, EntityUuid};
@@ -259,24 +259,28 @@ pub fn render_menu_bar(
                         state.notifications_open = !state.notifications_open;
                     }
 
-                    // Discreet AI / MCP Status Indicator
+                    // Discreet AI / MCP Status Indicator (fixed compact pill, forced LTR)
                     let ai_resp = Frame::new()
                         .fill(pal.panel)
                         .corner_radius(radius::SM)
-                        .stroke(Stroke::new(1.0, pal.border))
+                        .stroke(Stroke::new(1.0, pal.border_subtle))
                         .inner_margin(Margin::symmetric(8, 3))
                         .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 5.0;
-                                let (d, _) =
-                                    ui.allocate_exact_size(Vec2::splat(7.0), Sense::hover());
-                                ui.painter().circle_filled(d.center(), 3.2, pal.success);
-                                ui.label(
-                                    RichText::new("MCP Ready")
-                                        .font(type_scale::technical())
-                                        .color(pal.text_secondary),
-                                );
-                            });
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(78.0, 18.0),
+                                Layout::left_to_right(Align::Center),
+                                |ui| {
+                                    ui.spacing_mut().item_spacing.x = 5.0;
+                                    let (d, _) =
+                                        ui.allocate_exact_size(Vec2::splat(7.0), Sense::hover());
+                                    ui.painter().circle_filled(d.center(), 3.2, pal.success);
+                                    ui.label(
+                                        RichText::new("MCP Ready")
+                                            .font(type_scale::technical())
+                                            .color(pal.text_secondary),
+                                    );
+                                },
+                            );
                         })
                         .response;
                     if ai_resp
@@ -288,36 +292,41 @@ pub fn render_menu_bar(
                         state.active_workspace_category = WorkspaceKind::AiAgents.category();
                     }
 
-                    // Global Search / Command Palette Trigger
+                    // Global Search / Command Palette Trigger (fixed compact pill, forced LTR)
                     let search_btn = Frame::new()
                         .fill(pal.input_bg)
                         .corner_radius(radius::MD)
-                        .stroke(Stroke::new(1.0, pal.border))
+                        .stroke(Stroke::new(1.0, pal.border_subtle))
                         .inner_margin(Margin::symmetric(8, 3))
                         .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 6.0;
-                                let (ir, _) =
-                                    ui.allocate_exact_size(Vec2::splat(13.0), Sense::hover());
-                                paint_icon(
-                                    ui.painter(),
-                                    ir.center(),
-                                    13.0,
-                                    Icon::Search,
-                                    pal.text_muted,
-                                );
-                                ui.label(
-                                    RichText::new("Search...")
-                                        .font(type_scale::secondary())
-                                        .color(pal.text_muted),
-                                );
-                                ui.add_space(10.0);
-                                ui.label(
-                                    RichText::new("Ctrl+P")
-                                        .font(type_scale::technical())
-                                        .color(pal.text_muted),
-                                );
-                            });
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(142.0, 18.0),
+                                Layout::left_to_right(Align::Center),
+                                |ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    let (ir, _) =
+                                        ui.allocate_exact_size(Vec2::splat(13.0), Sense::hover());
+                                    paint_icon(
+                                        ui.painter(),
+                                        ir.center(),
+                                        13.0,
+                                        Icon::Search,
+                                        pal.text_muted,
+                                    );
+                                    ui.label(
+                                        RichText::new("Search...")
+                                            .font(type_scale::secondary())
+                                            .color(pal.text_muted),
+                                    );
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        ui.label(
+                                            RichText::new("Ctrl+P")
+                                                .font(type_scale::technical())
+                                                .color(pal.text_muted),
+                                        );
+                                    });
+                                },
+                            );
                         })
                         .response;
                     if search_btn.interact(Sense::click()).clicked() {
@@ -355,228 +364,211 @@ pub fn render_menu_bar(
 pub fn render_toolbar(ui: &mut Ui, session: &mut EngineSession, state: &mut EditorUiState) {
     let pal = state.palette();
     egui::Panel::top("scene_toolbar")
+        .exact_size(44.0)
         .show_separator_line(false)
         .frame(
             Frame::new()
-                .fill(pal.panel)
-                .inner_margin(Margin::symmetric(10, 4))
-                .stroke(Stroke::new(1.0, pal.border)),
+                .fill(pal.sidebar)
+                .inner_margin(Margin::symmetric(10, 5))
+                .stroke(Stroke::new(1.0, pal.border_subtle)),
         )
         .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 3.0;
+            ui.horizontal_centered(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
 
-                // File / Undo / Redo Icons
-                if icon_button(ui, &pal, Icon::Save, state.dirty, "Save World (Ctrl+S)").clicked() {
-                    let resp = session.execute(CommandRequest {
-                        command_id: "world.save".into(),
-                        params: json!({}),
-                        dry_run: false,
-                        agent_id: None,
-                        transaction_id: None,
-                    });
-                    state.dirty = !resp.ok;
-                    state.status_banner = if resp.ok {
-                        "World saved".into()
-                    } else {
-                        "Save failed".into()
-                    };
-                }
-                if icon_button(ui, &pal, Icon::Undo, false, "Undo (Ctrl+Z)").clicked() {
-                    let _ = session.execute(CommandRequest {
-                        command_id: "editor.undo".into(),
-                        params: json!({}),
-                        dry_run: false,
-                        agent_id: None,
-                        transaction_id: None,
-                    });
-                }
-                if icon_button(ui, &pal, Icon::Redo, false, "Redo (Ctrl+Y)").clicked() {
-                    let _ = session.execute(CommandRequest {
-                        command_id: "editor.redo".into(),
-                        params: json!({}),
-                        dry_run: false,
-                        agent_id: None,
-                        transaction_id: None,
-                    });
-                }
-
-                toolbar_divider(ui, &pal);
-
-                // Transform Tool Icons (Select, Move, Rotate, Scale)
-                if icon_button(
-                    ui,
-                    &pal,
-                    Icon::MousePointer,
-                    state.select_tool_active,
-                    "Select Tool (Q)",
-                )
-                .clicked()
-                {
-                    state.select_tool_active = true;
-                }
-                for (ic, mode, tip) in [
-                    (Icon::Move, GizmoMode::Move, "Move Gizmo (W)"),
-                    (Icon::RotateCw, GizmoMode::Rotate, "Rotate Gizmo (E)"),
-                    (Icon::Scale, GizmoMode::Scale, "Scale Gizmo (R)"),
-                ] {
-                    let active = !state.select_tool_active && state.gizmo_mode == mode;
-                    if icon_button(ui, &pal, ic, active, tip).clicked() {
-                        state.select_tool_active = false;
-                        state.gizmo_mode = mode;
+                // Pill Group 1: File / History
+                toolbar_pill_group(ui, &pal, |ui| {
+                    if icon_button(ui, &pal, Icon::Save, state.dirty, "Save World (Ctrl+S)")
+                        .clicked()
+                    {
+                        let resp = session.execute(CommandRequest {
+                            command_id: "world.save".into(),
+                            params: json!({}),
+                            dry_run: false,
+                            agent_id: None,
+                            transaction_id: None,
+                        });
+                        state.dirty = !resp.ok;
+                        state.status_banner = if resp.ok {
+                            "World saved".into()
+                        } else {
+                            "Save failed".into()
+                        };
                     }
-                }
+                    if icon_button(ui, &pal, Icon::Undo, false, "Undo (Ctrl+Z)").clicked() {
+                        let _ = session.execute(CommandRequest {
+                            command_id: "editor.undo".into(),
+                            params: json!({}),
+                            dry_run: false,
+                            agent_id: None,
+                            transaction_id: None,
+                        });
+                    }
+                    if icon_button(ui, &pal, Icon::Redo, false, "Redo (Ctrl+Y)").clicked() {
+                        let _ = session.execute(CommandRequest {
+                            command_id: "editor.redo".into(),
+                            params: json!({}),
+                            dry_run: false,
+                            agent_id: None,
+                            transaction_id: None,
+                        });
+                    }
+                });
 
-                toolbar_divider(ui, &pal);
+                // Pill Group 2: Transform Gizmo Tools
+                toolbar_pill_group(ui, &pal, |ui| {
+                    if icon_button(
+                        ui,
+                        &pal,
+                        Icon::MousePointer,
+                        state.select_tool_active,
+                        "Select Tool (Q)",
+                    )
+                    .clicked()
+                    {
+                        state.select_tool_active = true;
+                    }
+                    for (ic, mode, tip) in [
+                        (Icon::Move, GizmoMode::Move, "Move Gizmo (W)"),
+                        (Icon::RotateCw, GizmoMode::Rotate, "Rotate Gizmo (E)"),
+                        (Icon::Scale, GizmoMode::Scale, "Scale Gizmo (R)"),
+                    ] {
+                        let active = !state.select_tool_active && state.gizmo_mode == mode;
+                        if icon_button(ui, &pal, ic, active, tip).clicked() {
+                            state.select_tool_active = false;
+                            state.gizmo_mode = mode;
+                        }
+                    }
+                });
 
-                // Coordinate Space & Snapping Icons
-                if icon_button(
-                    ui,
-                    &pal,
-                    if state.local_space {
-                        Icon::Cube
-                    } else {
-                        Icon::Globe
-                    },
-                    state.local_space,
-                    if state.local_space {
-                        "Coordinate Space: Local (click for Global)"
-                    } else {
-                        "Coordinate Space: Global (click for Local)"
-                    },
-                )
-                .clicked()
-                {
-                    state.local_space = !state.local_space;
-                }
-                if icon_button(
-                    ui,
-                    &pal,
-                    Icon::Grid,
-                    state.grid_snap,
-                    "Toggle Grid Snapping",
-                )
-                .clicked()
-                {
-                    state.grid_snap = !state.grid_snap;
-                }
-                if icon_button(
-                    ui,
-                    &pal,
-                    Icon::Magnet,
-                    state.rotation_snap,
-                    "Toggle Angle Snapping",
-                )
-                .clicked()
-                {
-                    state.rotation_snap = !state.rotation_snap;
-                }
+                // Pill Group 3: Coordinate Space & Snapping
+                toolbar_pill_group(ui, &pal, |ui| {
+                    if icon_button(
+                        ui,
+                        &pal,
+                        if state.local_space {
+                            Icon::Cube
+                        } else {
+                            Icon::Globe
+                        },
+                        state.local_space,
+                        if state.local_space {
+                            "Coordinate Space: Local (click for Global)"
+                        } else {
+                            "Coordinate Space: Global (click for Local)"
+                        },
+                    )
+                    .clicked()
+                    {
+                        state.local_space = !state.local_space;
+                    }
+                    if icon_button(
+                        ui,
+                        &pal,
+                        Icon::Grid,
+                        state.grid_snap,
+                        "Toggle Grid Snapping",
+                    )
+                    .clicked()
+                    {
+                        state.grid_snap = !state.grid_snap;
+                    }
+                    if icon_button(
+                        ui,
+                        &pal,
+                        Icon::Magnet,
+                        state.rotation_snap,
+                        "Toggle Angle Snapping",
+                    )
+                    .clicked()
+                    {
+                        state.rotation_snap = !state.rotation_snap;
+                    }
+                });
 
-                toolbar_divider(ui, &pal);
-
-                // Dedicated Transport Group (Play, Pause, Stop, Step, Simulate)
+                // Pill Group 4: UE5 Transport Capsule (Play, Pause, Stop, Step, Simulate)
                 let playing = session.context.pie_session.is_some();
                 let paused = session.simulation.living_world.clock.paused;
-                Frame::new()
-                    .fill(pal.sidebar)
-                    .corner_radius(radius::MD)
-                    .stroke(Stroke::new(1.0, pal.border))
-                    .inner_margin(Margin::symmetric(4, 1))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 2.0;
-                            if icon_button_toned(
-                                ui,
-                                &pal,
-                                Icon::Play,
-                                playing,
-                                Some(pal.success),
-                                "Play in Editor (F5)",
-                            )
-                            .clicked()
-                            {
-                                let _ = session.execute(CommandRequest {
-                                    command_id: "game.play".into(),
-                                    params: json!({}),
-                                    dry_run: false,
-                                    agent_id: None,
-                                    transaction_id: None,
-                                });
-                                state.status_banner = "Play-in-Editor running".into();
-                            }
-                            if icon_button_toned(
-                                ui,
-                                &pal,
-                                Icon::Pause,
-                                paused && playing,
-                                Some(pal.warning),
-                                "Pause Simulation",
-                            )
-                            .clicked()
-                            {
-                                let _ = session.execute(CommandRequest {
-                                    command_id: "simulation.pause".into(),
-                                    params: json!({}),
-                                    dry_run: false,
-                                    agent_id: None,
-                                    transaction_id: None,
-                                });
-                            }
-                            if icon_button_toned(
-                                ui,
-                                &pal,
-                                Icon::Stop,
-                                false,
-                                Some(pal.error),
-                                "Stop Play Session",
-                            )
-                            .clicked()
-                            {
-                                let _ = session.execute(CommandRequest {
-                                    command_id: "game.stop".into(),
-                                    params: json!({}),
-                                    dry_run: false,
-                                    agent_id: None,
-                                    transaction_id: None,
-                                });
-                                state.status_banner = "Stopped PIE".into();
-                            }
-                            if icon_button(
-                                ui,
-                                &pal,
-                                Icon::StepForward,
-                                false,
-                                "Step Simulation +50ms",
-                            )
-                            .clicked()
-                            {
-                                let _ = session.execute(CommandRequest {
-                                    command_id: "simulation.advance".into(),
-                                    params: json!({ "seconds": 0.05 }),
-                                    dry_run: false,
-                                    agent_id: None,
-                                    transaction_id: None,
-                                });
-                            }
-                            if icon_button(
-                                ui,
-                                &pal,
-                                Icon::Activity,
-                                !paused,
-                                "Simulate Living World",
-                            )
-                            .clicked()
-                            {
-                                let _ = session.execute(CommandRequest {
-                                    command_id: "simulation.start".into(),
-                                    params: json!({ "headless": false }),
-                                    dry_run: false,
-                                    agent_id: None,
-                                    transaction_id: None,
-                                });
-                            }
+                toolbar_pill_group(ui, &pal, |ui| {
+                    if icon_button_toned(
+                        ui,
+                        &pal,
+                        Icon::Play,
+                        playing,
+                        Some(pal.success),
+                        "Play in Editor (F5)",
+                    )
+                    .clicked()
+                    {
+                        let _ = session.execute(CommandRequest {
+                            command_id: "game.play".into(),
+                            params: json!({}),
+                            dry_run: false,
+                            agent_id: None,
+                            transaction_id: None,
                         });
-                    });
+                        state.status_banner = "Play-in-Editor running".into();
+                    }
+                    if icon_button_toned(
+                        ui,
+                        &pal,
+                        Icon::Pause,
+                        paused && playing,
+                        Some(pal.warning),
+                        "Pause Simulation",
+                    )
+                    .clicked()
+                    {
+                        let _ = session.execute(CommandRequest {
+                            command_id: "simulation.pause".into(),
+                            params: json!({}),
+                            dry_run: false,
+                            agent_id: None,
+                            transaction_id: None,
+                        });
+                    }
+                    if icon_button_toned(
+                        ui,
+                        &pal,
+                        Icon::Stop,
+                        false,
+                        Some(pal.error),
+                        "Stop Play Session",
+                    )
+                    .clicked()
+                    {
+                        let _ = session.execute(CommandRequest {
+                            command_id: "game.stop".into(),
+                            params: json!({}),
+                            dry_run: false,
+                            agent_id: None,
+                            transaction_id: None,
+                        });
+                        state.status_banner = "Stopped PIE".into();
+                    }
+                    if icon_button(ui, &pal, Icon::StepForward, false, "Step Simulation +50ms")
+                        .clicked()
+                    {
+                        let _ = session.execute(CommandRequest {
+                            command_id: "simulation.advance".into(),
+                            params: json!({ "seconds": 0.05 }),
+                            dry_run: false,
+                            agent_id: None,
+                            transaction_id: None,
+                        });
+                    }
+                    if icon_button(ui, &pal, Icon::Activity, !paused, "Simulate Living World")
+                        .clicked()
+                    {
+                        let _ = session.execute(CommandRequest {
+                            command_id: "simulation.start".into(),
+                            params: json!({ "headless": false }),
+                            dry_run: false,
+                            agent_id: None,
+                            transaction_id: None,
+                        });
+                    }
+                });
 
                 toolbar_divider(ui, &pal);
 
@@ -807,23 +799,32 @@ pub fn render_world_outliner(ui: &mut Ui, session: &mut EngineSession, state: &m
 
     ui.add_space(6.0);
 
-    // Column Header Strip
-    ui.horizontal(|ui| {
-        ui.label(
-            RichText::new("SCENE HIERARCHY")
-                .font(type_scale::technical())
-                .color(pal.text_muted),
-        );
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.label(
-                RichText::new(format!("{}", session.context.ecs_world.entity_count()))
-                    .font(type_scale::technical())
-                    .color(pal.text_muted),
-            );
+    // UE5-style Outliner Column Header Strip
+    Frame::new()
+        .fill(pal.sidebar)
+        .corner_radius(radius::SM)
+        .inner_margin(Margin::symmetric(8, 4))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("ITEM LABEL")
+                        .font(type_scale::technical())
+                        .color(pal.text_muted),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "TYPE  ({})",
+                            session.context.ecs_world.entity_count()
+                        ))
+                        .font(type_scale::technical())
+                        .color(pal.text_muted),
+                    );
+                });
+            });
         });
-    });
-    ui.separator();
-    ui.add_space(2.0);
+    ui.add_space(3.0);
 
     struct OutlinerRow {
         uuid: EntityUuid,
@@ -893,8 +894,8 @@ pub fn render_world_outliner(ui: &mut Ui, session: &mut EngineSession, state: &m
     let mut ctx_action: Option<(EntityUuid, &'static str)> = None;
 
     ScrollArea::vertical().show(ui, |ui| {
-        ui.spacing_mut().item_spacing.y = 2.0;
-        for row in &rows {
+        ui.spacing_mut().item_spacing.y = 1.0;
+        for (row_idx, row) in rows.iter().enumerate() {
             let selected = state.outliner_selected == Some(row.uuid)
                 || state.outliner_multi_selected.contains(&row.uuid);
             let hidden = state.outliner_hidden.contains(&row.uuid);
@@ -908,6 +909,8 @@ pub fn render_world_outliner(ui: &mut Ui, session: &mut EngineSession, state: &m
                 pal.selected_bg
             } else if resp.hovered() {
                 pal.hover_bg
+            } else if row_idx % 2 == 1 {
+                pal.sidebar
             } else {
                 Color32::TRANSPARENT
             };
@@ -917,21 +920,21 @@ pub fn render_world_outliner(ui: &mut Ui, session: &mut EngineSession, state: &m
                 p.rect_filled(
                     Rect::from_min_size(
                         Pos2::new(rect.left(), rect.top() + 3.0),
-                        Vec2::new(2.0, rect.height() - 6.0),
+                        Vec2::new(2.5, rect.height() - 6.0),
                     ),
                     CornerRadius::same(1),
                     pal.accent,
                 );
             }
 
-            let entity_icon = if row.is_npc {
-                Icon::User
+            let (entity_icon, type_tag) = if row.is_npc {
+                (Icon::User, "NPC")
             } else if row.has_light {
-                Icon::Lightbulb
+                (Icon::Lightbulb, "Light")
             } else if row.has_mesh {
-                Icon::Cube
+                (Icon::Cube, "StaticMesh")
             } else {
-                Icon::Layers
+                (Icon::Layers, "Actor")
             };
             paint_icon(
                 p,
@@ -960,6 +963,18 @@ pub fn render_world_outliner(ui: &mut Ui, session: &mut EngineSession, state: &m
                     pal.text_primary
                 },
             );
+
+            // Quiet UE5 Type column when not hovered; reveal Eye & Lock controls on hover/select.
+            let show_controls = resp.hovered() || hidden || locked || selected;
+            if !show_controls {
+                p.text(
+                    Pos2::new(rect.right() - 8.0, rect.center().y),
+                    Align2::RIGHT_CENTER,
+                    type_tag,
+                    type_scale::technical(),
+                    pal.text_muted,
+                );
+            }
 
             // Right-side Visibility (Eye) & Lock icon toggles
             let eye_rect = Rect::from_min_size(
@@ -1095,8 +1110,30 @@ pub fn render_world_outliner(ui: &mut Ui, session: &mut EngineSession, state: &m
     }
 }
 
+fn humanize_identifier(raw: &str) -> String {
+    let trimmed = raw.rsplit_once('.').map_or(raw, |(_, suffix)| suffix);
+    match trimmed {
+        "albedo" => "Base Color".to_string(),
+        "mesh_asset" => "Static Mesh".to_string(),
+        "cast_shadows" => "Cast Shadows".to_string(),
+        "primitive" => "Primitive".to_string(),
+        other => other
+            .split('_')
+            .filter(|s| !s.is_empty())
+            .map(|word| {
+                let mut chars = word.chars();
+                match chars.next() {
+                    Some(c) => format!("{}{}", c.to_ascii_uppercase(), chars.as_str()),
+                    None => String::new(),
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" "),
+    }
+}
+
 /// Professional Inspector Panel: collapsible component sections, subtle 3px XYZ stripes,
-/// 2-column Property Grid, and searchable Add Component picker.
+/// 2-column Property Grid, humanized labels, and searchable Add Component picker.
 #[allow(clippy::too_many_lines)]
 pub fn render_inspector(ui: &mut Ui, session: &mut EngineSession, state: &mut EditorUiState) {
     let pal = state.palette();
@@ -1267,18 +1304,20 @@ pub fn render_inspector(ui: &mut Ui, session: &mut EngineSession, state: &mut Ed
                     Icon::Sliders
                 };
 
+                let display_title = humanize_identifier(&tid);
                 panel_section(
                     ui,
                     &pal,
                     &format!("comp_{tid}"),
                     comp_icon,
-                    &tid,
+                    &display_title,
                     true,
                     Some(&mut comp_enabled),
                     |ui| {
                         ui.spacing_mut().item_spacing.y = 6.0;
                         for (fname, fval) in &comp.fields {
-                            property_row(ui, &pal, fname, 96.0, |ui| match fval {
+                            let prop_label = humanize_identifier(fname);
+                            property_row(ui, &pal, &prop_label, 96.0, |ui| match fval {
                                 PropertyValue::Bool(b) => {
                                     let mut v = *b;
                                     if toggle_switch(ui, &pal, &mut v).changed() {
@@ -1291,7 +1330,7 @@ pub fn render_inspector(ui: &mut Ui, session: &mut EngineSession, state: &mut Ed
                                 }
                                 PropertyValue::Int(i) => {
                                     let mut v = *i;
-                                    if ui.add(egui::DragValue::new(&mut v)).changed() {
+                                    if scalar_drag_i64(ui, &pal, &mut v) {
                                         prop_updates.push((
                                             tid.clone(),
                                             fname.clone(),
@@ -1301,7 +1340,7 @@ pub fn render_inspector(ui: &mut Ui, session: &mut EngineSession, state: &mut Ed
                                 }
                                 PropertyValue::Float(f) => {
                                     let mut v = *f;
-                                    if ui.add(egui::DragValue::new(&mut v).speed(0.05)).changed() {
+                                    if scalar_drag_f64(ui, &pal, &mut v, 0.02) {
                                         prop_updates.push((
                                             tid.clone(),
                                             fname.clone(),
@@ -1311,7 +1350,13 @@ pub fn render_inspector(ui: &mut Ui, session: &mut EngineSession, state: &mut Ed
                                 }
                                 PropertyValue::String(s) => {
                                     let mut v = s.clone();
-                                    if ui.text_edit_singleline(&mut v).changed() {
+                                    if ui
+                                        .add(
+                                            egui::TextEdit::singleline(&mut v)
+                                                .desired_width(ui.available_width()),
+                                        )
+                                        .changed()
+                                    {
                                         prop_updates.push((
                                             tid.clone(),
                                             fname.clone(),
@@ -1321,13 +1366,30 @@ pub fn render_inspector(ui: &mut Ui, session: &mut EngineSession, state: &mut Ed
                                 }
                                 PropertyValue::ColorRgba(c) => {
                                     let mut rgba = *c;
-                                    if ui.color_edit_button_rgba_unmultiplied(&mut rgba).changed() {
-                                        prop_updates.push((
-                                            tid.clone(),
-                                            fname.clone(),
-                                            PropertyValue::ColorRgba(rgba),
-                                        ));
-                                    }
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                        if ui
+                                            .color_edit_button_rgba_unmultiplied(&mut rgba)
+                                            .changed()
+                                        {
+                                            prop_updates.push((
+                                                tid.clone(),
+                                                fname.clone(),
+                                                PropertyValue::ColorRgba(rgba),
+                                            ));
+                                        }
+                                        let hex = format!(
+                                            "#{:02X}{:02X}{:02X}",
+                                            (rgba[0].clamp(0.0, 1.0) * 255.0).round() as u8,
+                                            (rgba[1].clamp(0.0, 1.0) * 255.0).round() as u8,
+                                            (rgba[2].clamp(0.0, 1.0) * 255.0).round() as u8,
+                                        );
+                                        ui.label(
+                                            RichText::new(hex)
+                                                .font(type_scale::technical())
+                                                .color(pal.text_muted),
+                                        );
+                                    });
                                 }
                                 PropertyValue::Enum {
                                     selected: sel,
@@ -1335,6 +1397,7 @@ pub fn render_inspector(ui: &mut Ui, session: &mut EngineSession, state: &mut Ed
                                 } => {
                                     let mut current = sel.clone();
                                     egui::ComboBox::from_id_salt(format!("{tid}_{fname}"))
+                                        .width((ui.available_width() - 4.0).max(96.0))
                                         .selected_text(&current)
                                         .show_ui(ui, |ui| {
                                             for var in variants {
@@ -1360,7 +1423,14 @@ pub fn render_inspector(ui: &mut Ui, session: &mut EngineSession, state: &mut Ed
                                 }
                                 PropertyValue::AssetRef(ar) => {
                                     let mut s = ar.map_or_else(String::new, |id| id.0.to_string());
-                                    if ui.text_edit_singleline(&mut s).changed() {
+                                    if ui
+                                        .add(
+                                            egui::TextEdit::singleline(&mut s)
+                                                .hint_text("None (drag or paste asset)")
+                                                .desired_width(ui.available_width()),
+                                        )
+                                        .changed()
+                                    {
                                         let next = if s.trim().is_empty() {
                                             PropertyValue::AssetRef(None)
                                         } else {
@@ -1381,10 +1451,17 @@ pub fn render_inspector(ui: &mut Ui, session: &mut EngineSession, state: &mut Ed
                             });
                         }
                         ui.add_space(4.0);
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if danger_button(ui, &pal, Some(Icon::Trash), "Remove").clicked() {
-                                remove_comp = Some(tid.clone());
-                            }
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(&tid)
+                                    .font(type_scale::technical())
+                                    .color(pal.text_muted),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if danger_button(ui, &pal, Some(Icon::Trash), "Remove").clicked() {
+                                    remove_comp = Some(tid.clone());
+                                }
+                            });
                         });
                     },
                 );
@@ -1612,59 +1689,66 @@ fn icon_for_bottom_tab(tab: BottomTabKind) -> Icon {
 pub fn render_bottom_deck(ui: &mut Ui, session: &mut EngineSession, state: &mut EditorUiState) {
     let pal = state.palette();
 
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 2.0;
-        for tab in BottomTabKind::all() {
-            let lbl = match tab {
-                BottomTabKind::AssetBrowser => "Assets",
-                BottomTabKind::OutputLog => "Output",
-                BottomTabKind::BuildOutput => "Build",
-                BottomTabKind::AiActivity => "AI",
-                BottomTabKind::Debugger => "Debug",
-                other => other.label(),
-            };
-            if tab_button(
-                ui,
-                &pal,
-                Some(icon_for_bottom_tab(*tab)),
-                lbl,
-                state.active_bottom_tab == *tab,
-            )
-            .clicked()
-            {
-                state.active_bottom_tab = *tab;
-                state.bottom_panel_collapsed = false;
-            }
-        }
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if icon_button(
-                ui,
-                &pal,
-                if state.bottom_panel_collapsed {
-                    Icon::Maximize
-                } else {
-                    Icon::Minimize
-                },
-                false,
-                if state.bottom_panel_collapsed {
-                    "Expand Bottom Panel"
-                } else {
-                    "Minimize Bottom Panel"
-                },
-            )
-            .clicked()
-            {
-                state.bottom_panel_collapsed = !state.bottom_panel_collapsed;
-            }
+    Frame::new()
+        .fill(pal.sidebar)
+        .corner_radius(radius::SM)
+        .stroke(Stroke::new(1.0, pal.border_subtle))
+        .inner_margin(Margin::symmetric(6, 2))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                for tab in BottomTabKind::all() {
+                    let lbl = match tab {
+                        BottomTabKind::AssetBrowser => "Content Drawer",
+                        BottomTabKind::OutputLog => "Output",
+                        BottomTabKind::BuildOutput => "Build",
+                        BottomTabKind::AiActivity => "AI",
+                        BottomTabKind::Debugger => "Debug",
+                        other => other.label(),
+                    };
+                    if tab_button(
+                        ui,
+                        &pal,
+                        Some(icon_for_bottom_tab(*tab)),
+                        lbl,
+                        state.active_bottom_tab == *tab,
+                    )
+                    .clicked()
+                    {
+                        state.active_bottom_tab = *tab;
+                        state.bottom_panel_collapsed = false;
+                    }
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if icon_button(
+                        ui,
+                        &pal,
+                        if state.bottom_panel_collapsed {
+                            Icon::Maximize
+                        } else {
+                            Icon::Minimize
+                        },
+                        false,
+                        if state.bottom_panel_collapsed {
+                            "Expand Bottom Panel"
+                        } else {
+                            "Minimize Bottom Panel"
+                        },
+                    )
+                    .clicked()
+                    {
+                        state.bottom_panel_collapsed = !state.bottom_panel_collapsed;
+                    }
+                });
+            });
         });
-    });
 
     if state.bottom_panel_collapsed {
         return;
     }
 
-    ui.separator();
-    ui.add_space(4.0);
+    ui.add_space(6.0);
 
     match state.active_bottom_tab {
         BottomTabKind::AssetBrowser => {

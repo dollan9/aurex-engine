@@ -608,10 +608,10 @@ impl AurexGpuRenderer {
             camera_pos: [cam_pos.x, cam_pos.y, cam_pos.z, 1.0],
             sun_dir: [sun_dir.x, sun_dir.y, sun_dir.z, 0.0],
             sun_color,
-            ambient_sky: [0.38, 0.52, 0.78, 1.0],
-            ambient_ground: [0.22, 0.20, 0.18, 1.0],
-            fog_color: [0.55, 0.68, 0.85, 1.0],
-            fog_params: [0.002, 40.0, unlit_flag, wireframe_flag],
+            ambient_sky: [0.36, 0.44, 0.62, 1.0],
+            ambient_ground: [0.14, 0.15, 0.18, 1.0],
+            fog_color: [0.10, 0.125, 0.175, 1.0],
+            fog_params: [0.032, 12.0, unlit_flag, wireframe_flag],
         };
         self.queue.write_buffer(
             &self.camera_uniform_buffer,
@@ -620,9 +620,9 @@ impl AurexGpuRenderer {
         );
 
         let sky_uniform = SkyUniform {
-            zenith_color: [0.18, 0.36, 0.72, 1.0],
-            horizon_color: [0.62, 0.76, 0.90, 1.0],
-            ground_color: [0.18, 0.19, 0.20, 1.0],
+            zenith_color: [0.055, 0.068, 0.105, 1.0],
+            horizon_color: [0.145, 0.175, 0.240, 1.0],
+            ground_color: [0.055, 0.060, 0.072, 1.0],
             sun_dir: [sun_dir.x, sun_dir.y, sun_dir.z, 0.0],
         };
         self.queue.write_buffer(

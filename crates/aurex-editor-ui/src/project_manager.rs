@@ -48,11 +48,31 @@ fn format_unix_relative(unix_secs: u64) -> String {
     if unix_secs == 0 {
         return "Never opened".to_string();
     }
-    let days = (unix_secs / 86_400) % 365;
-    format!("Saved day #{days}")
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    if now <= unix_secs {
+        return "Opened just now".to_string();
+    }
+    let delta = now - unix_secs;
+    if delta < 60 {
+        "Opened just now".to_string()
+    } else if delta < 3_600 {
+        format!("Opened {}m ago", delta / 60)
+    } else if delta < 86_400 {
+        format!("Opened {}h ago", delta / 3_600)
+    } else {
+        let days = delta / 86_400;
+        if days == 1 {
+            "Opened yesterday".to_string()
+        } else {
+            format!("Opened {days}d ago")
+        }
+    }
 }
 
-/// Paints a crisp architectural dark preview card header (neutral grid + vector emblem, zero loud colors).
+/// Paints a sleek UE5-style studio viewport preview banner (receding perspective floor grid,
+/// atmospheric horizon shading, subtle studio spotlight, and framed vector emblem).
 fn paint_template_preview(
     painter: &egui::Painter,
     rect: Rect,
@@ -60,39 +80,74 @@ fn paint_template_preview(
     selected: bool,
     pal: &AurexPalette,
 ) {
+    let painter = &painter.with_clip_rect(rect);
+    let top_cr = CornerRadius {
+        nw: 6,
+        ne: 6,
+        sw: 0,
+        se: 0,
+    };
+    // Deep studio stage backdrop
+    painter.rect_filled(rect, top_cr, pal.input_bg);
+
+    // Subtle atmospheric horizon band in upper half
+    let horizon_y = rect.top() + rect.height() * 0.56;
+    let upper_rect = Rect::from_min_max(rect.min, Pos2::new(rect.right(), horizon_y));
     painter.rect_filled(
-        rect,
-        CornerRadius {
-            nw: 6,
-            ne: 6,
-            sw: 0,
-            se: 0,
-        },
-        pal.sidebar,
+        upper_rect,
+        top_cr,
+        Color32::from_rgba_unmultiplied(pal.sidebar.r(), pal.sidebar.g(), pal.sidebar.b(), 175),
     );
-    // Subtle perspective/blueprint grid lines
-    let grid_col = Color32::from_rgba_unmultiplied(160, 164, 174, 14);
-    let step = 18.0;
-    let mut x = rect.left() + step;
-    while x < rect.right() {
+
+    // Subtle radial studio light pool behind the emblem (neutral slate or quiet accent)
+    let glow_col = if selected {
+        Color32::from_rgba_unmultiplied(pal.accent.r(), pal.accent.g(), pal.accent.b(), 26)
+    } else {
+        Color32::from_rgba_unmultiplied(160, 174, 205, 14)
+    };
+    let emblem_center = Pos2::new(rect.center().x, rect.top() + rect.height() * 0.48);
+    painter.circle_filled(emblem_center, rect.height() * 0.54, glow_col);
+    painter.circle_filled(emblem_center, rect.height() * 0.34, glow_col);
+
+    // Receding 3D perspective studio floor grid below the horizon
+    let floor_line = Color32::from_rgba_unmultiplied(150, 162, 188, 22);
+    painter.line_segment(
+        [
+            Pos2::new(rect.left(), horizon_y),
+            Pos2::new(rect.right(), horizon_y),
+        ],
+        Stroke::new(1.0, Color32::from_rgba_unmultiplied(150, 162, 188, 32)),
+    );
+    let vanish = Pos2::new(rect.center().x, horizon_y - rect.height() * 0.14);
+    for step_idx in -4..=4 {
+        let bx = rect.center().x + (step_idx as f32) * (rect.width() * 0.14);
+        let t_hor = (horizon_y - vanish.y) / (rect.bottom() - vanish.y).max(1.0);
+        let hx = vanish.x + (bx - vanish.x) * t_hor;
         painter.line_segment(
-            [Pos2::new(x, rect.top()), Pos2::new(x, rect.bottom())],
-            Stroke::new(1.0, grid_col),
+            [
+                Pos2::new(hx.clamp(rect.left(), rect.right()), horizon_y),
+                Pos2::new(bx.clamp(rect.left(), rect.right()), rect.bottom()),
+            ],
+            Stroke::new(1.0, floor_line),
         );
-        x += step;
     }
-    let mut y = rect.top() + step;
-    while y < rect.bottom() {
+    for frac in [0.22_f32, 0.52, 0.84] {
+        let ly = horizon_y + (rect.bottom() - horizon_y) * frac;
         painter.line_segment(
-            [Pos2::new(rect.left(), y), Pos2::new(rect.right(), y)],
-            Stroke::new(1.0, grid_col),
+            [Pos2::new(rect.left(), ly), Pos2::new(rect.right(), ly)],
+            Stroke::new(1.0, floor_line),
         );
-        y += step;
     }
-    // Subtle icon emblem centered
-    let circle_r = 20.0;
+
+    // Crisp elevated emblem disc
+    let circle_r = 21.0;
     painter.circle_filled(
-        rect.center(),
+        emblem_center + Vec2::new(0.0, 2.0),
+        circle_r,
+        Color32::from_rgba_unmultiplied(0, 0, 0, 85),
+    );
+    painter.circle_filled(
+        emblem_center,
         circle_r,
         if selected {
             pal.selected_bg
@@ -101,20 +156,29 @@ fn paint_template_preview(
         },
     );
     painter.circle_stroke(
-        rect.center(),
+        emblem_center,
         circle_r,
-        Stroke::new(1.0, if selected { pal.accent } else { pal.border }),
+        Stroke::new(1.2, if selected { pal.accent } else { pal.border }),
     );
     paint_icon(
         painter,
-        rect.center(),
+        emblem_center,
         18.0,
         icon,
         if selected {
             pal.accent
         } else {
-            pal.text_secondary
+            pal.text_primary
         },
+    );
+
+    // Subtle bottom hairline separator between preview stage and metadata footer
+    painter.line_segment(
+        [
+            Pos2::new(rect.left(), rect.bottom()),
+            Pos2::new(rect.right(), rect.bottom()),
+        ],
+        Stroke::new(1.0, pal.border_subtle),
     );
 }
 
@@ -218,6 +282,7 @@ pub fn render_project_manager(
                     *exit_requested = true;
                 }
                 ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
                     let theme_lbl = match state.theme_mode {
                         EditorThemeMode::IndustrialDark => "Dark",
                         EditorThemeMode::StudioLight => "Light",
@@ -228,17 +293,20 @@ pub fn render_project_manager(
                             EditorThemeMode::StudioLight => EditorThemeMode::IndustrialDark,
                         };
                     }
-                    ui.label(
-                        RichText::new(format!("{:.0}%", state.ui_scale * 100.0))
-                            .font(type_scale::technical())
-                            .color(pal.text_muted),
-                    );
-                    if secondary_button(ui, &pal, None, "-").clicked() {
-                        state.ui_scale = (state.ui_scale - 0.1).clamp(0.85, 1.40);
-                    }
-                    if secondary_button(ui, &pal, None, "+").clicked() {
-                        state.ui_scale = (state.ui_scale + 0.1).clamp(0.85, 1.40);
-                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        if secondary_button(ui, &pal, None, "+").clicked() {
+                            state.ui_scale = (state.ui_scale + 0.1).clamp(0.85, 1.40);
+                        }
+                        ui.label(
+                            RichText::new(format!("{:.0}%", state.ui_scale * 100.0))
+                                .font(type_scale::technical())
+                                .color(pal.text_muted),
+                        );
+                        if secondary_button(ui, &pal, None, "-").clicked() {
+                            state.ui_scale = (state.ui_scale - 0.1).clamp(0.85, 1.40);
+                        }
+                    });
                 });
             });
         });
@@ -527,7 +595,7 @@ fn render_wizard_step_template(ui: &mut Ui, state: &mut EditorUiState, pal: &Aur
                 let p = ui.painter();
 
                 let fill = if selected {
-                    pal.selected_bg
+                    pal.surface_elevated
                 } else if resp.hovered() {
                     pal.hover_bg
                 } else {
@@ -666,13 +734,15 @@ fn render_wizard_step_configure(ui: &mut Ui, state: &mut EditorUiState, pal: &Au
                     );
                 });
                 property_row(ui, pal, "Location", 116.0, |ui| {
-                    let w = (ui.available_width() - 82.0).max(120.0);
+                    let w = (ui.available_width() - 92.0).max(120.0);
                     ui.add(egui::TextEdit::singleline(&mut state.wizard.location).desired_width(w));
-                    if secondary_button(ui, pal, Some(Icon::FolderOpen), "Browse").clicked()
-                        && let Some(dir) = rfd::FileDialog::new().pick_folder()
-                    {
-                        state.wizard.location = dir.display().to_string();
-                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if secondary_button(ui, pal, Some(Icon::FolderOpen), "Browse").clicked()
+                            && let Some(dir) = rfd::FileDialog::new().pick_folder()
+                        {
+                            state.wizard.location = dir.display().to_string();
+                        }
+                    });
                 });
                 property_row(ui, pal, "Description", 116.0, |ui| {
                     ui.add(
@@ -683,17 +753,44 @@ fn render_wizard_step_configure(ui: &mut Ui, state: &mut EditorUiState, pal: &Au
                     );
                 });
                 property_row(ui, pal, "Project Icon", 116.0, |ui| {
-                    let w = (ui.available_width() - 82.0).max(120.0);
+                    let w = (ui.available_width() - 92.0).max(120.0);
                     ui.add(
                         egui::TextEdit::singleline(&mut state.wizard.icon_path)
                             .hint_text("Optional PNG/SVG path")
                             .desired_width(w),
                     );
-                    if secondary_button(ui, pal, Some(Icon::Image), "Pick").clicked()
-                        && let Some(file) = rfd::FileDialog::new().pick_file()
-                    {
-                        state.wizard.icon_path = file.display().to_string();
-                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if secondary_button(ui, pal, Some(Icon::Image), "Browse").clicked()
+                            && let Some(file) = rfd::FileDialog::new().pick_file()
+                        {
+                            state.wizard.icon_path = file.display().to_string();
+                        }
+                    });
+                });
+                let slug: String = state
+                    .wizard
+                    .game_name
+                    .trim()
+                    .to_ascii_lowercase()
+                    .chars()
+                    .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+                    .collect::<String>()
+                    .trim_matches('-')
+                    .to_string();
+                let folder_preview = if slug.is_empty() {
+                    state.wizard.location.clone()
+                } else {
+                    format!("{}/{slug}", state.wizard.location.trim_end_matches('/'))
+                };
+                property_row(ui, pal, "Output Folder", 116.0, |ui| {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(folder_preview)
+                                .font(type_scale::technical())
+                                .color(pal.text_muted),
+                        )
+                        .truncate(),
+                    );
                 });
             });
         });
@@ -764,6 +861,13 @@ fn render_wizard_step_configure(ui: &mut Ui, state: &mut EditorUiState, pal: &Au
 }
 
 fn render_wizard_step_modules(ui: &mut Ui, state: &mut EditorUiState, pal: &AurexPalette) {
+    let enabled_total = usize::from(state.wizard.rust_scripting)
+        + usize::from(state.wizard.visual_scripting)
+        + usize::from(state.wizard.living_world)
+        + usize::from(state.wizard.npc_engine)
+        + usize::from(state.wizard.terrain_worldgen)
+        + state.wizard.enabled_gameplay.len();
+
     // Search & Category Filter Row
     ui.horizontal(|ui| {
         search_field(
@@ -782,153 +886,203 @@ fn render_wizard_step_modules(ui: &mut Ui, state: &mut EditorUiState, pal: &Aure
                 state.wizard_module_category = cat.to_string();
             }
         }
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            semantic_badge(
+                ui,
+                pal,
+                &format!("{enabled_total} enabled"),
+                if enabled_total > 0 {
+                    SemanticTone::Accent
+                } else {
+                    SemanticTone::Neutral
+                },
+            );
+        });
     });
 
     ui.add_space(space::MD);
     let q = state.wizard_module_search.trim().to_ascii_lowercase();
     let cat_filter = state.wizard_module_category.as_str();
 
-    // Bounded scroll region so the Cancel / Back / Review footer stays pinned on screen
-    ScrollArea::vertical()
-        .id_salt("wizard_modules_scroll")
-        .max_height(460.0)
+    // Bounded recessed scroll region so the Cancel / Back / Review footer stays pinned cleanly
+    Frame::new()
+        .fill(pal.sidebar)
+        .corner_radius(radius::MD)
+        .stroke(Stroke::new(1.0, pal.border))
+        .inner_margin(Margin::same(8))
         .show(ui, |ui| {
-            // Helper closure for clean module rows
-            let render_module_row = |ui: &mut Ui,
-                                     icon: Icon,
-                                     name: &str,
-                                     category: &str,
-                                     desc: &str,
-                                     deps: &str,
-                                     enabled: &mut bool| {
-                if cat_filter != "All" && cat_filter != category {
-                    return;
-                }
-                if !q.is_empty()
-                    && !name.to_ascii_lowercase().contains(&q)
-                    && !desc.to_ascii_lowercase().contains(&q)
-                {
-                    return;
-                }
-                Frame::new()
-                    .fill(pal.panel)
-                    .corner_radius(radius::MD)
-                    .stroke(Stroke::new(
-                        1.0,
-                        if *enabled { pal.accent } else { pal.border },
-                    ))
-                    .inner_margin(Margin::symmetric(12, 10))
-                    .show(ui, |ui| {
-                        ui.set_min_width(ui.available_width());
-                        ui.horizontal(|ui| {
-                            let (ic_r, _) =
-                                ui.allocate_exact_size(Vec2::splat(30.0), Sense::hover());
-                            ui.painter()
-                                .rect_filled(ic_r, radius::SM, pal.surface_elevated);
-                            paint_icon(
-                                ui.painter(),
-                                ic_r.center(),
-                                16.0,
-                                icon,
+            ui.set_min_width(ui.available_width());
+            ScrollArea::vertical()
+                .id_salt("wizard_modules_scroll")
+                .max_height(440.0)
+                .show(ui, |ui| {
+                    // Helper closure for clean module rows
+                    let render_module_row = |ui: &mut Ui,
+                                             icon: Icon,
+                                             name: &str,
+                                             category: &str,
+                                             desc: &str,
+                                             deps: &str,
+                                             enabled: &mut bool| {
+                        if cat_filter != "All" && cat_filter != category {
+                            return;
+                        }
+                        if !q.is_empty()
+                            && !name.to_ascii_lowercase().contains(&q)
+                            && !desc.to_ascii_lowercase().contains(&q)
+                        {
+                            return;
+                        }
+                        let resp = Frame::new()
+                            .fill(if *enabled {
+                                pal.surface_elevated
+                            } else {
+                                pal.panel
+                            })
+                            .corner_radius(radius::MD)
+                            .stroke(Stroke::new(
+                                1.0,
                                 if *enabled {
-                                    pal.accent
+                                    pal.border
                                 } else {
-                                    pal.text_secondary
+                                    pal.border_subtle
                                 },
-                            );
-                            ui.add_space(6.0);
-                            ui.vertical(|ui| {
+                            ))
+                            .inner_margin(Margin::symmetric(14, 10))
+                            .show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
                                 ui.horizontal(|ui| {
-                                    ui.label(
-                                        RichText::new(name)
-                                            .font(type_scale::panel_title())
-                                            .color(pal.text_primary),
+                                    let (ic_r, _) =
+                                        ui.allocate_exact_size(Vec2::splat(30.0), Sense::hover());
+                                    ui.painter().rect_filled(
+                                        ic_r,
+                                        radius::SM,
+                                        if *enabled {
+                                            pal.selected_bg
+                                        } else {
+                                            pal.sidebar
+                                        },
                                     );
-                                    semantic_badge(ui, pal, category, SemanticTone::Neutral);
-                                    semantic_badge(ui, pal, "Ready", SemanticTone::Success);
+                                    paint_icon(
+                                        ui.painter(),
+                                        ic_r.center(),
+                                        16.0,
+                                        icon,
+                                        if *enabled {
+                                            pal.accent
+                                        } else {
+                                            pal.text_secondary
+                                        },
+                                    );
+                                    ui.add_space(6.0);
+                                    ui.vertical(|ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                RichText::new(name)
+                                                    .font(type_scale::panel_title())
+                                                    .color(pal.text_primary),
+                                            );
+                                            semantic_badge(
+                                                ui,
+                                                pal,
+                                                category,
+                                                SemanticTone::Neutral,
+                                            );
+                                        });
+                                        ui.label(
+                                            RichText::new(desc)
+                                                .font(type_scale::secondary())
+                                                .color(pal.text_secondary),
+                                        );
+                                        ui.label(
+                                            RichText::new(format!("Dependencies: {deps}"))
+                                                .font(type_scale::technical())
+                                                .color(pal.text_muted),
+                                        );
+                                    });
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        toggle_switch(ui, pal, enabled);
+                                    });
                                 });
-                                ui.label(
-                                    RichText::new(desc)
-                                        .font(type_scale::secondary())
-                                        .color(pal.text_secondary),
-                                );
-                                ui.label(
-                                    RichText::new(format!("Dependencies: {deps}"))
-                                        .font(type_scale::technical())
-                                        .color(pal.text_muted),
-                                );
                             });
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                toggle_switch(ui, pal, enabled);
-                            });
-                        });
-                    });
-                ui.add_space(6.0);
-            };
+                        if *enabled {
+                            let r = resp.response.rect;
+                            ui.painter().rect_filled(
+                                Rect::from_min_size(
+                                    Pos2::new(r.left() + 1.0, r.top() + 8.0),
+                                    Vec2::new(3.0, (r.height() - 16.0).max(8.0)),
+                                ),
+                                CornerRadius::same(1),
+                                pal.accent,
+                            );
+                        }
+                        ui.add_space(6.0);
+                    };
 
-            render_module_row(
-                ui,
-                Icon::FileCode,
-                "Rust Scripting SDK",
-                "Core Engine",
-                "Native safe Rust custom components, lifecycle hooks, and zero-overhead scripting.",
-                "aurex-core, aurex-ecs",
-                &mut state.wizard.rust_scripting,
-            );
-            render_module_row(
-                ui,
-                Icon::GitBranch,
-                "Universal Visual Blueprints 2.0",
-                "Core Engine",
-                "Node-based flow control, math, collections, events, and entity messaging.",
-                "aurex-scripting",
-                &mut state.wizard.visual_scripting,
-            );
-            render_module_row(
-                ui,
-                Icon::Globe,
-                "Living World Global Simulation",
-                "World & AI",
-                "LOD-staggered background world clock, factions, caravans, offscreen raids, and persistence.",
-                "aurex-persistence",
-                &mut state.wizard.living_world,
-            );
-            render_module_row(
-                ui,
-                Icon::Brain,
-                "Autonomous NPC Engine & Brain",
-                "World & AI",
-                "Sensory perception without cheating, episodic memories, relationships, and utility AI.",
-                "Living World",
-                &mut state.wizard.npc_engine,
-            );
-            render_module_row(
-                ui,
-                Icon::Mountain,
-                "Terrain, Voxel Digging & World Generation",
-                "World & AI",
-                "Heightmap sculpting, procedural biome graphs, Spline3D roads, and hierarchical A* nav.",
-                "aurex-world",
-                &mut state.wizard.terrain_worldgen,
-            );
+                    render_module_row(
+                        ui,
+                        Icon::FileCode,
+                        "Rust Scripting SDK",
+                        "Core Engine",
+                        "Native safe Rust custom components, lifecycle hooks, and zero-overhead scripting.",
+                        "aurex-core, aurex-ecs",
+                        &mut state.wizard.rust_scripting,
+                    );
+                    render_module_row(
+                        ui,
+                        Icon::GitBranch,
+                        "Universal Visual Blueprints 2.0",
+                        "Core Engine",
+                        "Node-based flow control, math, collections, events, and entity messaging.",
+                        "aurex-scripting",
+                        &mut state.wizard.visual_scripting,
+                    );
+                    render_module_row(
+                        ui,
+                        Icon::Globe,
+                        "Living World Global Simulation",
+                        "World & AI",
+                        "LOD-staggered background world clock, factions, caravans, offscreen raids, and persistence.",
+                        "aurex-persistence",
+                        &mut state.wizard.living_world,
+                    );
+                    render_module_row(
+                        ui,
+                        Icon::Brain,
+                        "Autonomous NPC Engine & Brain",
+                        "World & AI",
+                        "Sensory perception without cheating, episodic memories, relationships, and utility AI.",
+                        "Living World",
+                        &mut state.wizard.npc_engine,
+                    );
+                    render_module_row(
+                        ui,
+                        Icon::Mountain,
+                        "Terrain, Voxel Digging & World Generation",
+                        "World & AI",
+                        "Heightmap sculpting, procedural biome graphs, Spline3D roads, and hierarchical A* nav.",
+                        "aurex-world",
+                        &mut state.wizard.terrain_worldgen,
+                    );
 
-            for gm in GameplayModuleId::all() {
-                let mut enabled = state.wizard.enabled_gameplay.contains(gm);
-                render_module_row(
-                    ui,
-                    Icon::Gamepad,
-                    gm.display_name(),
-                    "Gameplay",
-                    "Optional data-driven gameplay subsystem cleanly isolated from engine core.",
-                    "aurex-gameplay",
-                    &mut enabled,
-                );
-                if enabled {
-                    state.wizard.enabled_gameplay.insert(*gm);
-                } else {
-                    state.wizard.enabled_gameplay.remove(gm);
-                }
-            }
+                    for gm in GameplayModuleId::all() {
+                        let mut enabled = state.wizard.enabled_gameplay.contains(gm);
+                        render_module_row(
+                            ui,
+                            Icon::Gamepad,
+                            gm.display_name(),
+                            "Gameplay",
+                            "Optional data-driven gameplay subsystem cleanly isolated from engine core.",
+                            "aurex-gameplay",
+                            &mut enabled,
+                        );
+                        if enabled {
+                            state.wizard.enabled_gameplay.insert(*gm);
+                        } else {
+                            state.wizard.enabled_gameplay.remove(gm);
+                        }
+                    }
+                });
         });
 }
 
@@ -1588,11 +1742,27 @@ fn render_rename_project(ui: &mut Ui, session: &mut EngineSession, state: &mut E
 fn render_templates_gallery(ui: &mut Ui, state: &mut EditorUiState) {
     let pal = state.palette();
     render_wizard_step_template(ui, state, &pal);
-    ui.add_space(space::SM);
-    if primary_button(ui, &pal, Some(Icon::ArrowRight), "Use Selected Template").clicked() {
-        state.pm_section = ProjectManagerSection::NewGame;
-        state.wizard_step = NewGameStep::Configure;
-    }
+    ui.add_space(space::MD);
+    ui.separator();
+    ui.add_space(space::MD);
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new("Selected template:")
+                .font(type_scale::secondary())
+                .color(pal.text_muted),
+        );
+        ui.label(
+            RichText::new(state.wizard.template.display_name())
+                .font(type_scale::body_medium())
+                .color(pal.text_primary),
+        );
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if primary_button(ui, &pal, Some(Icon::ArrowRight), "Use Selected Template").clicked() {
+                state.pm_section = ProjectManagerSection::NewGame;
+                state.wizard_step = NewGameStep::Configure;
+            }
+        });
+    });
 }
 
 fn render_asset_library_section(

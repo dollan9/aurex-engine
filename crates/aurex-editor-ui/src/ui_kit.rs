@@ -180,6 +180,16 @@ fn styled_action_button(
 
     let p = ui.painter();
     p.rect_filled(rect, radius::MD, fill);
+    if matches!(variant, ButtonVariant::Primary) {
+        // Subtle 1px top specular lip (UE5 / studio tactile depth, zero loud gradients).
+        p.line_segment(
+            [
+                Pos2::new(rect.left() + 4.0, rect.top() + 1.0),
+                Pos2::new(rect.right() - 4.0, rect.top() + 1.0),
+            ],
+            Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 42)),
+        );
+    }
     if border != Color32::TRANSPARENT {
         p.rect_stroke(
             rect,
@@ -310,7 +320,8 @@ pub fn toggle_switch(ui: &mut Ui, pal: &AurexPalette, on: &mut bool) -> Response
     resp
 }
 
-/// Recessed search field (`#111216`) with inline vector magnifying glass and clear button.
+/// Recessed search field (`#0C0D10`) with inline vector magnifying glass and clear button.
+/// Always lays out left-to-right even when hosted inside a right-to-left toolbar row.
 pub fn search_field(
     ui: &mut Ui,
     pal: &AurexPalette,
@@ -318,46 +329,71 @@ pub fn search_field(
     placeholder: &str,
     width: f32,
 ) -> Response {
+    let inner_w = (width - 18.0).max(80.0);
     let mut changed_resp = None;
     Frame::new()
         .fill(pal.input_bg)
         .corner_radius(radius::MD)
-        .stroke(Stroke::new(1.0, pal.border))
+        .stroke(Stroke::new(1.0, pal.border_subtle))
         .inner_margin(Margin::symmetric(8, 4))
         .show(ui, |ui| {
-            ui.set_width((width - 18.0).max(80.0));
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                let (ic_rect, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
-                paint_icon(
-                    ui.painter(),
-                    ic_rect.center(),
-                    13.5,
-                    Icon::Search,
-                    pal.text_muted,
-                );
+            ui.allocate_ui_with_layout(
+                Vec2::new(inner_w, 20.0),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    let (ic_rect, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
+                    paint_icon(
+                        ui.painter(),
+                        ic_rect.center(),
+                        13.5,
+                        Icon::Search,
+                        pal.text_muted,
+                    );
 
-                let text_w =
-                    (ui.available_width() - if query.is_empty() { 4.0 } else { 20.0 }).max(48.0);
-                let resp = ui.add(
-                    egui::TextEdit::singleline(query)
-                        .frame(Frame::NONE)
-                        .hint_text(
-                            RichText::new(placeholder)
-                                .font(type_scale::secondary())
-                                .color(pal.text_muted),
-                        )
-                        .desired_width(text_w),
-                );
-                if !query.is_empty()
-                    && mini_icon_button(ui, pal, Icon::X, false, "Clear search").clicked()
-                {
-                    query.clear();
-                }
-                changed_resp = Some(resp);
-            });
+                    let text_w =
+                        (inner_w - 20.0 - if query.is_empty() { 4.0 } else { 22.0 }).max(48.0);
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(query)
+                            .frame(Frame::NONE)
+                            .hint_text(
+                                RichText::new(placeholder)
+                                    .font(type_scale::secondary())
+                                    .color(pal.text_muted),
+                            )
+                            .desired_width(text_w),
+                    );
+                    if !query.is_empty()
+                        && mini_icon_button(ui, pal, Icon::X, false, "Clear search").clicked()
+                    {
+                        query.clear();
+                    }
+                    changed_resp = Some(resp);
+                },
+            );
         });
     changed_resp.unwrap_or_else(|| ui.allocate_response(Vec2::ZERO, Sense::hover()))
+}
+
+/// Recessed UE5-style segmented toolbar pill container for grouping related tool buttons.
+pub fn toolbar_pill_group<R>(
+    ui: &mut Ui,
+    pal: &AurexPalette,
+    body: impl FnOnce(&mut Ui) -> R,
+) -> R {
+    Frame::new()
+        .fill(pal.bg)
+        .corner_radius(radius::MD)
+        .stroke(Stroke::new(1.0, pal.border_subtle))
+        .inner_margin(Margin::symmetric(3, 2))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                body(ui)
+            })
+            .inner
+        })
+        .inner
 }
 
 /// Left sidebar navigation row (Linear / JetBrains style: subtle `#293748` active fill + 2px `#648BF4` rail).
@@ -678,8 +714,8 @@ pub fn property_row<R>(
     .inner
 }
 
-/// Professional XYZ vector row with subtle 3px left color stripe inside recessed `#111216` inputs
-/// (replaces chunky colorful X/Y/Z buttons).
+/// Unreal Engine 5-style XYZ vector row: single recessed `#0C0D10` numeric pills with
+/// flush 3px left color stripes and zero double-bordered DragValue chrome.
 pub fn vec3_input(
     ui: &mut Ui,
     pal: &AurexPalette,
@@ -705,21 +741,32 @@ pub fn vec3_input(
         );
 
         let avail = (ui.available_width() - 24.0).max(126.0);
-        let field_w = ((avail - 8.0) / 3.0).floor().max(40.0);
+        let field_w = ((avail - 8.0) / 3.0).floor().max(44.0);
 
         for (idx, axis_col) in [pal.axis_x, pal.axis_y, pal.axis_z].iter().enumerate() {
             let resp = Frame::new()
                 .fill(pal.input_bg)
                 .corner_radius(radius::SM)
-                .stroke(Stroke::new(1.0, pal.border))
+                .stroke(Stroke::new(1.0, pal.border_subtle))
                 .inner_margin(Margin {
-                    left: 6,
+                    left: 7,
                     right: 4,
                     top: 2,
                     bottom: 2,
                 })
                 .show(ui, |ui| {
-                    ui.set_width((field_w - 12.0).max(28.0));
+                    ui.set_width((field_w - 13.0).max(30.0));
+                    // Suppress inner egui DragValue box so there is only ONE clean UE5 numeric well.
+                    let w_vis = &mut ui.visuals_mut().widgets;
+                    w_vis.inactive.bg_fill = Color32::TRANSPARENT;
+                    w_vis.inactive.weak_bg_fill = Color32::TRANSPARENT;
+                    w_vis.inactive.bg_stroke = Stroke::NONE;
+                    w_vis.hovered.bg_fill = Color32::TRANSPARENT;
+                    w_vis.hovered.weak_bg_fill = Color32::TRANSPARENT;
+                    w_vis.hovered.bg_stroke = Stroke::NONE;
+                    w_vis.active.bg_fill = Color32::TRANSPARENT;
+                    w_vis.active.weak_bg_fill = Color32::TRANSPARENT;
+                    w_vis.active.bg_stroke = Stroke::NONE;
                     ui.add(
                         egui::DragValue::new(&mut values[idx])
                             .speed(speed)
@@ -730,14 +777,22 @@ pub fn vec3_input(
             if resp.inner {
                 changed = true;
             }
-            // Subtle 2.5px left axis indicator bar inside the input well
+            // Crisp flush 3px left axis indicator bar inside the input well (UE5 signature).
             let r = resp.response.rect;
             let stripe = Rect::from_min_size(
-                Pos2::new(r.left() + 1.0, r.top() + 3.0),
-                Vec2::new(2.5, (r.height() - 6.0).max(4.0)),
+                Pos2::new(r.left() + 1.0, r.top() + 2.0),
+                Vec2::new(3.0, (r.height() - 4.0).max(4.0)),
             );
-            ui.painter()
-                .rect_filled(stripe, CornerRadius::same(1), *axis_col);
+            ui.painter().rect_filled(
+                stripe,
+                CornerRadius {
+                    nw: 3,
+                    sw: 3,
+                    ne: 0,
+                    se: 0,
+                },
+                *axis_col,
+            );
         }
 
         if mini_icon_button(ui, pal, Icon::RefreshCw, false, "Reset to default").clicked() {
@@ -746,6 +801,55 @@ pub fn vec3_input(
         }
     });
     changed
+}
+
+/// Clean single-border recessed numeric input pill for Inspector scalar properties.
+pub fn scalar_drag_f64(ui: &mut Ui, pal: &AurexPalette, val: &mut f64, speed: f64) -> bool {
+    Frame::new()
+        .fill(pal.input_bg)
+        .corner_radius(radius::SM)
+        .stroke(Stroke::new(1.0, pal.border_subtle))
+        .inner_margin(Margin::symmetric(6, 2))
+        .show(ui, |ui| {
+            ui.set_min_width(72.0);
+            let w_vis = &mut ui.visuals_mut().widgets;
+            w_vis.inactive.bg_fill = Color32::TRANSPARENT;
+            w_vis.inactive.weak_bg_fill = Color32::TRANSPARENT;
+            w_vis.inactive.bg_stroke = Stroke::NONE;
+            w_vis.hovered.bg_fill = Color32::TRANSPARENT;
+            w_vis.hovered.weak_bg_fill = Color32::TRANSPARENT;
+            w_vis.hovered.bg_stroke = Stroke::NONE;
+            w_vis.active.bg_fill = Color32::TRANSPARENT;
+            w_vis.active.weak_bg_fill = Color32::TRANSPARENT;
+            w_vis.active.bg_stroke = Stroke::NONE;
+            ui.add(egui::DragValue::new(val).speed(speed).fixed_decimals(2))
+                .changed()
+        })
+        .inner
+}
+
+/// Clean single-border recessed integer input pill for Inspector properties.
+pub fn scalar_drag_i64(ui: &mut Ui, pal: &AurexPalette, val: &mut i64) -> bool {
+    Frame::new()
+        .fill(pal.input_bg)
+        .corner_radius(radius::SM)
+        .stroke(Stroke::new(1.0, pal.border_subtle))
+        .inner_margin(Margin::symmetric(6, 2))
+        .show(ui, |ui| {
+            ui.set_min_width(72.0);
+            let w_vis = &mut ui.visuals_mut().widgets;
+            w_vis.inactive.bg_fill = Color32::TRANSPARENT;
+            w_vis.inactive.weak_bg_fill = Color32::TRANSPARENT;
+            w_vis.inactive.bg_stroke = Stroke::NONE;
+            w_vis.hovered.bg_fill = Color32::TRANSPARENT;
+            w_vis.hovered.weak_bg_fill = Color32::TRANSPARENT;
+            w_vis.hovered.bg_stroke = Stroke::NONE;
+            w_vis.active.bg_fill = Color32::TRANSPARENT;
+            w_vis.active.weak_bg_fill = Color32::TRANSPARENT;
+            w_vis.active.bg_stroke = Stroke::NONE;
+            ui.add(egui::DragValue::new(val)).changed()
+        })
+        .inner
 }
 
 /// Slim 4px progress / utilization bar.

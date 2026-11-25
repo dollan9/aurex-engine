@@ -10,8 +10,8 @@ use crate::icons::Icon;
 use crate::state::NodeCanvasState;
 use crate::theme::{AurexPalette, radius, space, type_scale};
 use crate::ui_kit::{
-    SemanticTone, icon_button, paint_bezier_wire, search_field, secondary_button, semantic_badge,
-    toolbar_divider,
+    SemanticTone, icon_button, lerp_color, paint_bezier_wire, search_field, secondary_button,
+    semantic_badge, toolbar_divider,
 };
 use egui::{
     Align2, Color32, CornerRadius, Frame, Margin, Pos2, Rect, RichText, ScrollArea, Sense, Stroke,
@@ -67,6 +67,8 @@ pub struct GraphNodeView {
 pub struct GraphEdgeView {
     pub from_id: String,
     pub to_id: String,
+    pub from_pin: usize,
+    pub to_pin: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -178,16 +180,16 @@ pub fn render_node_editor(
 
     let total_w = ui.available_width().max(520.0);
     let lib_w = if canvas_state.show_library && total_w > 640.0 {
-        190.0
+        172.0
     } else {
         0.0
     };
     let insp_w = if canvas_state.show_inspector && total_w > 780.0 {
-        210.0
+        186.0
     } else {
         0.0
     };
-    let canvas_w = (total_w - lib_w - insp_w - 16.0).max(260.0);
+    let canvas_w = (total_w - lib_w - insp_w - 16.0).max(280.0);
     let canvas_h = ui.available_height().clamp(300.0, 440.0);
 
     ui.horizontal_top(|ui| {
@@ -299,26 +301,67 @@ pub fn render_node_editor(
             )
         };
 
-        // Subtle scalable dot grid
-        let step = (24.0 * zoom).clamp(12.0, 48.0);
-        let ox = canvas_rect.left() + (pan.x.rem_euclid(step));
-        let oy = canvas_rect.top() + (pan.y.rem_euclid(step));
+        // Unreal Engine 5-style dual-scale Blueprint graph grid (minor + major lines)
+        let step = (20.0 * zoom).clamp(12.0, 40.0);
+        let major_step = step * 4.0;
+        let minor_col = Color32::from_rgba_unmultiplied(160, 168, 186, 12);
+        let major_col = Color32::from_rgba_unmultiplied(160, 168, 186, 26);
+
+        let ox = canvas_rect.left() + pan.x.rem_euclid(step);
+        let oy = canvas_rect.top() + pan.y.rem_euclid(step);
         let mut gx = ox;
         while gx < canvas_rect.right() {
-            let mut gy = oy;
-            while gy < canvas_rect.bottom() {
-                painter.circle_filled(
-                    Pos2::new(gx, gy),
-                    1.0,
-                    Color32::from_rgba_unmultiplied(160, 164, 174, 24),
-                );
-                gy += step;
-            }
+            painter.line_segment(
+                [
+                    Pos2::new(gx, canvas_rect.top()),
+                    Pos2::new(gx, canvas_rect.bottom()),
+                ],
+                Stroke::new(1.0, minor_col),
+            );
             gx += step;
+        }
+        let mut gy = oy;
+        while gy < canvas_rect.bottom() {
+            painter.line_segment(
+                [
+                    Pos2::new(canvas_rect.left(), gy),
+                    Pos2::new(canvas_rect.right(), gy),
+                ],
+                Stroke::new(1.0, minor_col),
+            );
+            gy += step;
+        }
+
+        let mox = canvas_rect.left() + pan.x.rem_euclid(major_step);
+        let moy = canvas_rect.top() + pan.y.rem_euclid(major_step);
+        let mut mgx = mox;
+        while mgx < canvas_rect.right() {
+            painter.line_segment(
+                [
+                    Pos2::new(mgx, canvas_rect.top()),
+                    Pos2::new(mgx, canvas_rect.bottom()),
+                ],
+                Stroke::new(1.0, major_col),
+            );
+            mgx += major_step;
+        }
+        let mut mgy = moy;
+        while mgy < canvas_rect.bottom() {
+            painter.line_segment(
+                [
+                    Pos2::new(canvas_rect.left(), mgy),
+                    Pos2::new(canvas_rect.right(), mgy),
+                ],
+                Stroke::new(1.0, major_col),
+            );
+            mgy += major_step;
         }
 
         // Comment Groups (subtle backdrop frames)
         for (title, pos, sz) in &canvas_state.comment_groups {
+            if title == "Main Execution Flow" && id_salt != "bp_graph_canvas" {
+                continue;
+            }
             let g_rect = Rect::from_min_size(
                 to_screen(pos[0], pos[1]),
                 Vec2::new(sz[0] * zoom, sz[1] * zoom),
@@ -348,7 +391,7 @@ pub fn render_node_editor(
             );
         }
 
-        let node_w = 176.0 * zoom;
+        let node_w = 136.0 * zoom;
         let header_h = 26.0 * zoom;
 
         // Precompute node rects for wire routing
@@ -365,12 +408,20 @@ pub fn render_node_editor(
 
         // Paint cubic Bezier wires
         for edge in edges {
-            if let (Some((_, r_from)), Some((_, r_to))) = (
+            if let (Some((n_from, r_from)), Some((n_to, r_to))) = (
                 node_rects.iter().find(|(n, _)| n.id == edge.from_id),
                 node_rects.iter().find(|(n, _)| n.id == edge.to_id),
             ) {
-                let p_from = Pos2::new(r_from.right(), r_from.top() + header_h + 14.0 * zoom);
-                let p_to = Pos2::new(r_to.left(), r_to.top() + header_h + 14.0 * zoom);
+                let from_idx = edge.from_pin.min(n_from.outputs.len().saturating_sub(1));
+                let to_idx = edge.to_pin.min(n_to.inputs.len().saturating_sub(1));
+                let p_from = Pos2::new(
+                    r_from.right() - 4.0 * zoom,
+                    r_from.top() + header_h + (14.0 + from_idx as f32 * 20.0) * zoom,
+                );
+                let p_to = Pos2::new(
+                    r_to.left() + 4.0 * zoom,
+                    r_to.top() + header_h + (14.0 + to_idx as f32 * 20.0) * zoom,
+                );
                 let sel = canvas_state.selected_node_id.as_deref() == Some(&edge.from_id)
                     || canvas_state.selected_node_id.as_deref() == Some(&edge.to_id);
                 paint_bezier_wire(
@@ -402,17 +453,19 @@ pub fn render_node_editor(
                 ));
             }
 
-            // Subtle drop shadow
+            // Layered drop shadow
             painter.rect_filled(
-                rect.translate(Vec2::new(0.0, 3.0)),
+                rect.translate(Vec2::new(0.0, 4.0)),
                 radius::MD,
-                Color32::from_rgba_unmultiplied(0, 0, 0, 70),
+                Color32::from_rgba_unmultiplied(0, 0, 0, 95),
             );
 
             // Body
             painter.rect_filled(*rect, radius::MD, pal.panel);
 
-            // Header fill
+            // UE5-style subtly tinted glossy-matte node header
+            let strip_col = node.category.strip_color(pal);
+            let hdr_fill = lerp_color(pal.surface_elevated, strip_col, 0.16);
             let hdr_rect = Rect::from_min_size(rect.min, Vec2::new(rect.width(), header_h));
             painter.rect_filled(
                 hdr_rect,
@@ -422,15 +475,15 @@ pub fn render_node_editor(
                     sw: 0,
                     se: 0,
                 },
-                pal.surface_elevated,
+                hdr_fill,
             );
 
-            // Subtle 2px category indicator strip at top of node (NOT chunky colorful blocks)
+            // Crisp 2.5px category indicator strip at top of node
             let strip = Rect::from_min_size(
                 Pos2::new(rect.left() + 1.0, rect.top() + 1.0),
                 Vec2::new(rect.width() - 2.0, 2.5),
             );
-            painter.rect_filled(strip, CornerRadius::same(1), node.category.strip_color(pal));
+            painter.rect_filled(strip, CornerRadius::same(1), strip_col);
 
             // Header divider
             painter.line_segment(
@@ -468,14 +521,30 @@ pub fn render_node_editor(
                 pal.text_primary,
             );
 
-            // Input sockets
+            // Input sockets (UE5 directional Exec arrow for execution pins)
             for (idx, pin) in node.inputs.iter().enumerate() {
                 let py = hdr_rect.bottom() + (14.0 + idx as f32 * 20.0) * zoom;
-                let socket = Pos2::new(rect.left(), py);
-                painter.circle_filled(socket, 4.0 * zoom, pal.panel);
-                painter.circle_stroke(socket, 4.0 * zoom, Stroke::new(1.4, pal.accent));
+                let socket = Pos2::new(rect.left() + 9.0 * zoom, py);
+                if pin.eq_ignore_ascii_case("exec") {
+                    let s = 4.5 * zoom;
+                    let tri = vec![
+                        Pos2::new(socket.x - s * 0.7, socket.y - s),
+                        Pos2::new(socket.x + s * 0.2, socket.y - s),
+                        Pos2::new(socket.x + s, socket.y),
+                        Pos2::new(socket.x + s * 0.2, socket.y + s),
+                        Pos2::new(socket.x - s * 0.7, socket.y + s),
+                    ];
+                    painter.add(egui::Shape::convex_polygon(
+                        tri,
+                        pal.text_primary,
+                        Stroke::new(1.0, pal.text_primary),
+                    ));
+                } else {
+                    painter.circle_filled(socket, 4.0 * zoom, pal.panel);
+                    painter.circle_stroke(socket, 4.0 * zoom, Stroke::new(1.4, pal.accent));
+                }
                 painter.text(
-                    Pos2::new(rect.left() + 10.0 * zoom, py),
+                    Pos2::new(rect.left() + 19.0 * zoom, py),
                     Align2::LEFT_CENTER,
                     pin,
                     egui::FontId::new(
@@ -486,18 +555,30 @@ pub fn render_node_editor(
                 );
             }
 
-            // Output sockets
+            // Output sockets (UE5 directional Exec arrow for execution pins)
             for (idx, pin) in node.outputs.iter().enumerate() {
                 let py = hdr_rect.bottom() + (14.0 + idx as f32 * 20.0) * zoom;
-                let socket = Pos2::new(rect.right(), py);
-                painter.circle_filled(socket, 4.0 * zoom, pal.panel);
-                painter.circle_stroke(
-                    socket,
-                    4.0 * zoom,
-                    Stroke::new(1.4, node.category.strip_color(pal)),
-                );
+                let socket = Pos2::new(rect.right() - 9.0 * zoom, py);
+                if pin.eq_ignore_ascii_case("then") || pin.eq_ignore_ascii_case("exec") {
+                    let s = 4.5 * zoom;
+                    let tri = vec![
+                        Pos2::new(socket.x - s * 0.7, socket.y - s),
+                        Pos2::new(socket.x + s * 0.2, socket.y - s),
+                        Pos2::new(socket.x + s, socket.y),
+                        Pos2::new(socket.x + s * 0.2, socket.y + s),
+                        Pos2::new(socket.x - s * 0.7, socket.y + s),
+                    ];
+                    painter.add(egui::Shape::convex_polygon(
+                        tri,
+                        pal.text_primary,
+                        Stroke::new(1.0, pal.text_primary),
+                    ));
+                } else {
+                    painter.circle_filled(socket, 4.0 * zoom, pal.panel);
+                    painter.circle_stroke(socket, 4.0 * zoom, Stroke::new(1.4, strip_col));
+                }
                 painter.text(
-                    Pos2::new(rect.right() - 10.0 * zoom, py),
+                    Pos2::new(rect.right() - 19.0 * zoom, py),
                     Align2::RIGHT_CENTER,
                     pin,
                     egui::FontId::new(

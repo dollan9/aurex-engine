@@ -135,6 +135,24 @@ impl AurexEditorApp {
                 variants: prim_variants.clone(),
             },
         );
+        let _ = self.session.context.ecs_world.set_property(
+            ground_id,
+            "aurex.mesh_renderer",
+            "albedo",
+            PropertyValue::ColorRgba([0.13, 0.145, 0.175, 1.0]),
+        );
+        let _ = self.session.context.ecs_world.set_property(
+            ground_id,
+            "aurex.mesh_renderer",
+            "roughness",
+            PropertyValue::Float(0.82),
+        );
+        let _ = self.session.context.ecs_world.set_property(
+            ground_id,
+            "aurex.mesh_renderer",
+            "metallic",
+            PropertyValue::Float(0.05),
+        );
 
         let hero_id = self
             .session
@@ -154,6 +172,24 @@ impl AurexEditorApp {
                 selected: "cube".into(),
                 variants: prim_variants.clone(),
             },
+        );
+        let _ = self.session.context.ecs_world.set_property(
+            hero_id,
+            "aurex.mesh_renderer",
+            "albedo",
+            PropertyValue::ColorRgba([0.56, 0.60, 0.68, 1.0]),
+        );
+        let _ = self.session.context.ecs_world.set_property(
+            hero_id,
+            "aurex.mesh_renderer",
+            "roughness",
+            PropertyValue::Float(0.32),
+        );
+        let _ = self.session.context.ecs_world.set_property(
+            hero_id,
+            "aurex.mesh_renderer",
+            "metallic",
+            PropertyValue::Float(0.35),
         );
 
         let orb_id = self
@@ -175,6 +211,24 @@ impl AurexEditorApp {
                 variants: prim_variants,
             },
         );
+        let _ = self.session.context.ecs_world.set_property(
+            orb_id,
+            "aurex.mesh_renderer",
+            "albedo",
+            PropertyValue::ColorRgba([0.39, 0.55, 0.96, 1.0]),
+        );
+        let _ = self.session.context.ecs_world.set_property(
+            orb_id,
+            "aurex.mesh_renderer",
+            "roughness",
+            PropertyValue::Float(0.20),
+        );
+        let _ = self.session.context.ecs_world.set_property(
+            orb_id,
+            "aurex.mesh_renderer",
+            "metallic",
+            PropertyValue::Float(0.60),
+        );
         self.state.outliner_selected = Some(hero_id);
         self.session.context.selected_entities = vec![hero_id];
         self.session.context.sync_world_doc_from_ecs();
@@ -185,7 +239,7 @@ impl AurexEditorApp {
             id: "begin_play".into(),
             title: "Event BeginPlay".into(),
             kind: BlueprintNodeKind::EventBeginPlay,
-            position: [48.0, 96.0],
+            position: [12.0, 78.0],
             pins: vec![BlueprintPin {
                 name: "exec_out".into(),
                 direction: PinDirection::Output,
@@ -198,7 +252,7 @@ impl AurexEditorApp {
             id: "branch_check".into(),
             title: "Branch (Is Active)".into(),
             kind: BlueprintNodeKind::Branch,
-            position: [264.0, 96.0],
+            position: [162.0, 78.0],
             pins: vec![
                 BlueprintPin {
                     name: "exec_in".into(),
@@ -219,7 +273,7 @@ impl AurexEditorApp {
             id: "set_tf".into(),
             title: "Set Transform".into(),
             kind: BlueprintNodeKind::SetTransform,
-            position: [480.0, 96.0],
+            position: [312.0, 78.0],
             pins: vec![
                 BlueprintPin {
                     name: "exec_in".into(),
@@ -374,6 +428,9 @@ impl AurexEditorApp {
                     };
                     DockArea::new(&mut self.dock_state)
                         .style(pal.dock_style(style_arc.as_ref()))
+                        .show_leaf_collapse_buttons(false)
+                        .show_leaf_close_all_buttons(false)
+                        .show_close_buttons(false)
                         .show_inside(ui, &mut viewer);
                 }
             });
@@ -454,43 +511,33 @@ fn render_viewport_panel(
         );
     }
 
-    ui.painter().rect_stroke(
-        rect,
-        radius::SM,
-        Stroke::new(1.0, pal.border),
-        egui::StrokeKind::Inside,
-    );
-
-    // Discreet solid-dark Viewport Toolbar + Orientation Gizmo (no glassmorphism)
+    // Sleek UE5 matte-dark Viewport Toolbar + Camera Telemetry + Orientation Gizmo
     if state.viewport_show_hud && rect.width() > 240.0 && rect.height() > 140.0 {
+        let hud_bg = Color32::from_rgba_unmultiplied(14, 15, 19, 232);
+        let hud_stroke = Stroke::new(1.0, Color32::from_rgba_unmultiplied(54, 58, 70, 180));
         let top_left = Rect::from_min_size(
-            Pos2::new(rect.left() + 8.0, rect.top() + 8.0),
-            Vec2::new((rect.width() - 160.0).max(200.0), 34.0),
+            Pos2::new(rect.left() + 10.0, rect.top() + 10.0),
+            Vec2::new((rect.width() - 180.0).max(200.0), 34.0),
         );
         let mut child_tl = ui.new_child(egui::UiBuilder::new().max_rect(top_left));
         Frame::new()
-            .fill(pal.sidebar)
+            .fill(hud_bg)
             .corner_radius(radius::MD)
-            .stroke(Stroke::new(1.0, pal.border))
+            .stroke(hud_stroke)
             .inner_margin(Margin::symmetric(6, 3))
             .show(&mut child_tl, |ui| {
                 panels::render_viewport_header(ui, state);
             });
 
         let cam = state.viewport_camera.position;
-        let cam_txt = format!("{:.1}, {:.1}, {:.1}", cam[0], cam[1], cam[2]);
+        let cam_txt = format!("XYZ  {:.1}, {:.1}, {:.1}", cam[0], cam[1], cam[2]);
         let badge_rect = Rect::from_min_size(
-            Pos2::new(rect.right() - 134.0, rect.top() + 10.0),
-            Vec2::new(124.0, 24.0),
+            Pos2::new(rect.right() - 156.0, rect.top() + 12.0),
+            Vec2::new(146.0, 26.0),
         );
+        ui.painter().rect_filled(badge_rect, radius::MD, hud_bg);
         ui.painter()
-            .rect_filled(badge_rect, radius::SM, pal.sidebar);
-        ui.painter().rect_stroke(
-            badge_rect,
-            radius::SM,
-            Stroke::new(1.0, pal.border),
-            egui::StrokeKind::Inside,
-        );
+            .rect_stroke(badge_rect, radius::MD, hud_stroke, egui::StrokeKind::Inside);
         ui.painter().text(
             badge_rect.center(),
             Align2::CENTER_CENTER,
@@ -499,11 +546,11 @@ fn render_viewport_panel(
             pal.text_secondary,
         );
 
-        let compass_center = Pos2::new(rect.right() - 34.0, rect.bottom() - 34.0);
+        let compass_center = Pos2::new(rect.right() - 36.0, rect.bottom() - 36.0);
         paint_orientation_gizmo(
             ui.painter(),
             compass_center,
-            22.0,
+            23.0,
             state.viewport_camera.yaw_deg.to_radians(),
             state.viewport_camera.pitch_deg.to_radians(),
             &pal,

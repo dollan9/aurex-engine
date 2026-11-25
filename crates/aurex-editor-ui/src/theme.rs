@@ -161,19 +161,19 @@ impl AurexPalette {
     #[must_use]
     pub const fn industrial_dark() -> Self {
         Self {
-            bg: Color32::from_rgb(0x10, 0x11, 0x14),
+            bg: Color32::from_rgb(0x0E, 0x0F, 0x12),
             sidebar: Color32::from_rgb(0x14, 0x15, 0x19),
             panel: Color32::from_rgb(0x19, 0x1B, 0x20),
-            surface_elevated: Color32::from_rgb(0x20, 0x22, 0x28),
-            input_bg: Color32::from_rgb(0x11, 0x12, 0x16),
-            hover_bg: Color32::from_rgb(0x29, 0x2C, 0x33),
-            selected_bg: Color32::from_rgb(0x29, 0x37, 0x48),
-            border: Color32::from_rgb(0x2B, 0x2E, 0x35),
-            border_subtle: Color32::from_rgb(0x21, 0x23, 0x2A),
+            surface_elevated: Color32::from_rgb(0x21, 0x24, 0x2B),
+            input_bg: Color32::from_rgb(0x0C, 0x0D, 0x10),
+            hover_bg: Color32::from_rgb(0x28, 0x2C, 0x35),
+            selected_bg: Color32::from_rgb(0x24, 0x33, 0x4A),
+            border: Color32::from_rgb(0x28, 0x2C, 0x35),
+            border_subtle: Color32::from_rgb(0x1E, 0x20, 0x27),
 
-            text_primary: Color32::from_rgb(0xE8, 0xEA, 0xED),
-            text_secondary: Color32::from_rgb(0xA0, 0xA4, 0xAE),
-            text_muted: Color32::from_rgb(0x71, 0x76, 0x80),
+            text_primary: Color32::from_rgb(0xEC, 0xEE, 0xF2),
+            text_secondary: Color32::from_rgb(0x9E, 0xA4, 0xB0),
+            text_muted: Color32::from_rgb(0x6C, 0x72, 0x7E),
 
             accent: Color32::from_rgb(0x64, 0x8B, 0xF4),
             accent_hover: Color32::from_rgb(0x78, 0x9C, 0xF7),
@@ -185,9 +185,9 @@ impl AurexPalette {
             warning: Color32::from_rgb(0xD3, 0xA6, 0x5A),
             error: Color32::from_rgb(0xD9, 0x6B, 0x73),
 
-            axis_x: Color32::from_rgb(0xC9, 0x5B, 0x63),
-            axis_y: Color32::from_rgb(0x59, 0xA8, 0x78),
-            axis_z: Color32::from_rgb(0x5B, 0x8C, 0xE6),
+            axis_x: Color32::from_rgb(0xD1, 0x56, 0x5E),
+            axis_y: Color32::from_rgb(0x56, 0xB0, 0x7A),
+            axis_z: Color32::from_rgb(0x58, 0x8B, 0xEC),
         }
     }
 
@@ -335,18 +335,18 @@ impl AurexPalette {
         visuals.warn_fg_color = self.warning;
         visuals.error_fg_color = self.error;
 
-        // Crisp 5px workstation radii (never overly rounded SaaS bubbles).
-        let cr = CornerRadius::same(5);
+        // Crisp 4px UE5 Slate radii (never overly rounded SaaS bubbles).
+        let cr = CornerRadius::same(4);
 
         visuals.widgets.noninteractive.bg_fill = self.panel;
         visuals.widgets.noninteractive.weak_bg_fill = self.sidebar;
-        visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, self.border);
+        visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, self.border_subtle);
         visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, self.text_primary);
         visuals.widgets.noninteractive.corner_radius = cr;
 
         visuals.widgets.inactive.bg_fill = self.surface_elevated;
         visuals.widgets.inactive.weak_bg_fill = self.surface_elevated;
-        visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, self.border);
+        visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, self.border_subtle);
         visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, self.text_primary);
         visuals.widgets.inactive.corner_radius = cr;
 
@@ -376,13 +376,13 @@ impl AurexPalette {
             offset: [0, 8],
             blur: 24,
             spread: 0,
-            color: Color32::from_rgba_unmultiplied(0, 0, 0, 115),
+            color: Color32::from_rgba_unmultiplied(0, 0, 0, 128),
         };
         visuals.popup_shadow = Shadow {
             offset: [0, 6],
             blur: 18,
             spread: 0,
-            color: Color32::from_rgba_unmultiplied(0, 0, 0, 95),
+            color: Color32::from_rgba_unmultiplied(0, 0, 0, 110),
         };
         visuals.menu_corner_radius = radius::MD;
 
@@ -408,43 +408,66 @@ impl AurexPalette {
     pub fn dock_style(&self, base: &egui::Style) -> egui_dock::Style {
         let mut dock = egui_dock::Style::from_egui(base);
         dock.dock_area_padding = Some(Margin::same(4));
-        dock.main_surface_border_stroke = Stroke::new(1.0, self.border);
+        dock.main_surface_border_stroke = Stroke::NONE;
         dock.main_surface_border_rounding = radius::MD;
 
-        dock.separator.width = 4.0;
+        // Deep obsidian recessed gutters between docked panels (UE5 Slate feel).
+        dock.separator.width = 5.0;
         dock.separator.color_idle = self.bg;
         dock.separator.color_hovered = self.accent;
         dock.separator.color_dragged = self.accent;
 
-        dock.tab_bar.bg_fill = self.sidebar;
+        // Sleek dark tab well with flush top-rounded active tabs.
+        let tab_cr = CornerRadius {
+            nw: 5,
+            ne: 5,
+            sw: 0,
+            se: 0,
+        };
+        dock.tab_bar.bg_fill = self.bg;
         dock.tab_bar.height = 30.0;
-        dock.tab_bar.hline_color = self.border;
+        dock.tab_bar.inner_margin = Margin {
+            left: 4,
+            right: 4,
+            top: 3,
+            bottom: 0,
+        };
+        dock.tab_bar.hline_color = self.border_subtle;
         dock.tab_bar.corner_radius = CornerRadius::ZERO;
 
         dock.tab.tab_body.bg_fill = self.panel;
-        dock.tab.tab_body.stroke = Stroke::new(1.0, self.border);
+        dock.tab.tab_body.stroke = Stroke::new(1.0, self.border_subtle);
         dock.tab.tab_body.inner_margin = Margin::same(8);
-        dock.tab.tab_body.corner_radius = CornerRadius::ZERO;
+        dock.tab.tab_body.corner_radius = CornerRadius {
+            nw: 0,
+            ne: 4,
+            sw: 4,
+            se: 4,
+        };
 
         dock.tab.active.bg_fill = self.panel;
         dock.tab.active.text_color = self.text_primary;
-        dock.tab.active.outline_color = self.border;
+        dock.tab.active.outline_color = self.border_subtle;
+        dock.tab.active.corner_radius = tab_cr;
 
         dock.tab.focused.bg_fill = self.panel;
         dock.tab.focused.text_color = self.text_primary;
-        dock.tab.focused.outline_color = self.accent;
+        dock.tab.focused.outline_color = self.border;
+        dock.tab.focused.corner_radius = tab_cr;
 
-        dock.tab.inactive.bg_fill = self.sidebar;
+        dock.tab.inactive.bg_fill = Color32::TRANSPARENT;
         dock.tab.inactive.text_color = self.text_muted;
         dock.tab.inactive.outline_color = Color32::TRANSPARENT;
+        dock.tab.inactive.corner_radius = tab_cr;
 
-        dock.tab.hovered.bg_fill = self.hover_bg;
+        dock.tab.hovered.bg_fill = self.sidebar;
         dock.tab.hovered.text_color = self.text_primary;
         dock.tab.hovered.outline_color = Color32::TRANSPARENT;
+        dock.tab.hovered.corner_radius = tab_cr;
 
         dock.tab.active_with_kb_focus = dock.tab.focused.clone();
-        dock.tab.hline_below_active_tab_name = true;
-        dock.tab.spacing = 2.0;
+        dock.tab.hline_below_active_tab_name = false;
+        dock.tab.spacing = 3.0;
         dock
     }
 }
