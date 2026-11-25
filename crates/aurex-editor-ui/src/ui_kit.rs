@@ -6,11 +6,216 @@
 //! and cohesive 1.5px vector icons.
 
 use crate::icons::{Icon, paint_icon};
-use crate::theme::{AurexPalette, radius, space, type_scale};
+use crate::theme::{AurexPalette, alpha_over, radius, space, type_scale};
 use egui::{
-    Align, Align2, Color32, CornerRadius, Frame, Id, Layout, Margin, Pos2, Rect, Response,
-    RichText, Sense, Stroke, Ui, Vec2,
+    Align, Align2, Color32, CornerRadius, CursorIcon, Frame, Id, Layout, Margin, Pos2, Rect,
+    Response, RichText, Role, Sense, Stroke, Ui, Vec2, WidgetInfo,
 };
+
+/// The 6 canonical interactive states enforced across all `ui_kit` controls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ControlState {
+    Default,
+    Hover,
+    FocusVisible,
+    Active,
+    Disabled,
+    Loading,
+}
+
+/// Optional state overrides for interactive `ui_kit` controls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ControlOptions {
+    pub disabled: bool,
+    pub loading: bool,
+    /// Forces the keyboard `focus-visible` ring styling alongside `Response::has_focus()`.
+    pub force_focus_visible: bool,
+}
+
+impl ControlOptions {
+    /// Interactive default state.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            disabled: false,
+            loading: false,
+            force_focus_visible: false,
+        }
+    }
+
+    /// Non-interactive disabled state.
+    #[must_use]
+    pub const fn disabled() -> Self {
+        Self {
+            disabled: true,
+            loading: false,
+            force_focus_visible: false,
+        }
+    }
+
+    /// Non-interactive loading state with studio spinner indicator.
+    #[must_use]
+    pub const fn loading() -> Self {
+        Self {
+            disabled: false,
+            loading: true,
+            force_focus_visible: false,
+        }
+    }
+
+    /// Interactive state with explicit enabled flag.
+    #[must_use]
+    pub const fn enabled(enabled: bool) -> Self {
+        Self {
+            disabled: !enabled,
+            loading: false,
+            force_focus_visible: false,
+        }
+    }
+
+    /// Sets the `loading` flag.
+    #[must_use]
+    pub const fn with_loading(mut self, loading: bool) -> Self {
+        self.loading = loading;
+        self
+    }
+
+    /// Sets the `force_focus_visible` flag.
+    #[must_use]
+    pub const fn with_focus_visible(mut self, focus_visible: bool) -> Self {
+        self.force_focus_visible = focus_visible;
+        self
+    }
+
+    /// Returns `true` when the control can accept pointer/keyboard interaction.
+    #[must_use]
+    pub fn is_interactive(self, ui: &Ui) -> bool {
+        ui.is_enabled() && !self.disabled && !self.loading
+    }
+}
+
+fn is_control_active(ui: &Ui, resp: &Response, allow_keyboard_press: bool) -> bool {
+    if !resp.enabled() {
+        return false;
+    }
+    resp.is_pointer_button_down_on()
+        || resp.dragged()
+        || (allow_keyboard_press
+            && resp.has_focus()
+            && ui.input(|i| i.key_down(egui::Key::Space) || i.key_down(egui::Key::Enter)))
+}
+
+/// Resolves the canonical 6-state status for clickable/drag controls.
+#[must_use]
+pub fn resolve_control_state(ui: &Ui, resp: &Response, opts: ControlOptions) -> ControlState {
+    resolve_control_state_inner(ui, resp, opts, true)
+}
+
+fn resolve_control_state_inner(
+    ui: &Ui,
+    resp: &Response,
+    opts: ControlOptions,
+    allow_keyboard_press: bool,
+) -> ControlState {
+    if opts.loading {
+        ControlState::Loading
+    } else if opts.disabled || !ui.is_enabled() || !resp.enabled() {
+        ControlState::Disabled
+    } else if is_control_active(ui, resp, allow_keyboard_press) {
+        ControlState::Active
+    } else if resp.has_focus() || opts.force_focus_visible {
+        ControlState::FocusVisible
+    } else if resp.hovered() {
+        ControlState::Hover
+    } else {
+        ControlState::Default
+    }
+}
+
+fn should_paint_focus_ring(
+    ui: &Ui,
+    resp: &Response,
+    opts: ControlOptions,
+    state: ControlState,
+) -> bool {
+    !matches!(state, ControlState::Disabled | ControlState::Loading)
+        && ui.is_enabled()
+        && (resp.has_focus() || opts.force_focus_visible)
+}
+
+fn apply_control_cursor(
+    ui: &Ui,
+    resp: &Response,
+    state: ControlState,
+    interactive_cursor: CursorIcon,
+) {
+    if resp.contains_pointer() {
+        match state {
+            ControlState::Disabled | ControlState::Loading => {
+                ui.ctx().set_cursor_icon(CursorIcon::NotAllowed);
+            }
+            _ => {
+                ui.ctx().set_cursor_icon(interactive_cursor);
+            }
+        }
+    }
+}
+
+/// Draws an accessible WCAG 2.2 keyboard focus-visible ring (`2px` `focus_ring` + `1px` halo offset).
+pub fn paint_focus_ring(
+    painter: &egui::Painter,
+    rect: Rect,
+    corner_radius: CornerRadius,
+    pal: &AurexPalette,
+) {
+    let halo_cr = CornerRadius {
+        nw: corner_radius.nw.saturating_add(1),
+        ne: corner_radius.ne.saturating_add(1),
+        se: corner_radius.se.saturating_add(1),
+        sw: corner_radius.sw.saturating_add(1),
+    };
+    let ring_cr = CornerRadius {
+        nw: corner_radius.nw.saturating_add(2),
+        ne: corner_radius.ne.saturating_add(2),
+        se: corner_radius.se.saturating_add(2),
+        sw: corner_radius.sw.saturating_add(2),
+    };
+    painter.rect_stroke(
+        rect,
+        halo_cr,
+        Stroke::new(1.0, pal.bg),
+        egui::StrokeKind::Outside,
+    );
+    painter.rect_stroke(
+        rect.expand(1.0),
+        ring_cr,
+        Stroke::new(2.0, pal.focus_ring),
+        egui::StrokeKind::Outside,
+    );
+}
+
+/// Draws a crisp 1.5px vector arc spinner centered at `center`.
+/// Schedules periodic repaints only while rendered so idle frames stay at 0% CPU.
+pub fn paint_loading_spinner(painter: &egui::Painter, center: Pos2, size: f32, color: Color32) {
+    let r = (size * 0.5).max(3.0);
+    let track = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 64);
+    painter.circle_stroke(center, r, Stroke::new(1.5, track));
+
+    let time = painter.ctx().input(|i| i.time);
+    let base_angle = (time * 5.2) as f32;
+    let sweep = 1.65 * std::f32::consts::PI * 0.65;
+    let segments = 12;
+    let mut pts = Vec::with_capacity(segments + 1);
+    for i in 0..=segments {
+        let t = i as f32 / segments as f32;
+        let a = base_angle + sweep * t;
+        pts.push(Pos2::new(center.x + a.cos() * r, center.y + a.sin() * r));
+    }
+    painter.add(egui::Shape::line(pts, Stroke::new(1.5, color)));
+    painter
+        .ctx()
+        .request_repaint_after(std::time::Duration::from_millis(33));
+}
 
 /// Semantic tone for status indicators and subtle badges (never decorative).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -27,7 +232,13 @@ impl SemanticTone {
     pub fn fg(self, pal: &AurexPalette) -> Color32 {
         match self {
             Self::Neutral => pal.text_secondary,
-            Self::Accent => pal.accent,
+            Self::Accent => {
+                if pal.is_light() {
+                    pal.primary_fill
+                } else {
+                    pal.accent
+                }
+            }
             Self::Success => pal.success,
             Self::Warning => pal.warning,
             Self::Error => pal.error,
@@ -425,7 +636,18 @@ pub fn primary_button(
     icon: Option<Icon>,
     label: &str,
 ) -> Response {
-    styled_action_button(ui, pal, icon, label, ButtonVariant::Primary)
+    primary_button_with_state(ui, pal, icon, label, ControlOptions::default())
+}
+
+/// Primary action button with explicit 6-state control options (`disabled`, `loading`, `focus-visible`).
+pub fn primary_button_with_state(
+    ui: &mut Ui,
+    pal: &AurexPalette,
+    icon: Option<Icon>,
+    label: &str,
+    opts: ControlOptions,
+) -> Response {
+    styled_action_button(ui, pal, icon, label, ButtonVariant::Primary, opts)
 }
 
 /// Secondary neutral button (`#202228` elevated fill, `#2B2E35` border).
@@ -435,17 +657,50 @@ pub fn secondary_button(
     icon: Option<Icon>,
     label: &str,
 ) -> Response {
-    styled_action_button(ui, pal, icon, label, ButtonVariant::Secondary)
+    secondary_button_with_state(ui, pal, icon, label, ControlOptions::default())
+}
+
+/// Secondary button with explicit 6-state control options (`disabled`, `loading`, `focus-visible`).
+pub fn secondary_button_with_state(
+    ui: &mut Ui,
+    pal: &AurexPalette,
+    icon: Option<Icon>,
+    label: &str,
+    opts: ControlOptions,
+) -> Response {
+    styled_action_button(ui, pal, icon, label, ButtonVariant::Secondary, opts)
 }
 
 /// Low-emphasis ghost button (transparent idle, `#292C33` hover).
 pub fn ghost_button(ui: &mut Ui, pal: &AurexPalette, icon: Option<Icon>, label: &str) -> Response {
-    styled_action_button(ui, pal, icon, label, ButtonVariant::Ghost)
+    ghost_button_with_state(ui, pal, icon, label, ControlOptions::default())
+}
+
+/// Ghost button with explicit 6-state control options (`disabled`, `loading`, `focus-visible`).
+pub fn ghost_button_with_state(
+    ui: &mut Ui,
+    pal: &AurexPalette,
+    icon: Option<Icon>,
+    label: &str,
+    opts: ControlOptions,
+) -> Response {
+    styled_action_button(ui, pal, icon, label, ButtonVariant::Ghost, opts)
 }
 
 /// Destructive semantic button (only for Delete / Reset confirmation actions).
 pub fn danger_button(ui: &mut Ui, pal: &AurexPalette, icon: Option<Icon>, label: &str) -> Response {
-    styled_action_button(ui, pal, icon, label, ButtonVariant::Danger)
+    danger_button_with_state(ui, pal, icon, label, ControlOptions::default())
+}
+
+/// Destructive button with explicit 6-state control options (`disabled`, `loading`, `focus-visible`).
+pub fn danger_button_with_state(
+    ui: &mut Ui,
+    pal: &AurexPalette,
+    icon: Option<Icon>,
+    label: &str,
+    opts: ControlOptions,
+) -> Response {
+    styled_action_button(ui, pal, icon, label, ButtonVariant::Danger, opts)
 }
 
 #[derive(Clone, Copy)]
@@ -456,140 +711,255 @@ enum ButtonVariant {
     Danger,
 }
 
+fn button_colors(
+    pal: &AurexPalette,
+    variant: ButtonVariant,
+    state: ControlState,
+) -> (Color32, Color32, Color32) {
+    match variant {
+        ButtonVariant::Primary => match state {
+            ControlState::Disabled => (pal.disabled_bg, pal.disabled_border, pal.disabled_fg),
+            ControlState::Loading => {
+                let bg = if pal.is_light() {
+                    lerp_color(pal.primary_fill, pal.text_secondary, 0.32)
+                } else {
+                    lerp_color(pal.primary_fill, pal.panel, 0.24)
+                };
+                (bg, pal.border, pal.on_accent)
+            }
+            ControlState::Active => (pal.accent_pressed, pal.accent, pal.on_accent),
+            ControlState::Hover => (pal.accent_hover, pal.focus_ring, pal.on_accent),
+            ControlState::FocusVisible => (pal.primary_fill, pal.focus_ring, pal.on_accent),
+            ControlState::Default => (pal.primary_fill, pal.accent, pal.on_accent),
+        },
+        ButtonVariant::Secondary => match state {
+            ControlState::Disabled => (pal.disabled_bg, pal.disabled_border, pal.disabled_fg),
+            ControlState::Loading => (pal.surface_elevated, pal.border, pal.text_secondary),
+            ControlState::Active => (pal.selected_bg, pal.accent, pal.text_primary),
+            ControlState::Hover => (
+                pal.hover_bg,
+                lerp_color(pal.border, pal.accent, 0.35),
+                pal.text_primary,
+            ),
+            ControlState::FocusVisible => (pal.surface_elevated, pal.accent, pal.text_primary),
+            ControlState::Default => (pal.surface_elevated, pal.border, pal.text_primary),
+        },
+        ButtonVariant::Ghost => match state {
+            ControlState::Disabled => (Color32::TRANSPARENT, Color32::TRANSPARENT, pal.disabled_fg),
+            ControlState::Loading => (pal.hover_bg, pal.border_subtle, pal.text_secondary),
+            ControlState::Active => (pal.selected_bg, pal.accent, pal.text_primary),
+            ControlState::Hover => (pal.hover_bg, pal.border_subtle, pal.text_primary),
+            ControlState::FocusVisible => (Color32::TRANSPARENT, pal.accent, pal.text_primary),
+            ControlState::Default => (
+                Color32::TRANSPARENT,
+                Color32::TRANSPARENT,
+                pal.text_secondary,
+            ),
+        },
+        ButtonVariant::Danger => match state {
+            ControlState::Disabled => (pal.disabled_bg, pal.disabled_border, pal.disabled_fg),
+            ControlState::Loading => (
+                alpha_over(
+                    Color32::from_rgba_unmultiplied(
+                        pal.error.r(),
+                        pal.error.g(),
+                        pal.error.b(),
+                        20,
+                    ),
+                    pal.panel,
+                ),
+                Color32::from_rgba_unmultiplied(pal.error.r(), pal.error.g(), pal.error.b(), 80),
+                pal.error,
+            ),
+            ControlState::Active => {
+                let solid = if pal.is_light() {
+                    pal.error
+                } else {
+                    lerp_color(pal.error, Color32::from_rgb(24, 8, 12), 0.32)
+                };
+                (solid, pal.error, pal.on_accent)
+            }
+            ControlState::Hover => (
+                alpha_over(
+                    Color32::from_rgba_unmultiplied(
+                        pal.error.r(),
+                        pal.error.g(),
+                        pal.error.b(),
+                        34,
+                    ),
+                    pal.panel,
+                ),
+                Color32::from_rgba_unmultiplied(pal.error.r(), pal.error.g(), pal.error.b(), 150),
+                pal.error,
+            ),
+            ControlState::FocusVisible => (
+                alpha_over(
+                    Color32::from_rgba_unmultiplied(
+                        pal.error.r(),
+                        pal.error.g(),
+                        pal.error.b(),
+                        24,
+                    ),
+                    pal.panel,
+                ),
+                pal.error,
+                pal.error,
+            ),
+            ControlState::Default => (
+                alpha_over(
+                    Color32::from_rgba_unmultiplied(
+                        pal.error.r(),
+                        pal.error.g(),
+                        pal.error.b(),
+                        24,
+                    ),
+                    pal.panel,
+                ),
+                Color32::from_rgba_unmultiplied(pal.error.r(), pal.error.g(), pal.error.b(), 100),
+                pal.error,
+            ),
+        },
+    }
+}
+
 fn styled_action_button(
     ui: &mut Ui,
     pal: &AurexPalette,
     icon: Option<Icon>,
     label: &str,
     variant: ButtonVariant,
+    opts: ControlOptions,
 ) -> Response {
     let font = type_scale::body_medium();
     let galley = ui
         .painter()
         .layout_no_wrap(label.to_owned(), font.clone(), pal.text_primary);
-    let icon_w = if icon.is_some() { 18.0 } else { 0.0 };
-    let pad_x = if label.len() <= 2 && icon.is_none() {
+    let has_leading = icon.is_some() || opts.loading;
+    let icon_w = if has_leading { 18.0 } else { 0.0 };
+    let pad_x = if label.len() <= 2 && !has_leading {
         8.0
     } else {
         12.0
     };
-    let min_w = if label.len() <= 2 && icon.is_none() {
+    let min_w = if label.len() <= 2 && !has_leading {
         28.0
     } else {
         56.0
     };
     let w = (galley.size().x + icon_w + pad_x * 2.0).max(min_w);
     let h = 28.0;
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::click());
+    let interactive = opts.is_interactive(ui);
+    let (rect, resp) = ui
+        .add_enabled_ui(interactive, |ui| {
+            ui.allocate_exact_size(Vec2::new(w, h), Sense::click())
+        })
+        .inner;
 
-    let (fill, border, fg) = match variant {
-        ButtonVariant::Primary => {
-            let bg = if resp.is_pointer_button_down_on() {
-                pal.accent_pressed
-            } else if resp.hovered() {
-                pal.accent_hover
-            } else {
-                pal.primary_fill
-            };
-            (bg, pal.accent, pal.on_accent)
-        }
-        ButtonVariant::Secondary => {
-            let bg = if resp.is_pointer_button_down_on() {
-                pal.selected_bg
-            } else if resp.hovered() {
-                pal.hover_bg
-            } else {
-                pal.surface_elevated
-            };
-            (bg, pal.border, pal.text_primary)
-        }
-        ButtonVariant::Ghost => {
-            let bg = if resp.is_pointer_button_down_on() {
-                pal.selected_bg
-            } else if resp.hovered() {
-                pal.hover_bg
-            } else {
-                Color32::TRANSPARENT
-            };
-            let fg = if resp.hovered() {
-                pal.text_primary
-            } else {
-                pal.text_secondary
-            };
-            (bg, Color32::TRANSPARENT, fg)
-        }
-        ButtonVariant::Danger => {
-            let bg = if resp.hovered() {
-                Color32::from_rgba_unmultiplied(pal.error.r(), pal.error.g(), pal.error.b(), 44)
-            } else {
-                Color32::from_rgba_unmultiplied(pal.error.r(), pal.error.g(), pal.error.b(), 24)
-            };
-            let stroke =
-                Color32::from_rgba_unmultiplied(pal.error.r(), pal.error.g(), pal.error.b(), 100);
-            (bg, stroke, pal.error)
-        }
+    let state = resolve_control_state(ui, &resp, opts);
+    apply_control_cursor(ui, &resp, state, CursorIcon::PointingHand);
+    let (fill, border, fg) = button_colors(pal, variant, state);
+    let draw_rect = if state == ControlState::Active {
+        rect.shrink(0.5)
+    } else {
+        rect
     };
 
     let p = ui.painter();
-    match variant {
-        ButtonVariant::Primary => {
-            paint_drop_shadow(p, rect, radius::MD, 1.6);
-            p.rect_filled(rect, radius::MD, fill);
+    match (variant, state) {
+        (ButtonVariant::Primary, ControlState::Disabled) => {
+            p.rect_filled(draw_rect, radius::MD, fill);
+        }
+        (ButtonVariant::Primary, _) => {
+            let lift = if state == ControlState::Active {
+                0.5
+            } else {
+                1.6
+            };
+            paint_drop_shadow(p, draw_rect, radius::MD, lift);
+            p.rect_filled(draw_rect, radius::MD, fill);
             let top_col = lerp_color(fill, Color32::WHITE, 0.05);
             let bot_col = lerp_color(fill, Color32::from_rgb(12, 24, 62), 0.18);
             p.add(rounded_gradient_shape(
-                rect.shrink(1.0),
+                draw_rect.shrink(1.0),
                 5.0,
                 top_col,
                 bot_col,
             ));
-            paint_top_bevel(p, rect, 4.0, 56);
+            if state != ControlState::Active {
+                paint_top_bevel(p, draw_rect, 4.0, 56);
+            }
         }
-        ButtonVariant::Secondary => {
-            paint_drop_shadow(p, rect, radius::MD, 1.2);
-            p.rect_filled(rect, radius::MD, fill);
+        (ButtonVariant::Secondary, ControlState::Disabled) => {
+            p.rect_filled(draw_rect, radius::MD, fill);
+        }
+        (ButtonVariant::Secondary, _) => {
+            let lift = if state == ControlState::Active {
+                0.4
+            } else {
+                1.2
+            };
+            paint_drop_shadow(p, draw_rect, radius::MD, lift);
+            p.rect_filled(draw_rect, radius::MD, fill);
             let top_col = pal.gradient_top(fill, 0.06);
             let bot_col = pal.gradient_bottom(fill, 0.16, 0.22);
             p.add(rounded_gradient_shape(
-                rect.shrink(1.0),
+                draw_rect.shrink(1.0),
                 5.0,
                 top_col,
                 bot_col,
             ));
-            paint_top_bevel(p, rect, 4.0, if pal.is_light() { 140 } else { 26 });
+            if state != ControlState::Active {
+                paint_top_bevel(p, draw_rect, 4.0, if pal.is_light() { 140 } else { 26 });
+            }
         }
-        ButtonVariant::Ghost | ButtonVariant::Danger => {
-            p.rect_filled(rect, radius::MD, fill);
-            if matches!(variant, ButtonVariant::Danger) {
-                paint_top_bevel(p, rect, 4.0, 22);
+        (ButtonVariant::Ghost | ButtonVariant::Danger, _) => {
+            if fill != Color32::TRANSPARENT {
+                p.rect_filled(draw_rect, radius::MD, fill);
+            }
+            if matches!(variant, ButtonVariant::Danger)
+                && !matches!(state, ControlState::Disabled | ControlState::Active)
+            {
+                paint_top_bevel(p, draw_rect, 4.0, 22);
             }
         }
     }
     if border != Color32::TRANSPARENT {
         p.rect_stroke(
-            rect,
+            draw_rect,
             radius::MD,
             Stroke::new(1.0, border),
             egui::StrokeKind::Inside,
         );
     }
+    if should_paint_focus_ring(ui, &resp, opts, state) {
+        paint_focus_ring(p, rect, radius::MD, pal);
+    }
 
     let content_w = galley.size().x + icon_w;
-    let start_x = rect.center().x - content_w * 0.5;
-    if let Some(ic) = icon {
-        paint_icon(p, Pos2::new(start_x + 7.0, rect.center().y), 14.0, ic, fg);
+    let start_x = draw_rect.center().x - content_w * 0.5;
+    if state == ControlState::Loading {
+        paint_loading_spinner(p, Pos2::new(start_x + 7.0, draw_rect.center().y), 12.0, fg);
+    } else if let Some(ic) = icon {
+        paint_icon(
+            p,
+            Pos2::new(start_x + 7.0, draw_rect.center().y),
+            14.0,
+            ic,
+            fg,
+        );
     }
     p.text(
-        Pos2::new(start_x + icon_w, rect.center().y),
+        Pos2::new(start_x + icon_w, draw_rect.center().y),
         Align2::LEFT_CENTER,
         label,
         font,
         fg,
     );
+    resp.widget_info(|| WidgetInfo::labeled(Role::Button, interactive, label));
     resp
 }
 
-/// Compact 28x28 icon-only toolbar/panel button with clear active/hover states and tooltip.
+/// Compact 28x28 icon-only toolbar/panel button with clear 6-state styling and tooltip.
 pub fn icon_button(
     ui: &mut Ui,
     pal: &AurexPalette,
@@ -609,54 +979,133 @@ pub fn icon_button_toned(
     active_tint: Option<Color32>,
     tooltip: &str,
 ) -> Response {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::click());
+    icon_button_with_state(
+        ui,
+        pal,
+        icon,
+        active,
+        active_tint,
+        tooltip,
+        ControlOptions::default(),
+    )
+}
+
+/// Icon button with explicit 6-state control options (`disabled`, `loading`, `focus-visible`).
+pub fn icon_button_with_state(
+    ui: &mut Ui,
+    pal: &AurexPalette,
+    icon: Icon,
+    active: bool,
+    active_tint: Option<Color32>,
+    tooltip: &str,
+    opts: ControlOptions,
+) -> Response {
+    let interactive = opts.is_interactive(ui);
+    let (rect, resp) = ui
+        .add_enabled_ui(interactive, |ui| {
+            ui.allocate_exact_size(Vec2::splat(28.0), Sense::click())
+        })
+        .inner;
+    let state = resolve_control_state(ui, &resp, opts);
+    apply_control_cursor(ui, &resp, state, CursorIcon::PointingHand);
+
     let tint = active_tint.unwrap_or(pal.accent);
-    let bg = if active {
-        if active_tint.is_some() {
-            Color32::from_rgba_unmultiplied(tint.r(), tint.g(), tint.b(), 30)
-        } else {
-            pal.selected_bg
-        }
-    } else if resp.hovered() {
-        pal.hover_bg
+    let active_bg = if active_tint.is_some() {
+        alpha_over(
+            Color32::from_rgba_unmultiplied(tint.r(), tint.g(), tint.b(), 30),
+            pal.panel,
+        )
     } else {
-        Color32::TRANSPARENT
+        pal.selected_bg
     };
-    let stroke = if active {
-        Color32::from_rgba_unmultiplied(tint.r(), tint.g(), tint.b(), 110)
-    } else {
-        Color32::TRANSPARENT
-    };
-    let fg = if active {
-        tint
-    } else if resp.hovered() {
-        pal.text_primary
-    } else {
-        pal.text_secondary
+    let (bg, stroke, fg) = match state {
+        ControlState::Disabled => (
+            if active {
+                pal.disabled_bg
+            } else {
+                Color32::TRANSPARENT
+            },
+            if active {
+                pal.disabled_border
+            } else {
+                Color32::TRANSPARENT
+            },
+            pal.disabled_fg,
+        ),
+        ControlState::Loading => (pal.surface_elevated, pal.border, pal.accent),
+        ControlState::Active => (pal.selected_bg, pal.accent, pal.text_primary),
+        ControlState::Hover => (
+            if active {
+                lerp_color(active_bg, pal.hover_bg, 0.35)
+            } else {
+                pal.hover_bg
+            },
+            if active { tint } else { pal.border_subtle },
+            if active { tint } else { pal.text_primary },
+        ),
+        ControlState::FocusVisible => (
+            if active {
+                active_bg
+            } else {
+                Color32::TRANSPARENT
+            },
+            if active { tint } else { pal.accent },
+            if active { tint } else { pal.text_primary },
+        ),
+        ControlState::Default => (
+            if active {
+                active_bg
+            } else {
+                Color32::TRANSPARENT
+            },
+            if active {
+                Color32::from_rgba_unmultiplied(tint.r(), tint.g(), tint.b(), 110)
+            } else {
+                Color32::TRANSPARENT
+            },
+            if active { tint } else { pal.text_secondary },
+        ),
     };
 
+    let draw_rect = if state == ControlState::Active {
+        rect.shrink(0.5)
+    } else {
+        rect
+    };
     let p = ui.painter();
-    p.rect_filled(rect, radius::SM, bg);
-    if active {
+    if bg != Color32::TRANSPARENT {
+        p.rect_filled(draw_rect, radius::SM, bg);
+    }
+    if active && !matches!(state, ControlState::Disabled | ControlState::Loading) {
         paint_rounded_vertical_gradient(
             p,
-            rect.shrink(1.0),
+            draw_rect.shrink(1.0),
             CornerRadius::same(3),
             pal.gradient_top(bg, 0.08),
             pal.gradient_bottom(bg, 0.12, 0.14),
         );
-        paint_top_bevel(p, rect, 3.0, 32);
+        if state != ControlState::Active {
+            paint_top_bevel(p, draw_rect, 3.0, 32);
+        }
     }
     if stroke != Color32::TRANSPARENT {
         p.rect_stroke(
-            rect,
+            draw_rect,
             radius::SM,
             Stroke::new(1.0, stroke),
             egui::StrokeKind::Inside,
         );
     }
-    paint_icon(p, rect.center(), 15.0, icon, fg);
-    resp.on_hover_text(tooltip)
+    if should_paint_focus_ring(ui, &resp, opts, state) {
+        paint_focus_ring(p, rect, radius::SM, pal);
+    }
+    if state == ControlState::Loading {
+        paint_loading_spinner(p, draw_rect.center(), 13.0, fg);
+    } else {
+        paint_icon(p, draw_rect.center(), 15.0, icon, fg);
+    }
+    resp.widget_info(|| WidgetInfo::selected(Role::Button, interactive, active, tooltip));
+    resp.on_hover_text(tooltip).on_disabled_hover_text(tooltip)
 }
 
 /// Mini 20x20 inline icon button (used inside Outliner rows for Eye/Lock toggles and Inspector resets).
@@ -667,31 +1116,126 @@ pub fn mini_icon_button(
     active: bool,
     tooltip: &str,
 ) -> Response {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::click());
-    if resp.hovered() {
-        ui.painter().rect_filled(rect, radius::SM, pal.hover_bg);
-    }
-    let col = if active {
-        pal.accent
-    } else if resp.hovered() {
-        pal.text_primary
-    } else {
-        pal.text_muted
+    mini_icon_button_with_state(ui, pal, icon, active, tooltip, ControlOptions::default())
+}
+
+/// Mini 20x20 inline icon button with explicit 6-state control options.
+pub fn mini_icon_button_with_state(
+    ui: &mut Ui,
+    pal: &AurexPalette,
+    icon: Icon,
+    active: bool,
+    tooltip: &str,
+    opts: ControlOptions,
+) -> Response {
+    let interactive = opts.is_interactive(ui);
+    let (rect, resp) = ui
+        .add_enabled_ui(interactive, |ui| {
+            ui.allocate_exact_size(Vec2::splat(20.0), Sense::click())
+        })
+        .inner;
+    let state = resolve_control_state(ui, &resp, opts);
+    apply_control_cursor(ui, &resp, state, CursorIcon::PointingHand);
+
+    let (bg, col) = match state {
+        ControlState::Disabled => (Color32::TRANSPARENT, pal.disabled_fg),
+        ControlState::Loading => (pal.surface_elevated, pal.accent),
+        ControlState::Active => (pal.selected_bg, pal.accent),
+        ControlState::Hover => (
+            pal.hover_bg,
+            if active { pal.accent } else { pal.text_primary },
+        ),
+        ControlState::FocusVisible => (
+            Color32::TRANSPARENT,
+            if active { pal.accent } else { pal.text_primary },
+        ),
+        ControlState::Default => (
+            Color32::TRANSPARENT,
+            if active { pal.accent } else { pal.text_muted },
+        ),
     };
-    paint_icon(ui.painter(), rect.center(), 13.0, icon, col);
-    resp.on_hover_text(tooltip)
+    let draw_rect = if state == ControlState::Active {
+        rect.shrink(0.5)
+    } else {
+        rect
+    };
+    let p = ui.painter();
+    if bg != Color32::TRANSPARENT {
+        p.rect_filled(draw_rect, radius::SM, bg);
+    }
+    if should_paint_focus_ring(ui, &resp, opts, state) {
+        paint_focus_ring(p, rect, radius::SM, pal);
+    }
+    if state == ControlState::Loading {
+        paint_loading_spinner(p, draw_rect.center(), 11.0, col);
+    } else {
+        paint_icon(p, draw_rect.center(), 13.0, icon, col);
+    }
+    resp.widget_info(|| WidgetInfo::selected(Role::Button, interactive, active, tooltip));
+    resp.on_hover_text(tooltip).on_disabled_hover_text(tooltip)
 }
 
 /// Clean smooth toggle switch (32x18) replacing cramped checkboxes in settings & module lists.
 pub fn toggle_switch(ui: &mut Ui, pal: &AurexPalette, on: &mut bool) -> Response {
-    let (rect, mut resp) = ui.allocate_exact_size(Vec2::new(32.0, 18.0), Sense::click());
-    if resp.clicked() {
+    toggle_switch_with_state(ui, pal, on, ControlOptions::default())
+}
+
+/// Toggle switch with explicit 6-state control options (`disabled`, `loading`, `focus-visible`).
+pub fn toggle_switch_with_state(
+    ui: &mut Ui,
+    pal: &AurexPalette,
+    on: &mut bool,
+    opts: ControlOptions,
+) -> Response {
+    let interactive = opts.is_interactive(ui);
+    let (rect, mut resp) = ui
+        .add_enabled_ui(interactive, |ui| {
+            ui.allocate_exact_size(Vec2::new(32.0, 18.0), Sense::click())
+        })
+        .inner;
+    if interactive && resp.clicked() {
         *on = !*on;
         resp.mark_changed();
     }
+    let state = resolve_control_state(ui, &resp, opts);
+    apply_control_cursor(ui, &resp, state, CursorIcon::PointingHand);
+
     let t = ui.ctx().animate_bool_with_time(resp.id, *on, 0.12);
-    let track_col = lerp_color(pal.hover_bg, pal.accent, t);
-    let border_col = lerp_color(pal.border, pal.accent, t);
+    let base_track = lerp_color(pal.hover_bg, pal.primary_fill, t);
+    let base_border = lerp_color(pal.border, pal.accent, t);
+    let (track_col, border_col, thumb_col) = match state {
+        ControlState::Disabled => (pal.disabled_bg, pal.disabled_border, pal.disabled_fg),
+        ControlState::Loading => (
+            lerp_color(base_track, pal.panel, 0.35),
+            pal.border,
+            pal.text_secondary,
+        ),
+        ControlState::Active => (
+            lerp_color(pal.selected_bg, pal.accent_pressed, t),
+            pal.accent,
+            Color32::WHITE,
+        ),
+        ControlState::Hover => (
+            lerp_color(base_track, pal.accent_hover, if *on { 0.45 } else { 0.16 }),
+            lerp_color(base_border, pal.accent, 0.55),
+            if pal.is_light() {
+                Color32::WHITE
+            } else {
+                Color32::from_rgb(244, 247, 255)
+            },
+        ),
+        ControlState::FocusVisible => (base_track, pal.accent, Color32::WHITE),
+        ControlState::Default => (
+            base_track,
+            base_border,
+            if pal.is_light() {
+                Color32::WHITE
+            } else {
+                Color32::from_rgb(236, 240, 248)
+            },
+        ),
+    };
+
     let p = ui.painter();
     p.rect_filled(rect, CornerRadius::same(9), track_col);
     p.rect_stroke(
@@ -700,26 +1244,36 @@ pub fn toggle_switch(ui: &mut Ui, pal: &AurexPalette, on: &mut bool) -> Response
         Stroke::new(1.0, border_col),
         egui::StrokeKind::Inside,
     );
-    let thumb_x = egui::lerp((rect.left() + 9.0)..=(rect.right() - 9.0), t);
-    let thumb_c = Pos2::new(thumb_x, rect.center().y);
-    p.circle_filled(thumb_c + Vec2::new(0.0, 1.2), 6.2, pal.shadow_color(90));
-    p.circle_filled(
-        thumb_c,
-        6.0,
-        if pal.is_light() {
-            Color32::WHITE
-        } else {
-            Color32::from_rgb(236, 240, 248)
-        },
-    );
-    if pal.is_light() {
-        p.circle_stroke(thumb_c, 6.0, Stroke::new(1.0, border_col));
+    if should_paint_focus_ring(ui, &resp, opts, state) {
+        paint_focus_ring(p, rect, CornerRadius::same(9), pal);
     }
-    p.circle_filled(
-        thumb_c + Vec2::new(-1.0, -1.5),
-        2.5,
-        Color32::from_rgba_unmultiplied(255, 255, 255, 175),
-    );
+
+    if state == ControlState::Loading {
+        paint_loading_spinner(p, rect.center(), 11.0, pal.accent);
+    } else {
+        let thumb_x = egui::lerp((rect.left() + 9.0)..=(rect.right() - 9.0), t);
+        let thumb_c = Pos2::new(thumb_x, rect.center().y);
+        if state != ControlState::Disabled {
+            p.circle_filled(thumb_c + Vec2::new(0.0, 1.2), 6.2, pal.shadow_color(90));
+        }
+        let thumb_r = if state == ControlState::Active {
+            5.6
+        } else {
+            6.0
+        };
+        p.circle_filled(thumb_c, thumb_r, thumb_col);
+        if pal.is_light() || state == ControlState::Disabled {
+            p.circle_stroke(thumb_c, thumb_r, Stroke::new(1.0, border_col));
+        }
+        if state != ControlState::Disabled {
+            p.circle_filled(
+                thumb_c + Vec2::new(-1.0, -1.5),
+                2.5,
+                Color32::from_rgba_unmultiplied(255, 255, 255, 175),
+            );
+        }
+    }
+    resp.widget_info(|| WidgetInfo::selected(Role::Switch, interactive, *on, ""));
     resp
 }
 
@@ -732,51 +1286,156 @@ pub fn search_field(
     placeholder: &str,
     width: f32,
 ) -> Response {
+    search_field_with_state(
+        ui,
+        pal,
+        query,
+        placeholder,
+        width,
+        ControlOptions::default(),
+    )
+}
+
+/// Recessed search field with explicit 6-state control options (`disabled`, `loading`, `focus-visible`).
+pub fn search_field_with_state(
+    ui: &mut Ui,
+    pal: &AurexPalette,
+    query: &mut String,
+    placeholder: &str,
+    width: f32,
+    opts: ControlOptions,
+) -> Response {
+    let interactive = opts.is_interactive(ui);
     let inner_w = (width - 18.0).max(80.0);
     let mut changed_resp = None;
+    let mut bg_slot = None;
+    let mut icon_slot = None;
+
     let frame_resp = Frame::new()
-        .fill(pal.input_bg)
+        .fill(Color32::TRANSPARENT)
         .corner_radius(radius::MD)
-        .stroke(Stroke::new(1.0, pal.border))
+        .stroke(Stroke::NONE)
         .inner_margin(Margin::symmetric(8, 4))
         .show(ui, |ui| {
+            bg_slot = Some(ui.painter().add(egui::Shape::Noop));
             ui.allocate_ui_with_layout(
                 Vec2::new(inner_w, 20.0),
                 Layout::left_to_right(Align::Center),
                 |ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
                     let (ic_rect, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
-                    paint_icon(
-                        ui.painter(),
-                        ic_rect.center(),
-                        13.5,
-                        Icon::Search,
-                        pal.text_muted,
-                    );
+                    icon_slot = Some((ic_rect, ui.painter().add(egui::Shape::Noop)));
 
                     let text_w =
                         (inner_w - 20.0 - if query.is_empty() { 4.0 } else { 22.0 }).max(48.0);
-                    let resp = ui.add(
-                        egui::TextEdit::singleline(query)
-                            .frame(Frame::NONE)
-                            .hint_text(
-                                RichText::new(placeholder)
-                                    .font(type_scale::secondary())
-                                    .color(pal.text_muted),
+                    let mut resp = ui
+                        .add_enabled_ui(interactive, |ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(query)
+                                    .frame(Frame::NONE)
+                                    .text_color(if interactive {
+                                        pal.text_primary
+                                    } else {
+                                        pal.disabled_fg
+                                    })
+                                    .hint_text(
+                                        RichText::new(placeholder)
+                                            .font(type_scale::secondary())
+                                            .color(if interactive {
+                                                pal.text_muted
+                                            } else {
+                                                pal.disabled_fg
+                                            }),
+                                    )
+                                    .desired_width(text_w),
                             )
-                            .desired_width(text_w),
-                    );
+                        })
+                        .inner;
                     if !query.is_empty()
-                        && mini_icon_button(ui, pal, Icon::X, false, "Clear search").clicked()
+                        && mini_icon_button_with_state(
+                            ui,
+                            pal,
+                            Icon::X,
+                            false,
+                            "Clear search",
+                            ControlOptions::enabled(interactive),
+                        )
+                        .clicked()
                     {
                         query.clear();
+                        resp.mark_changed();
                     }
                     changed_resp = Some(resp);
                 },
             );
         });
-    paint_recessed_well_overlay(ui.painter(), frame_resp.response.rect);
-    changed_resp.unwrap_or_else(|| ui.allocate_response(Vec2::ZERO, Sense::hover()))
+
+    let rect = frame_resp.response.rect;
+    let resp = changed_resp.unwrap_or_else(|| ui.allocate_response(Vec2::ZERO, Sense::hover()));
+    let state = resolve_control_state_inner(ui, &resp, opts, false);
+    let any_hover = interactive && (resp.hovered() || frame_resp.response.hovered());
+    let effective_state = if state == ControlState::Default && any_hover {
+        ControlState::Hover
+    } else {
+        state
+    };
+
+    let (fill, border_col, icon_col) = match effective_state {
+        ControlState::Disabled => (pal.disabled_bg, pal.disabled_border, pal.disabled_fg),
+        ControlState::Loading => (
+            lerp_color(pal.input_bg, pal.panel, 0.35),
+            pal.border_subtle,
+            pal.accent,
+        ),
+        ControlState::Active => (
+            lerp_color(pal.input_bg, pal.selected_bg, 0.25),
+            pal.accent,
+            pal.accent,
+        ),
+        ControlState::FocusVisible => (pal.input_bg, pal.accent, pal.accent),
+        ControlState::Hover => (
+            pal.input_bg,
+            lerp_color(pal.border, pal.accent, 0.45),
+            pal.text_secondary,
+        ),
+        ControlState::Default => (pal.input_bg, pal.border, pal.text_muted),
+    };
+
+    let p = ui.painter();
+    if let Some(slot) = bg_slot {
+        p.set(slot, egui::Shape::rect_filled(rect, radius::MD, fill));
+    }
+    if effective_state == ControlState::Loading {
+        if let Some((ic_rect, _)) = icon_slot {
+            paint_loading_spinner(p, ic_rect.center(), 12.0, icon_col);
+        }
+    } else if let Some((ic_rect, slot)) = icon_slot {
+        // Draw search vector icon cleanly in the reserved left icon slot.
+        let r_circle = 4.2;
+        let c = ic_rect.center() + Vec2::new(-1.2, -1.2);
+        let stroke = Stroke::new(1.5, icon_col);
+        p.set(slot, egui::Shape::circle_stroke(c, r_circle, stroke));
+        p.line_segment(
+            [
+                c + Vec2::splat(r_circle * 0.72),
+                ic_rect.center() + Vec2::new(5.2, 5.2),
+            ],
+            stroke,
+        );
+    }
+    if effective_state != ControlState::Disabled {
+        paint_recessed_well_overlay(p, rect);
+    }
+    p.rect_stroke(
+        rect,
+        radius::MD,
+        Stroke::new(1.0, border_col),
+        egui::StrokeKind::Inside,
+    );
+    if should_paint_focus_ring(ui, &resp, opts, effective_state) {
+        paint_focus_ring(p, rect, radius::MD, pal);
+    }
+    resp
 }
 
 /// Recessed UE5-style segmented toolbar pill container for grouping related tool buttons.
@@ -810,29 +1469,87 @@ pub fn sidebar_nav_item(
     badge: Option<&str>,
     active: bool,
 ) -> Response {
+    sidebar_nav_item_with_state(
+        ui,
+        pal,
+        icon,
+        label,
+        badge,
+        active,
+        ControlOptions::default(),
+    )
+}
+
+/// Sidebar navigation row with explicit 6-state control options (`disabled`, `loading`, `focus-visible`).
+pub fn sidebar_nav_item_with_state(
+    ui: &mut Ui,
+    pal: &AurexPalette,
+    icon: Icon,
+    label: &str,
+    badge: Option<&str>,
+    active: bool,
+    opts: ControlOptions,
+) -> Response {
     let w = ui.available_width().max(140.0);
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 32.0), Sense::click());
-    let bg = if active {
-        pal.selected_bg
-    } else if resp.hovered() {
-        pal.hover_bg
+    let interactive = opts.is_interactive(ui);
+    let (rect, resp) = ui
+        .add_enabled_ui(interactive, |ui| {
+            ui.allocate_exact_size(Vec2::new(w, 32.0), Sense::click())
+        })
+        .inner;
+
+    let state = resolve_control_state(ui, &resp, opts);
+    apply_control_cursor(ui, &resp, state, CursorIcon::PointingHand);
+
+    let bg = match state {
+        ControlState::Disabled => {
+            if active {
+                pal.disabled_bg
+            } else {
+                Color32::TRANSPARENT
+            }
+        }
+        ControlState::Loading => pal.surface_elevated,
+        ControlState::Active => pal.selected_bg,
+        ControlState::Hover => {
+            if active {
+                lerp_color(pal.selected_bg, pal.hover_bg, 0.35)
+            } else {
+                pal.hover_bg
+            }
+        }
+        ControlState::FocusVisible | ControlState::Default => {
+            if active {
+                pal.selected_bg
+            } else {
+                Color32::TRANSPARENT
+            }
+        }
+    };
+
+    let draw_rect = if state == ControlState::Active {
+        rect.shrink(0.5)
     } else {
-        Color32::TRANSPARENT
+        rect
     };
     let p = ui.painter();
-    p.rect_filled(rect, radius::MD, bg);
+    if bg != Color32::TRANSPARENT {
+        p.rect_filled(draw_rect, radius::MD, bg);
+    }
 
-    if active {
+    if active && !matches!(state, ControlState::Disabled | ControlState::Loading) {
         paint_rounded_vertical_gradient(
             p,
-            rect.shrink(1.0),
+            draw_rect.shrink(1.0),
             CornerRadius::same(5),
             pal.gradient_top(bg, 0.08),
             pal.gradient_bottom(bg, 0.14, 0.16),
         );
-        paint_top_bevel(p, rect, 4.0, 30);
+        if state != ControlState::Active {
+            paint_top_bevel(p, draw_rect, 4.0, 30);
+        }
         p.rect_stroke(
-            rect,
+            draw_rect,
             radius::MD,
             Stroke::new(
                 1.0,
@@ -841,36 +1558,56 @@ pub fn sidebar_nav_item(
             egui::StrokeKind::Inside,
         );
         let bar = Rect::from_min_size(
-            Pos2::new(rect.left() + 1.5, rect.top() + 5.0),
-            Vec2::new(3.0, rect.height() - 10.0),
+            Pos2::new(draw_rect.left() + 1.5, draw_rect.top() + 5.0),
+            Vec2::new(3.0, draw_rect.height() - 10.0),
         );
         p.rect_filled(bar, CornerRadius::same(2), pal.accent);
-    } else if resp.hovered() {
-        paint_top_bevel(p, rect, 4.0, 18);
+    } else if state == ControlState::Hover {
+        paint_top_bevel(p, draw_rect, 4.0, 18);
+    } else if state == ControlState::Active {
+        p.rect_stroke(
+            draw_rect,
+            radius::MD,
+            Stroke::new(1.0, pal.accent),
+            egui::StrokeKind::Inside,
+        );
     }
 
-    let ic_col = if active {
-        pal.accent
-    } else if resp.hovered() {
-        pal.text_primary
-    } else {
-        pal.text_secondary
-    };
-    let txt_col = if active || resp.hovered() {
-        pal.text_primary
-    } else {
-        pal.text_secondary
+    if should_paint_focus_ring(ui, &resp, opts, state) {
+        paint_focus_ring(p, rect, radius::MD, pal);
+    }
+
+    let (ic_col, txt_col, badge_col) = match state {
+        ControlState::Disabled => (pal.disabled_fg, pal.disabled_fg, pal.disabled_fg),
+        ControlState::Loading => (pal.accent, pal.text_secondary, pal.text_muted),
+        ControlState::Active | ControlState::Hover | ControlState::FocusVisible => (
+            if active { pal.accent } else { pal.text_primary },
+            pal.text_primary,
+            pal.text_muted,
+        ),
+        ControlState::Default => (
+            if active {
+                pal.accent
+            } else {
+                pal.text_secondary
+            },
+            if active {
+                pal.text_primary
+            } else {
+                pal.text_secondary
+            },
+            pal.text_muted,
+        ),
     };
 
-    paint_icon(
-        p,
-        Pos2::new(rect.left() + 18.0, rect.center().y),
-        15.0,
-        icon,
-        ic_col,
-    );
+    let ic_pos = Pos2::new(draw_rect.left() + 18.0, draw_rect.center().y);
+    if state == ControlState::Loading {
+        paint_loading_spinner(p, ic_pos, 13.0, ic_col);
+    } else {
+        paint_icon(p, ic_pos, 15.0, icon, ic_col);
+    }
     p.text(
-        Pos2::new(rect.left() + 34.0, rect.center().y),
+        Pos2::new(draw_rect.left() + 34.0, draw_rect.center().y),
         Align2::LEFT_CENTER,
         label,
         if active {
@@ -883,13 +1620,14 @@ pub fn sidebar_nav_item(
 
     if let Some(b) = badge {
         p.text(
-            Pos2::new(rect.right() - 10.0, rect.center().y),
+            Pos2::new(draw_rect.right() - 10.0, draw_rect.center().y),
             Align2::RIGHT_CENTER,
             b,
             type_scale::technical(),
-            pal.text_muted,
+            badge_col,
         );
     }
+    resp.widget_info(|| WidgetInfo::selected(Role::Button, interactive, active, label));
     resp
 }
 
@@ -901,6 +1639,18 @@ pub fn tab_button(
     label: &str,
     active: bool,
 ) -> Response {
+    tab_button_with_state(ui, pal, icon, label, active, ControlOptions::default())
+}
+
+/// Tab button with explicit 6-state control options (`disabled`, `loading`, `focus-visible`).
+pub fn tab_button_with_state(
+    ui: &mut Ui,
+    pal: &AurexPalette,
+    icon: Option<Icon>,
+    label: &str,
+    active: bool,
+    opts: ControlOptions,
+) -> Response {
     let font = if active {
         type_scale::secondary_medium()
     } else {
@@ -909,47 +1659,98 @@ pub fn tab_button(
     let galley = ui
         .painter()
         .layout_no_wrap(label.to_owned(), font.clone(), pal.text_primary);
-    let ic_w = if icon.is_some() { 15.0 } else { 0.0 };
+    let has_leading = icon.is_some() || opts.loading;
+    let ic_w = if has_leading { 15.0 } else { 0.0 };
     let w = galley.size().x + ic_w + 12.0;
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 26.0), Sense::click());
+    let interactive = opts.is_interactive(ui);
+    let (rect, resp) = ui
+        .add_enabled_ui(interactive, |ui| {
+            ui.allocate_exact_size(Vec2::new(w, 26.0), Sense::click())
+        })
+        .inner;
+
+    let state = resolve_control_state(ui, &resp, opts);
+    apply_control_cursor(ui, &resp, state, CursorIcon::PointingHand);
+    let draw_rect = if state == ControlState::Active {
+        rect.shrink(0.5)
+    } else {
+        rect
+    };
 
     let p = ui.painter();
-    if resp.hovered() && !active {
-        p.rect_filled(rect, radius::SM, pal.hover_bg);
-    }
-    if active {
-        p.rect_filled(
-            Rect::from_min_size(
-                Pos2::new(rect.left() + 4.0, rect.bottom() - 2.0),
-                Vec2::new(rect.width() - 8.0, 2.0),
-            ),
-            CornerRadius::same(1),
-            pal.accent,
-        );
+    match state {
+        ControlState::Active => {
+            p.rect_filled(draw_rect, radius::SM, pal.selected_bg);
+        }
+        ControlState::Hover if !active => {
+            p.rect_filled(draw_rect, radius::SM, pal.hover_bg);
+        }
+        ControlState::Loading => {
+            p.rect_filled(draw_rect, radius::SM, pal.surface_elevated);
+        }
+        _ => {}
     }
 
-    let fg = if active || resp.hovered() {
-        pal.text_primary
-    } else {
-        pal.text_secondary
+    if active {
+        let underline_col = if state == ControlState::Disabled {
+            pal.disabled_border
+        } else {
+            pal.accent
+        };
+        p.rect_filled(
+            Rect::from_min_size(
+                Pos2::new(draw_rect.left() + 4.0, draw_rect.bottom() - 2.0),
+                Vec2::new((draw_rect.width() - 8.0).max(2.0), 2.0),
+            ),
+            CornerRadius::same(1),
+            underline_col,
+        );
+    }
+    if should_paint_focus_ring(ui, &resp, opts, state) {
+        paint_focus_ring(p, rect, radius::SM, pal);
+    }
+
+    let fg = match state {
+        ControlState::Disabled => pal.disabled_fg,
+        ControlState::Loading => pal.text_secondary,
+        ControlState::Active | ControlState::Hover | ControlState::FocusVisible => pal.text_primary,
+        ControlState::Default => {
+            if active {
+                pal.text_primary
+            } else {
+                pal.text_secondary
+            }
+        }
     };
-    let start_x = rect.left() + 6.0;
-    if let Some(ic) = icon {
+    let start_x = draw_rect.left() + 6.0;
+    if state == ControlState::Loading {
+        paint_loading_spinner(
+            p,
+            Pos2::new(start_x + 6.0, draw_rect.center().y),
+            11.0,
+            pal.accent,
+        );
+    } else if let Some(ic) = icon {
         paint_icon(
             p,
-            Pos2::new(start_x + 6.0, rect.center().y),
+            Pos2::new(start_x + 6.0, draw_rect.center().y),
             13.0,
             ic,
-            if active { pal.accent } else { fg },
+            if active && state != ControlState::Disabled {
+                pal.accent
+            } else {
+                fg
+            },
         );
     }
     p.text(
-        Pos2::new(start_x + ic_w, rect.center().y),
+        Pos2::new(start_x + ic_w, draw_rect.center().y),
         Align2::LEFT_CENTER,
         label,
         font,
         fg,
     );
+    resp.widget_info(|| WidgetInfo::selected(Role::Tab, interactive, active, label));
     resp
 }
 
@@ -1056,13 +1857,18 @@ pub fn panel_section(
         .show(ui, |ui| {
             ui.set_width(outer_w);
             ui.set_max_width(outer_w);
-            // Header strip with smooth vertical studio bevel
+            // Header strip with smooth vertical studio bevel and full interactive state feedback
             let (h_rect, h_resp) = ui.allocate_exact_size(Vec2::new(outer_w, 30.0), Sense::click());
+            let h_state = resolve_control_state(ui, &h_resp, ControlOptions::default());
+            apply_control_cursor(ui, &h_resp, h_state, CursorIcon::PointingHand);
             let p = ui.painter();
-            let h_bg = if h_resp.hovered() {
-                pal.hover_bg
-            } else {
-                pal.surface_elevated
+            let h_bg = match h_state {
+                ControlState::Disabled => pal.disabled_bg,
+                ControlState::Active => pal.selected_bg,
+                ControlState::Hover => pal.hover_bg,
+                ControlState::FocusVisible | ControlState::Default | ControlState::Loading => {
+                    pal.surface_elevated
+                }
             };
             let hdr_cr = if is_open {
                 CornerRadius {
@@ -1092,7 +1898,17 @@ pub fn panel_section(
                 pal.gradient_top(h_bg, 0.05),
                 pal.gradient_bottom(h_bg, 0.14, 0.20),
             );
-            paint_top_bevel(p, h_rect, 4.0, 24);
+            if h_state != ControlState::Active {
+                paint_top_bevel(p, h_rect, 4.0, 24);
+            }
+            if should_paint_focus_ring(ui, &h_resp, ControlOptions::default(), h_state) {
+                paint_focus_ring(p, h_rect, hdr_cr, pal);
+            }
+            let hdr_fg = if h_state == ControlState::Disabled {
+                pal.disabled_fg
+            } else {
+                pal.text_primary
+            };
             paint_icon(
                 p,
                 Pos2::new(h_rect.left() + 14.0, h_rect.center().y),
@@ -1102,21 +1918,29 @@ pub fn panel_section(
                 } else {
                     Icon::ChevronRight
                 },
-                pal.text_muted,
+                if h_state == ControlState::Disabled {
+                    pal.disabled_fg
+                } else {
+                    pal.text_muted
+                },
             );
             paint_icon(
                 p,
                 Pos2::new(h_rect.left() + 30.0, h_rect.center().y),
                 14.0,
                 icon,
-                pal.text_secondary,
+                if h_state == ControlState::Disabled {
+                    pal.disabled_fg
+                } else {
+                    pal.text_secondary
+                },
             );
             p.text(
                 Pos2::new(h_rect.left() + 44.0, h_rect.center().y),
                 Align2::LEFT_CENTER,
                 title,
                 type_scale::panel_title(),
-                pal.text_primary,
+                hdr_fg,
             );
             if h_resp.clicked() {
                 is_open = !is_open;
@@ -1169,6 +1993,11 @@ pub fn property_row<R>(
     label_width: f32,
     control: impl FnOnce(&mut Ui) -> R,
 ) -> R {
+    let label_col = if ui.is_enabled() {
+        pal.text_secondary
+    } else {
+        pal.disabled_fg
+    };
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
         ui.allocate_ui_with_layout(
@@ -1179,13 +2008,98 @@ pub fn property_row<R>(
                 ui.label(
                     RichText::new(label)
                         .font(type_scale::secondary())
-                        .color(pal.text_secondary),
+                        .color(label_col),
                 );
             },
         );
         control(ui)
     })
     .inner
+}
+
+fn suppress_inner_drag_chrome(ui: &mut Ui, pal: &AurexPalette, interactive: bool) {
+    let fg = if interactive {
+        pal.text_primary
+    } else {
+        pal.disabled_fg
+    };
+    let w_vis = &mut ui.visuals_mut().widgets;
+    w_vis.noninteractive.fg_stroke = Stroke::new(1.0, fg);
+    w_vis.inactive.bg_fill = Color32::TRANSPARENT;
+    w_vis.inactive.weak_bg_fill = Color32::TRANSPARENT;
+    w_vis.inactive.bg_stroke = Stroke::NONE;
+    w_vis.inactive.fg_stroke = Stroke::new(1.0, fg);
+    w_vis.hovered.bg_fill = Color32::TRANSPARENT;
+    w_vis.hovered.weak_bg_fill = Color32::TRANSPARENT;
+    w_vis.hovered.bg_stroke = Stroke::NONE;
+    w_vis.hovered.fg_stroke = Stroke::new(1.0, fg);
+    w_vis.active.bg_fill = Color32::TRANSPARENT;
+    w_vis.active.weak_bg_fill = Color32::TRANSPARENT;
+    w_vis.active.bg_stroke = Stroke::NONE;
+    w_vis.active.fg_stroke = Stroke::new(1.0, fg);
+}
+
+fn paint_drag_well(
+    ui: &mut Ui,
+    pal: &AurexPalette,
+    margin: Margin,
+    opts: ControlOptions,
+    body: impl FnOnce(&mut Ui) -> Response,
+) -> (Rect, Response, ControlState) {
+    let interactive = opts.is_interactive(ui);
+    let mut bg_slot = None;
+    let frame_resp = Frame::new()
+        .fill(Color32::TRANSPARENT)
+        .corner_radius(radius::SM)
+        .stroke(Stroke::NONE)
+        .inner_margin(margin)
+        .show(ui, |ui| {
+            bg_slot = Some(ui.painter().add(egui::Shape::Noop));
+            suppress_inner_drag_chrome(ui, pal, interactive);
+            ui.add_enabled_ui(interactive, body).inner
+        });
+
+    let rect = frame_resp.response.rect;
+    let inner_resp = frame_resp.inner;
+    let mut state = resolve_control_state_inner(ui, &inner_resp, opts, false);
+    if state == ControlState::Default && interactive && frame_resp.response.hovered() {
+        state = ControlState::Hover;
+    }
+
+    let (fill, border_col) = match state {
+        ControlState::Disabled => (pal.disabled_bg, pal.disabled_border),
+        ControlState::Loading => (lerp_color(pal.input_bg, pal.panel, 0.35), pal.border_subtle),
+        ControlState::Active => (lerp_color(pal.input_bg, pal.selected_bg, 0.30), pal.accent),
+        ControlState::FocusVisible => (pal.input_bg, pal.accent),
+        ControlState::Hover => (pal.input_bg, lerp_color(pal.border, pal.accent, 0.45)),
+        ControlState::Default => (pal.input_bg, pal.border_subtle),
+    };
+
+    let p = ui.painter();
+    if let Some(slot) = bg_slot {
+        p.set(slot, egui::Shape::rect_filled(rect, radius::SM, fill));
+    }
+    if state != ControlState::Disabled {
+        paint_recessed_well_overlay(p, rect);
+    }
+    p.rect_stroke(
+        rect,
+        radius::SM,
+        Stroke::new(1.0, border_col),
+        egui::StrokeKind::Inside,
+    );
+    if should_paint_focus_ring(ui, &inner_resp, opts, state) {
+        paint_focus_ring(p, rect, radius::SM, pal);
+    }
+    if state == ControlState::Loading {
+        paint_loading_spinner(
+            p,
+            Pos2::new(rect.right() - 9.0, rect.center().y),
+            10.0,
+            pal.accent,
+        );
+    }
+    (rect, inner_resp, state)
 }
 
 /// Unreal Engine 5-style XYZ vector row: single recessed `#0C0D10` numeric pills with
@@ -1198,6 +2112,28 @@ pub fn vec3_input(
     speed: f32,
     reset_val: [f32; 3],
 ) -> bool {
+    vec3_input_with_state(
+        ui,
+        pal,
+        label,
+        values,
+        speed,
+        reset_val,
+        ControlOptions::default(),
+    )
+}
+
+/// Unreal Engine 5-style XYZ vector row with explicit 6-state control options.
+pub fn vec3_input_with_state(
+    ui: &mut Ui,
+    pal: &AurexPalette,
+    label: &str,
+    values: &mut [f32; 3],
+    speed: f32,
+    reset_val: [f32; 3],
+    opts: ControlOptions,
+) -> bool {
+    let interactive = opts.is_interactive(ui);
     let mut changed = false;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
@@ -1206,11 +2142,13 @@ pub fn vec3_input(
             Layout::left_to_right(Align::Center),
             |ui| {
                 ui.set_min_width(48.0);
-                ui.label(
-                    RichText::new(label)
-                        .font(type_scale::secondary())
-                        .color(pal.text_secondary),
-                );
+                ui.label(RichText::new(label).font(type_scale::secondary()).color(
+                    if interactive {
+                        pal.text_secondary
+                    } else {
+                        pal.disabled_fg
+                    },
+                ));
             },
         );
 
@@ -1221,45 +2159,32 @@ pub fn vec3_input(
             .iter()
             .enumerate()
         {
-            let resp = Frame::new()
-                .fill(pal.input_bg)
-                .corner_radius(radius::SM)
-                .stroke(Stroke::new(1.0, pal.border_subtle))
-                .inner_margin(Margin {
+            let (r, inner_resp, state) = paint_drag_well(
+                ui,
+                pal,
+                Margin {
                     left: 17,
-                    right: 3,
+                    right: if opts.loading { 16 } else { 3 },
                     top: 2,
                     bottom: 2,
-                })
-                .show(ui, |ui| {
-                    let inner_dw = (field_w - 22.0).max(18.0);
+                },
+                opts,
+                |ui| {
+                    let inner_dw = (field_w - if opts.loading { 35.0 } else { 22.0 }).max(18.0);
                     ui.set_width(inner_dw);
                     ui.set_max_width(inner_dw);
                     ui.spacing_mut().interact_size.x = 16.0;
-                    // Suppress inner egui DragValue box so there is only ONE clean UE5 numeric well.
-                    let w_vis = &mut ui.visuals_mut().widgets;
-                    w_vis.inactive.bg_fill = Color32::TRANSPARENT;
-                    w_vis.inactive.weak_bg_fill = Color32::TRANSPARENT;
-                    w_vis.inactive.bg_stroke = Stroke::NONE;
-                    w_vis.hovered.bg_fill = Color32::TRANSPARENT;
-                    w_vis.hovered.weak_bg_fill = Color32::TRANSPARENT;
-                    w_vis.hovered.bg_stroke = Stroke::NONE;
-                    w_vis.active.bg_fill = Color32::TRANSPARENT;
-                    w_vis.active.weak_bg_fill = Color32::TRANSPARENT;
-                    w_vis.active.bg_stroke = Stroke::NONE;
                     ui.add(
                         egui::DragValue::new(&mut values[idx])
                             .speed(speed)
                             .fixed_decimals(2),
                     )
-                    .changed()
-                });
-            if resp.inner {
+                },
+            );
+            if inner_resp.changed() {
                 changed = true;
             }
-            // Recessed inner shadow + UE5 solid colored X/Y/Z axis cap badge.
-            let r = resp.response.rect;
-            paint_recessed_well_overlay(ui.painter(), r);
+            // UE5 colored X/Y/Z axis cap badge (dimmed when disabled).
             let cap = Rect::from_min_size(
                 Pos2::new(r.left() + 1.0, r.top() + 1.0),
                 Vec2::new(14.0, (r.height() - 2.0).max(12.0)),
@@ -1270,24 +2195,44 @@ pub fn vec3_input(
                 ne: 0,
                 se: 0,
             };
-            ui.painter().rect_filled(cap, cap_cr, *axis_col);
-            paint_rounded_vertical_gradient(
-                ui.painter(),
-                cap,
-                cap_cr,
-                lerp_color(*axis_col, Color32::WHITE, 0.14),
-                lerp_color(*axis_col, Color32::BLACK, 0.18),
-            );
+            let cap_col = if state == ControlState::Disabled {
+                lerp_color(*axis_col, pal.disabled_bg, 0.55)
+            } else {
+                *axis_col
+            };
+            ui.painter().rect_filled(cap, cap_cr, cap_col);
+            if state != ControlState::Disabled {
+                paint_rounded_vertical_gradient(
+                    ui.painter(),
+                    cap,
+                    cap_cr,
+                    lerp_color(cap_col, Color32::WHITE, 0.14),
+                    lerp_color(cap_col, Color32::BLACK, 0.18),
+                );
+            }
             ui.painter().text(
                 cap.center(),
                 Align2::CENTER_CENTER,
                 *axis_lbl,
                 egui::FontId::new(10.0, type_scale::semibold_family()),
-                Color32::WHITE,
+                if state == ControlState::Disabled {
+                    pal.disabled_fg
+                } else {
+                    Color32::WHITE
+                },
             );
         }
 
-        if mini_icon_button(ui, pal, Icon::RefreshCw, false, "Reset to default").clicked() {
+        if mini_icon_button_with_state(
+            ui,
+            pal,
+            Icon::RefreshCw,
+            false,
+            "Reset to default",
+            ControlOptions::enabled(interactive),
+        )
+        .clicked()
+        {
             *values = reset_val;
             changed = true;
         }
@@ -1297,53 +2242,65 @@ pub fn vec3_input(
 
 /// Clean single-border recessed numeric input pill for Inspector scalar properties.
 pub fn scalar_drag_f64(ui: &mut Ui, pal: &AurexPalette, val: &mut f64, speed: f64) -> bool {
-    let resp = Frame::new()
-        .fill(pal.input_bg)
-        .corner_radius(radius::SM)
-        .stroke(Stroke::new(1.0, pal.border_subtle))
-        .inner_margin(Margin::symmetric(6, 2))
-        .show(ui, |ui| {
+    scalar_drag_f64_with_state(ui, pal, val, speed, ControlOptions::default())
+}
+
+/// Scalar `f64` drag input with explicit 6-state control options.
+pub fn scalar_drag_f64_with_state(
+    ui: &mut Ui,
+    pal: &AurexPalette,
+    val: &mut f64,
+    speed: f64,
+    opts: ControlOptions,
+) -> bool {
+    let right_pad = if opts.loading { 18 } else { 6 };
+    let (_, resp, _) = paint_drag_well(
+        ui,
+        pal,
+        Margin {
+            left: 6,
+            right: right_pad,
+            top: 2,
+            bottom: 2,
+        },
+        opts,
+        |ui| {
             ui.set_min_width(72.0);
-            let w_vis = &mut ui.visuals_mut().widgets;
-            w_vis.inactive.bg_fill = Color32::TRANSPARENT;
-            w_vis.inactive.weak_bg_fill = Color32::TRANSPARENT;
-            w_vis.inactive.bg_stroke = Stroke::NONE;
-            w_vis.hovered.bg_fill = Color32::TRANSPARENT;
-            w_vis.hovered.weak_bg_fill = Color32::TRANSPARENT;
-            w_vis.hovered.bg_stroke = Stroke::NONE;
-            w_vis.active.bg_fill = Color32::TRANSPARENT;
-            w_vis.active.weak_bg_fill = Color32::TRANSPARENT;
-            w_vis.active.bg_stroke = Stroke::NONE;
             ui.add(egui::DragValue::new(val).speed(speed).fixed_decimals(2))
-                .changed()
-        });
-    paint_recessed_well_overlay(ui.painter(), resp.response.rect);
-    resp.inner
+        },
+    );
+    resp.changed()
 }
 
 /// Clean single-border recessed integer input pill for Inspector properties.
 pub fn scalar_drag_i64(ui: &mut Ui, pal: &AurexPalette, val: &mut i64) -> bool {
-    let resp = Frame::new()
-        .fill(pal.input_bg)
-        .corner_radius(radius::SM)
-        .stroke(Stroke::new(1.0, pal.border_subtle))
-        .inner_margin(Margin::symmetric(6, 2))
-        .show(ui, |ui| {
+    scalar_drag_i64_with_state(ui, pal, val, ControlOptions::default())
+}
+
+/// Scalar `i64` drag input with explicit 6-state control options.
+pub fn scalar_drag_i64_with_state(
+    ui: &mut Ui,
+    pal: &AurexPalette,
+    val: &mut i64,
+    opts: ControlOptions,
+) -> bool {
+    let right_pad = if opts.loading { 18 } else { 6 };
+    let (_, resp, _) = paint_drag_well(
+        ui,
+        pal,
+        Margin {
+            left: 6,
+            right: right_pad,
+            top: 2,
+            bottom: 2,
+        },
+        opts,
+        |ui| {
             ui.set_min_width(72.0);
-            let w_vis = &mut ui.visuals_mut().widgets;
-            w_vis.inactive.bg_fill = Color32::TRANSPARENT;
-            w_vis.inactive.weak_bg_fill = Color32::TRANSPARENT;
-            w_vis.inactive.bg_stroke = Stroke::NONE;
-            w_vis.hovered.bg_fill = Color32::TRANSPARENT;
-            w_vis.hovered.weak_bg_fill = Color32::TRANSPARENT;
-            w_vis.hovered.bg_stroke = Stroke::NONE;
-            w_vis.active.bg_fill = Color32::TRANSPARENT;
-            w_vis.active.weak_bg_fill = Color32::TRANSPARENT;
-            w_vis.active.bg_stroke = Stroke::NONE;
-            ui.add(egui::DragValue::new(val)).changed()
-        });
-    paint_recessed_well_overlay(ui.painter(), resp.response.rect);
-    resp.inner
+            ui.add(egui::DragValue::new(val))
+        },
+    );
+    resp.changed()
 }
 
 /// Slim 4px progress / utilization bar.
@@ -1379,18 +2336,45 @@ pub fn breadcrumb_bar(ui: &mut Ui, pal: &AurexPalette, segments: &[&str]) -> Opt
                 );
             }
             let is_last = idx + 1 == segments.len();
+            let interactive = ui.is_enabled();
             let text = RichText::new(*seg)
                 .font(if is_last {
                     type_scale::secondary_medium()
                 } else {
                     type_scale::secondary()
                 })
-                .color(if is_last {
+                .color(if !interactive {
+                    pal.disabled_fg
+                } else if is_last {
                     pal.text_primary
                 } else {
                     pal.text_secondary
                 });
-            if ui.add(egui::Button::new(text).frame(false)).clicked() {
+            let resp = ui.add(egui::Button::new(text).frame(false));
+            let state = resolve_control_state(ui, &resp, ControlOptions::default());
+            apply_control_cursor(ui, &resp, state, CursorIcon::PointingHand);
+            if state == ControlState::Active {
+                ui.painter().rect_filled(
+                    resp.rect.expand2(Vec2::new(3.0, 1.0)),
+                    radius::SM,
+                    pal.selected_bg,
+                );
+            } else if state == ControlState::Hover {
+                ui.painter().rect_filled(
+                    resp.rect.expand2(Vec2::new(3.0, 1.0)),
+                    radius::SM,
+                    pal.hover_bg,
+                );
+            }
+            if should_paint_focus_ring(ui, &resp, ControlOptions::default(), state) {
+                paint_focus_ring(
+                    ui.painter(),
+                    resp.rect.expand2(Vec2::new(3.0, 1.0)),
+                    radius::SM,
+                    pal,
+                );
+            }
+            if resp.clicked() {
                 clicked = Some(idx);
             }
         }
