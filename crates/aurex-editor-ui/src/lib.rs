@@ -83,8 +83,11 @@ impl AurexEditorApp {
             mcp_ipc_active: ipc_server.is_some(),
             ..EditorUiState::default()
         };
+        let mut session = EngineSession::new(project_manager);
+        // Boot idle/paused so startup, Project Manager, and idle Edit mode do not spin at 60 FPS.
+        session.simulation.living_world.clock.paused = true;
         Self {
-            session: EngineSession::new(project_manager),
+            session,
             state,
             dock_state: default_dock_state(),
             exit_requested: false,
@@ -468,12 +471,13 @@ impl AurexEditorApp {
         handled
     }
 
-    /// Returns `true` while Play-In-Editor or an unpaused Living World simulation requires
-    /// continuous frame scheduling without waiting for pointer/keyboard input.
+    /// Returns `true` when outside the Project Manager and either Play-In-Editor or an
+    /// unpaused Living World simulation requires continuous frame scheduling.
     #[must_use]
     pub fn needs_continuous_redraw(&self) -> bool {
-        self.session.context.pie_session.is_some()
-            || !self.session.simulation.living_world.clock.paused
+        !self.state.show_project_manager
+            && (self.session.context.pie_session.is_some()
+                || !self.session.simulation.living_world.clock.paused)
     }
 
     /// Records real measured frame timing and 3D `RenderStats` into the session profiler.

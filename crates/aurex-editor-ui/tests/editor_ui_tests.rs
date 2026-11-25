@@ -312,3 +312,80 @@ fn wcag_aa_contrast_passes_for_primary_buttons_and_muted_text() {
         );
     }
 }
+
+#[test]
+fn idle_editor_does_not_request_continuous_redraw_until_active_sim_or_pie()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempdir()?;
+    let pm = ProjectManager::new(dir.path().join("projects.json"));
+    let mut app = AurexEditorApp::new(pm, false);
+
+    // Startup on Project Manager boots paused and idle
+    assert!(app.state.show_project_manager);
+    assert!(app.session.simulation.living_world.clock.paused);
+    assert!(!app.needs_continuous_redraw());
+
+    // Idle Edit mode (outside Project Manager) remains idle
+    app.state.show_project_manager = false;
+    assert!(!app.needs_continuous_redraw());
+
+    // Unpausing simulation while on Project Manager must still suppress continuous redraws
+    app.state.show_project_manager = true;
+    app.session.simulation.living_world.clock.paused = false;
+    assert!(!app.needs_continuous_redraw());
+
+    // Returning to Edit mode with unpaused simulation requests continuous redraws
+    app.state.show_project_manager = false;
+    assert!(app.needs_continuous_redraw());
+
+    // Re-pausing simulation returns Edit mode to idle
+    app.session.simulation.living_world.clock.paused = true;
+    assert!(!app.needs_continuous_redraw());
+
+    // Starting PIE in Edit mode requests continuous redraws, even when simulation clock is paused
+    let create = app.session.execute(aurex_commands::CommandRequest {
+        command_id: "project.create".into(),
+        params: serde_json::json!({
+            "name": "RedrawRegressionProject",
+            "location": dir.path(),
+            "template": "empty_project",
+            "starter_content": false
+        }),
+        dry_run: false,
+        agent_id: None,
+        transaction_id: None,
+    });
+    assert!(create.ok, "project.create failed: {:?}", create.error);
+    assert!(!app.needs_continuous_redraw());
+
+    let play = app.session.execute(aurex_commands::CommandRequest {
+        command_id: "game.play".into(),
+        params: serde_json::json!({}),
+        dry_run: false,
+        agent_id: None,
+        transaction_id: None,
+    });
+    assert!(play.ok, "game.play failed: {:?}", play.error);
+    assert!(app.session.context.pie_session.is_some());
+    assert!(app.needs_continuous_redraw());
+
+    // Project Manager suppresses continuous redraws even if PIE is active
+    app.state.show_project_manager = true;
+    assert!(!app.needs_continuous_redraw());
+    app.state.show_project_manager = false;
+    assert!(app.needs_continuous_redraw());
+
+    // Stopping PIE returns Edit mode to idle
+    let stop = app.session.execute(aurex_commands::CommandRequest {
+        command_id: "game.stop".into(),
+        params: serde_json::json!({}),
+        dry_run: false,
+        agent_id: None,
+        transaction_id: None,
+    });
+    assert!(stop.ok, "game.stop failed: {:?}", stop.error);
+    assert!(app.session.context.pie_session.is_none());
+    assert!(!app.needs_continuous_redraw());
+
+    Ok(())
+}
