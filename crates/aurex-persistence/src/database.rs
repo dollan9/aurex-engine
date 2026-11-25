@@ -9,6 +9,15 @@ use std::path::Path;
 
 const ZSTD_COMPRESSION_LEVEL: i32 = 3;
 
+/// Default SQLite busy wait timeout in milliseconds before returning `SQLITE_BUSY`.
+pub const DEFAULT_BUSY_TIMEOUT_MS: i64 = 5_000;
+/// Default SQLite page cache size in KiB (negative value = KiB; `-32768` = 32 MiB).
+pub const DEFAULT_CACHE_SIZE_KIB: i64 = -32_768;
+/// Default SQLite memory-mapped read window in bytes (128 MiB).
+pub const DEFAULT_MMAP_SIZE_BYTES: i64 = 134_217_728;
+/// Default SQLite WAL auto-checkpoint threshold in pages.
+pub const DEFAULT_WAL_AUTOCHECKPOINT_PAGES: i64 = 2_000;
+
 #[must_use]
 pub fn db_err(err: rusqlite::Error) -> EngineError {
     EngineError::new(ErrorCode::DatabaseFailure, format!("SQLite error: {err}"))
@@ -81,6 +90,15 @@ impl SaveDatabase {
 }
 
 fn configure_pragmas(conn: &Connection) -> EngineResult<()> {
-    conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;")
-        .map_err(db_err)
+    let sql = format!(
+        "PRAGMA busy_timeout = {DEFAULT_BUSY_TIMEOUT_MS};
+         PRAGMA journal_mode = WAL;
+         PRAGMA synchronous = NORMAL;
+         PRAGMA foreign_keys = ON;
+         PRAGMA temp_store = MEMORY;
+         PRAGMA cache_size = {DEFAULT_CACHE_SIZE_KIB};
+         PRAGMA mmap_size = {DEFAULT_MMAP_SIZE_BYTES};
+         PRAGMA wal_autocheckpoint = {DEFAULT_WAL_AUTOCHECKPOINT_PAGES};"
+    );
+    conn.execute_batch(&sql).map_err(db_err)
 }

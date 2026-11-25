@@ -509,7 +509,7 @@ impl SaveEngine {
             .prepare(
                 "SELECT id, sim_tick, event_json FROM event_log
                  WHERE sim_tick >= ?1
-                 ORDER BY id ASC",
+                 ORDER BY sim_tick ASC, id ASC",
             )
             .map_err(db_err)?;
         let mut rows = stmt.query(params![tick_i64]).map_err(db_err)?;

@@ -4,7 +4,10 @@ use aurex_core::{
     ChunkCoord, EngineError, EngineResult, EntityUuid, ErrorCode, FactionId, StructuralPartId,
     WorldId,
 };
-use aurex_persistence::database::{compress_zstd, db_err};
+use aurex_persistence::database::{
+    DEFAULT_BUSY_TIMEOUT_MS, DEFAULT_CACHE_SIZE_KIB, DEFAULT_MMAP_SIZE_BYTES,
+    DEFAULT_WAL_AUTOCHECKPOINT_PAGES, compress_zstd, db_err,
+};
 use aurex_persistence::{CURRENT_SAVE_VERSION, SaveEngine, WorldSaveMeta};
 use rusqlite::{Connection, params};
 use tempfile::TempDir;
@@ -291,6 +294,224 @@ fn migrates_v1_database_to_v2_transactionally() -> EngineResult<()> {
     );
     let snap = engine.create_snapshot("post_migration", 10)?;
     assert_eq!(snap.snapshot_id, "post_migration");
+
+    Ok(())
+}
+
+#[test]
+fn wal_pragmas_and_event_log_tick_index_are_configured() -> EngineResult<()> {
+    let dir = TempDir::new()?;
+    let db_path = dir.path().join("wal_tuning.sqlite");
+    let mut engine = SaveEngine::open_or_create(&db_path)?;
+    let conn = engine.database().connection();
+
+    let journal_mode: String = conn
+        .query_row("PRAGMA journal_mode;", [], |r| r.get(0))
+        .map_err(db_err)?;
+    assert_eq!(journal_mode.to_ascii_lowercase(), "wal");
+
+    let synchronous: i64 = conn
+        .query_row("PRAGMA synchronous;", [], |r| r.get(0))
+        .map_err(db_err)?;
+    assert_eq!(synchronous, 1, "expected synchronous = NORMAL (1)");
+
+    let foreign_keys: i64 = conn
+        .query_row("PRAGMA foreign_keys;", [], |r| r.get(0))
+        .map_err(db_err)?;
+    assert_eq!(foreign_keys, 1, "expected foreign_keys = ON (1)");
+
+    let busy_timeout: i64 = conn
+        .query_row("PRAGMA busy_timeout;", [], |r| r.get(0))
+        .map_err(db_err)?;
+    assert_eq!(busy_timeout, DEFAULT_BUSY_TIMEOUT_MS);
+
+    let cache_size: i64 = conn
+        .query_row("PRAGMA cache_size;", [], |r| r.get(0))
+        .map_err(db_err)?;
+    assert_eq!(cache_size, DEFAULT_CACHE_SIZE_KIB);
+
+    let mmap_size: i64 = conn
+        .query_row("PRAGMA mmap_size;", [], |r| r.get(0))
+        .map_err(db_err)?;
+    assert_eq!(mmap_size, DEFAULT_MMAP_SIZE_BYTES);
+
+    let temp_store: i64 = conn
+        .query_row("PRAGMA temp_store;", [], |r| r.get(0))
+        .map_err(db_err)?;
+    assert_eq!(temp_store, 2, "expected temp_store = MEMORY (2)");
+
+    let wal_autocheckpoint: i64 = conn
+        .query_row("PRAGMA wal_autocheckpoint;", [], |r| r.get(0))
+        .map_err(db_err)?;
+    assert_eq!(wal_autocheckpoint, DEFAULT_WAL_AUTOCHECKPOINT_PAGES);
+
+    // Verify idx_event_log_sim_tick exists on event_log
+    let index_exists: bool = conn
+        .query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM sqlite_master
+                WHERE type = 'index' AND name = 'idx_event_log_sim_tick' AND tbl_name = 'event_log'
+             )",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(db_err)?;
+    assert!(index_exists, "idx_event_log_sim_tick must exist");
+
+    // Seed events across ticks and verify EXPLAIN QUERY PLAN uses the index instead of a full scan
+    for tick in [5u64, 10, 25, 100, 250, 500] {
+        let _ = engine.append_event(tick, &format!(r#"{{"tick":{tick}}}"#))?;
+    }
+    let mut plan_details = Vec::new();
+    {
+        let mut stmt = engine
+            .database()
+            .connection()
+            .prepare(
+                "EXPLAIN QUERY PLAN
+                 SELECT id, sim_tick, event_json FROM event_log
+                 WHERE sim_tick >= ?1
+                 ORDER BY sim_tick ASC, id ASC",
+            )
+            .map_err(db_err)?;
+        let mut rows = stmt.query(params![100i64]).map_err(db_err)?;
+        while let Some(row) = rows.next().map_err(db_err)? {
+            let detail: String = row.get(3).map_err(db_err)?;
+            plan_details.push(detail);
+        }
+    }
+    assert!(
+        plan_details
+            .iter()
+            .any(|d| d.contains("idx_event_log_sim_tick")),
+        "expected tick-range query plan to use idx_event_log_sim_tick, got: {plan_details:?}"
+    );
+
+    // Dropping the index on an existing v2 DB and reopening must recreate it transparently
+    engine
+        .database()
+        .connection()
+        .execute_batch("DROP INDEX idx_event_log_sim_tick;")
+        .map_err(db_err)?;
+    drop(engine);
+
+    let reopened = SaveEngine::open_or_create(&db_path)?;
+    let recreated: bool = reopened
+        .database()
+        .connection()
+        .query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM sqlite_master
+                WHERE type = 'index' AND name = 'idx_event_log_sim_tick' AND tbl_name = 'event_log'
+             )",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(db_err)?;
+    assert!(
+        recreated,
+        "reopening v2 database must recreate missing tick index"
+    );
+    assert_eq!(reopened.load_events_since(100)?.len(), 3);
+    Ok(())
+}
+
+#[test]
+fn batch_entity_upsert_and_reopen_roundtrip_integrity() -> EngineResult<()> {
+    let dir = TempDir::new()?;
+    let db_path = dir.path().join("batch_roundtrip.sqlite");
+
+    let chunk_a = ChunkCoord::new(0, 0);
+    let chunk_b = ChunkCoord::new(1, -2);
+    let chunk_c = ChunkCoord::new(-3, 4);
+
+    let entity_ids: Vec<EntityUuid> = (0..120u64)
+        .map(|i| EntityUuid::from_seed_and_index(9001, i))
+        .collect();
+    let payloads: Vec<Vec<u8>> = (0..120usize)
+        .map(|i| format!(r#"{{"index":{i},"hp":{}}}"#, 100 + i).into_bytes())
+        .collect();
+
+    {
+        let mut engine = SaveEngine::open_or_create(&db_path)?;
+
+        // Empty batch returns 0 cleanly
+        assert_eq!(engine.upsert_entities_batch(&[])?, 0);
+
+        let batch: Vec<(EntityUuid, ChunkCoord, &[u8])> = entity_ids
+            .iter()
+            .enumerate()
+            .map(|(i, &id)| {
+                let chunk = if i < 60 { chunk_a } else { chunk_b };
+                (id, chunk, payloads[i].as_slice())
+            })
+            .collect();
+        let written = engine.upsert_entities_batch(&batch)?;
+        assert_eq!(written, 120);
+        assert_eq!(engine.load_entities_in_chunk(chunk_a)?.len(), 60);
+        assert_eq!(engine.load_entities_in_chunk(chunk_b)?.len(), 60);
+
+        // Second batch moves first 10 entities from chunk_a to chunk_c with updated payloads
+        let updated_payloads: Vec<Vec<u8>> = (0..10usize)
+            .map(|i| format!(r#"{{"index":{i},"moved":true}}"#).into_bytes())
+            .collect();
+        let update_batch: Vec<(EntityUuid, ChunkCoord, &[u8])> = (0..10usize)
+            .map(|i| (entity_ids[i], chunk_c, updated_payloads[i].as_slice()))
+            .collect();
+        assert_eq!(engine.upsert_entities_batch(&update_batch)?, 10);
+
+        // Save world metadata, chunk delta, and events alongside batch entities
+        let meta = WorldSaveMeta {
+            save_format_version: CURRENT_SAVE_VERSION,
+            world_id: WorldId::new(),
+            world_seed: 77_8899,
+            generator_version: 2,
+            sim_tick: 420,
+            sim_seconds: 7.0,
+            rng_state_json: r#"{"seed":778899}"#.to_string(),
+            sha256: String::new(),
+        };
+        engine.save_world_meta(&meta)?;
+        engine.save_chunk_delta(chunk_c, true, b"chunk_c_delta_payload")?;
+        let _ = engine.append_event(100, r#"{"kind":"early"}"#)?;
+        let _ = engine.append_event(420, r#"{"kind":"latest"}"#)?;
+        assert!(engine.verify_integrity()?);
+    }
+
+    // Reopen database from disk and verify full persistence round-trip
+    let reopened = SaveEngine::open_or_create(&db_path)?;
+    let meta = reopened
+        .load_world_meta()?
+        .ok_or_else(|| EngineError::not_found("Missing world meta after reopen"))?;
+    assert_eq!(meta.world_seed, 77_8899);
+    assert_eq!(meta.sim_tick, 420);
+
+    assert_eq!(reopened.load_all_entities()?.len(), 120);
+    assert_eq!(reopened.load_entities_in_chunk(chunk_a)?.len(), 50);
+    assert_eq!(reopened.load_entities_in_chunk(chunk_b)?.len(), 60);
+
+    let moved = reopened.load_entities_in_chunk(chunk_c)?;
+    assert_eq!(moved.len(), 10);
+    for (id, bytes) in moved {
+        let idx = entity_ids
+            .iter()
+            .position(|&candidate| candidate == id)
+            .ok_or_else(|| EngineError::not_found("Unexpected moved entity UUID"))?;
+        assert!(idx < 10);
+        assert_eq!(
+            bytes,
+            format!(r#"{{"index":{idx},"moved":true}}"#).into_bytes()
+        );
+    }
+
+    assert_eq!(
+        reopened.load_chunk_delta(chunk_c)?.as_deref(),
+        Some(b"chunk_c_delta_payload".as_slice())
+    );
+    let recent_events = reopened.load_events_since(200)?;
+    assert_eq!(recent_events.len(), 1);
+    assert_eq!(recent_events[0].sim_tick, 420);
+    assert!(reopened.verify_integrity()?);
 
     Ok(())
 }
