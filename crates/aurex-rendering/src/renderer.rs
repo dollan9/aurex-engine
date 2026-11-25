@@ -736,8 +736,7 @@ impl AurexGpuRenderer {
         } else {
             Vec3::Y
         };
-        let light_view =
-            glam::camera::rh::view::look_at_mat4(focus - light_dir * 26.0, focus, light_up);
+        let light_view = stable_shadow_view(focus, light_dir, light_up, 14.0, 2048);
         let light_proj =
             glam::camera::rh::proj::directx::orthographic(-14.0, 14.0, -14.0, 14.0, 0.5, 64.0);
         let light_view_proj = light_proj * light_view;
@@ -1419,6 +1418,86 @@ impl AurexGpuRenderer {
             mapped_at_creation: false,
         });
         self.line_vertex_buffer = Some((buffer, new_cap));
+    }
+}
+
+fn stable_shadow_view(
+    focus: Vec3,
+    light_dir: Vec3,
+    light_up: Vec3,
+    half_extent: f32,
+    resolution: u32,
+) -> Mat4 {
+    let dir = if light_dir.length_squared() > 1.0e-12 {
+        light_dir.normalize()
+    } else {
+        -Vec3::Y
+    };
+    let up = if dir.dot(light_up.normalize_or_zero()).abs() > 0.99 {
+        if dir.y.abs() > 0.98 { Vec3::Z } else { Vec3::Y }
+    } else {
+        light_up
+    };
+    let origin_view = glam::camera::rh::view::look_at_mat4(Vec3::ZERO, dir, up);
+    let texel = (half_extent * 2.0) / resolution.max(1) as f32;
+    let snapped_focus = if texel > 0.0 {
+        let light_space_focus = origin_view.transform_point3(focus);
+        let snapped_light_space = Vec3::new(
+            (light_space_focus.x / texel).round() * texel,
+            (light_space_focus.y / texel).round() * texel,
+            (light_space_focus.z / texel).round() * texel,
+        );
+        origin_view
+            .transpose()
+            .transform_point3(snapped_light_space)
+    } else {
+        focus
+    };
+    glam::camera::rh::view::look_at_mat4(snapped_focus - dir * 26.0, snapped_focus, up)
+}
+
+#[cfg(test)]
+mod shadow_stability_tests {
+    use super::stable_shadow_view;
+    use glam::Vec3;
+
+    #[test]
+    fn sub_texel_focus_motion_does_not_move_shadow_projection() {
+        let light = Vec3::new(-0.4, -0.8, -0.35).normalize();
+        let up = Vec3::Y;
+        let a = stable_shadow_view(Vec3::ZERO, light, up, 14.0, 2048);
+        let b = stable_shadow_view(Vec3::new(0.0001, 0.0, 0.0001), light, up, 14.0, 2048);
+        let delta = (a - b)
+            .to_cols_array()
+            .into_iter()
+            .map(f32::abs)
+            .fold(0.0_f32, f32::max);
+        assert!(
+            delta < 1.0e-5,
+            "sub-texel camera motion shifted light view by {delta}"
+        );
+    }
+
+    #[test]
+    fn large_focus_motion_shifts_shadow_uv_by_whole_texels() {
+        let light = Vec3::new(-0.4, -0.8, -0.35).normalize();
+        let up = Vec3::Y;
+        let proj =
+            glam::camera::rh::proj::directx::orthographic(-14.0, 14.0, -14.0, 14.0, 0.5, 64.0);
+        let vp_a = proj * stable_shadow_view(Vec3::ZERO, light, up, 14.0, 2048);
+        let vp_b = proj * stable_shadow_view(Vec3::new(3.7, 0.0, -2.3), light, up, 14.0, 2048);
+
+        let sample_world = Vec3::new(1.25, 0.5, -0.75);
+        let ndc_a = vp_a.project_point3(sample_world);
+        let ndc_b = vp_b.project_point3(sample_world);
+        let uv_delta_x = (ndc_b.x - ndc_a.x) * 0.5 * 2048.0;
+        let uv_delta_y = (ndc_b.y - ndc_a.y) * 0.5 * 2048.0;
+        let frac_x = (uv_delta_x - uv_delta_x.round()).abs();
+        let frac_y = (uv_delta_y - uv_delta_y.round()).abs();
+        assert!(
+            frac_x < 1.0e-3 && frac_y < 1.0e-3,
+            "expected whole-texel shadow UV shift, got dx={uv_delta_x}, dy={uv_delta_y}"
+        );
     }
 }
 
