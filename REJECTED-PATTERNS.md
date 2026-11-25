@@ -8,7 +8,8 @@ All AI agents working in this repository MUST read this file and `/home/dollan/.
 2. **Rust Only**: Every engine crate, CLI, MCP server, benchmark, and test tool in this repository MUST be written in Rust (`.rs`).
 3. **100% Safe, Zero-Panic Rust**: Workspace enforces `#![forbid(unsafe_code)]` and Clippy denies `unwrap_used`, `expect_used`, and `panic`.
 4. **English Only & Vendor-Neutral AI Naming**: All code, comments, UI text, schemas, and docs must be in English and must never reference proprietary AI vendor names.
-5. **No Em Dashes (`—`) & No AI Buzzwords**: Follow `antislop` rules `R-02` and `R-16` across all UI strings and Markdown documents.
+5. **No Em Dashes (U+2014) & No AI Buzzwords**: Follow `antislop` rules `R-02` and `R-16` across all UI strings and Markdown documents.
 6. **No Fake Features or Fabricated Metrics**: Never ship dead UI buttons, fake FPS counters, or mock test/benchmark numbers. Mark unbacked features explicitly as `IN DEVELOPMENT` or `TOOLCHAIN MISSING`.
 7. **16 GB RAM Build Safety**: Always build with `.cargo/config.toml` (`jobs = 3`, `mold`) and serialize concurrent `cargo` invocations across agents.
 8. **Pin `winit = "0.30.13"` and `wgpu = "30.0"`**: Never upgrade `winit` to `0.31.0-beta` while using `egui-winit 0.37.0` / `egui-wgpu 0.37.0`. Always use `rusqlite` with `default-features = false, features = ["bundled"]`.
+9. **No Flat Default-egui "Windows XP Newspaper" UI**: Never ship unstyled flat dark rectangles, ungrouped text lists, or default grey egui chrome. Always use layered tonal elevation, custom vector emblems/icons, smooth ease-out hover/selection motion (`ui_kit`), color-coded XYZ axes, sorting/filtering controls, floating 3D viewport HUD overlays, and structured section cards.

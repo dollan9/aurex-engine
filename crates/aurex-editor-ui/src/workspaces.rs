@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 use crate::state::{EditorUiState, SpecializedEditorKind, WorkspaceKind};
+use crate::ui_kit::{paint_bezier_wire, section_card, status_pill};
 use aurex_commands::CommandRequest;
 use aurex_core::FeatureStatus;
 use aurex_gameplay::GameplayModuleId;
@@ -8,7 +9,9 @@ use aurex_living_world::{BrainGraph, BrainNode, BrainNodeKind};
 use aurex_scripting::ScriptManager;
 use aurex_session::EngineSession;
 use aurex_world::{TerrainBrush, TerrainBrushKind};
-use egui::{Color32, Pos2, Rect, RichText, ScrollArea, Stroke, Ui, Vec2};
+use egui::{
+    Align2, Color32, CornerRadius, FontId, Pos2, Rect, RichText, ScrollArea, Stroke, Ui, Vec2,
+};
 use serde_json::json;
 
 pub fn render_active_workspace(
@@ -20,8 +23,18 @@ pub fn render_active_workspace(
     let status = state.active_workspace.backend_status();
 
     ui.horizontal(|ui| {
-        ui.heading(state.active_workspace.label());
-        ui.separator();
+        ui.label(
+            RichText::new(state.active_workspace.label())
+                .size(16.0)
+                .strong()
+                .color(pal.text_primary),
+        );
+        status_pill(
+            ui,
+            state.active_workspace.category().label(),
+            pal.accent_selection,
+            24,
+        );
         let badge_color = match status {
             FeatureStatus::Implemented | FeatureStatus::Tested | FeatureStatus::Verified => {
                 pal.status_ok
@@ -29,13 +42,11 @@ pub fn render_active_workspace(
             FeatureStatus::InDevelopment => pal.status_warn,
             _ => pal.text_secondary,
         };
-        ui.label(
-            RichText::new(format!("[{}]", status.label()))
-                .color(badge_color)
-                .strong(),
-        );
+        status_pill(ui, status.label(), badge_color, 26);
     });
+    ui.add_space(4.0);
     ui.separator();
+    ui.add_space(6.0);
 
     ScrollArea::vertical().show(ui, |ui| match state.active_workspace {
         WorkspaceKind::Project => render_project_workspace(ui, session, state),
@@ -75,25 +86,34 @@ pub fn render_active_workspace(
 }
 
 fn render_project_workspace(ui: &mut Ui, session: &mut EngineSession, state: &mut EditorUiState) {
-    if let Some(m) = &session.context.active_manifest {
-        ui.label(format!("Project: {} ({})", m.name, m.id));
-        ui.label(format!("Template: {}", m.template.display_name()));
-        ui.label(format!("Default World: {}", m.default_world));
-        ui.label(format!("Rendering Profile: {:?}", m.rendering_profile));
-        ui.label(format!(
-            "Modules: rust_scripting={}, visual_scripting={}, living_world={}, npc_engine={}, terrain={}",
-            m.modules.rust_scripting,
-            m.modules.visual_scripting,
-            m.modules.living_world,
-            m.modules.npc_engine,
-            m.modules.terrain_and_worldgen
-        ));
-    } else {
-        ui.label("No project currently open.");
-        if ui.button("Open Project Manager").clicked() {
-            state.show_project_manager = true;
-        }
-    }
+    let pal = state.palette();
+    section_card(
+        ui,
+        &pal,
+        Some("Active Project Manifest"),
+        Some(pal.accent_primary),
+        |ui| {
+            if let Some(m) = &session.context.active_manifest {
+                ui.label(RichText::new(format!("Project: {} ({})", m.name, m.id)).strong());
+                ui.label(format!("Template: {}", m.template.display_name()));
+                ui.label(format!("Default World: {}", m.default_world));
+                ui.label(format!("Rendering Profile: {:?}", m.rendering_profile));
+                ui.label(format!(
+                "Modules: rust_scripting={}, visual_scripting={}, living_world={}, npc_engine={}, terrain={}",
+                m.modules.rust_scripting,
+                m.modules.visual_scripting,
+                m.modules.living_world,
+                m.modules.npc_engine,
+                m.modules.terrain_and_worldgen
+            ));
+            } else {
+                ui.label("No project currently open.");
+                if ui.button("Open Project Manager").clicked() {
+                    state.show_project_manager = true;
+                }
+            }
+        },
+    );
 }
 
 fn render_world_workspace(ui: &mut Ui, session: &mut EngineSession, state: &mut EditorUiState) {
@@ -469,8 +489,9 @@ fn render_world_observer(ui: &mut Ui, session: &mut EngineSession, state: &mut E
         ui.add(egui::Slider::new(&mut state.observer.zoom, 0.2..=4.0));
     });
 
+    let pal = state.palette();
     let (rect, resp) = ui.allocate_exact_size(
-        Vec2::new(ui.available_width(), 340.0),
+        Vec2::new(ui.available_width(), 360.0),
         egui::Sense::click_and_drag(),
     );
     if resp.dragged() {
@@ -479,34 +500,66 @@ fn render_world_observer(ui: &mut Ui, session: &mut EngineSession, state: &mut E
         state.observer.pan[1] += d.y;
     }
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 3.0, Color32::from_rgb(10, 13, 18));
+    painter.rect_filled(rect, CornerRadius::same(8), Color32::from_rgb(9, 13, 20));
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(8),
+        Stroke::new(1.0, pal.border),
+        egui::StrokeKind::Inside,
+    );
 
     let origin = rect.center() + Vec2::new(state.observer.pan[0], state.observer.pan[1]);
     let scale = state.observer.zoom * 0.4;
 
+    // Tactical radar range rings & crosshairs
+    let ring_col = Color32::from_rgba_unmultiplied(56, 189, 248, 28);
+    for r in [60.0_f32, 120.0, 180.0, 240.0] {
+        painter.circle_stroke(origin, r * state.observer.zoom, Stroke::new(1.0, ring_col));
+    }
+    painter.line_segment(
+        [
+            Pos2::new(rect.left(), origin.y),
+            Pos2::new(rect.right(), origin.y),
+        ],
+        Stroke::new(1.0, ring_col),
+    );
+    painter.line_segment(
+        [
+            Pos2::new(origin.x, rect.top()),
+            Pos2::new(origin.x, rect.bottom()),
+        ],
+        Stroke::new(1.0, ring_col),
+    );
+
     for s in session.simulation.living_world.settlements.values() {
         let p = origin + Vec2::new(s.center[0] * scale, s.center[2] * scale);
-        painter.circle_stroke(p, 14.0, Stroke::new(1.5, Color32::from_rgb(56, 189, 248)));
+        painter.circle_filled(p, 24.0, Color32::from_rgba_unmultiplied(56, 189, 248, 24));
+        painter.circle_stroke(p, 15.0, Stroke::new(1.8, pal.accent_selection));
         painter.text(
-            p + Vec2::new(0.0, -18.0),
-            egui::Align2::CENTER_BOTTOM,
+            p + Vec2::new(0.0, -20.0),
+            Align2::CENTER_BOTTOM,
             &s.name,
-            egui::FontId::proportional(11.0),
-            Color32::WHITE,
+            FontId::proportional(11.5),
+            pal.text_primary,
         );
     }
 
     for npc in session.simulation.living_world.npcs.values() {
         let p = origin + Vec2::new(npc.position[0] * scale, npc.position[2] * scale);
         let col = if npc.alive {
-            Color32::from_rgb(34, 197, 94)
+            pal.status_ok
         } else {
-            Color32::from_rgb(239, 68, 68)
+            pal.status_err
         };
+        painter.circle_filled(
+            p,
+            7.5,
+            Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 44),
+        );
         painter.circle_filled(p, 4.0, col);
         if resp.clicked()
             && let Some(click_pos) = resp.interact_pointer_pos()
-            && click_pos.distance(p) < 10.0
+            && click_pos.distance(p) < 12.0
         {
             state.observer.selected_npc = Some(npc.id);
         }
@@ -514,7 +567,7 @@ fn render_world_observer(ui: &mut Ui, session: &mut EngineSession, state: &mut E
 
     for grp in session.simulation.living_world.population_groups.values() {
         let p = origin + Vec2::new(grp.position[0] * scale, grp.position[2] * scale);
-        painter.circle_filled(p, 6.0, Color32::from_rgb(229, 153, 52));
+        painter.circle_filled(p, 6.5, pal.accent_primary);
     }
 
     for caravan in session.simulation.living_world.caravans.values() {
@@ -522,10 +575,30 @@ fn render_world_observer(ui: &mut Ui, session: &mut EngineSession, state: &mut E
         let col = if caravan.alive {
             Color32::from_rgb(168, 85, 247)
         } else {
-            Color32::from_rgb(100, 116, 139)
+            pal.text_muted
         };
-        painter.circle_filled(p, 5.0, col);
+        painter.circle_filled(p, 5.5, col);
     }
+
+    // Floating legend pill inside radar corner
+    let legend_rect = Rect::from_min_size(
+        rect.left_top() + Vec2::new(10.0, 10.0),
+        Vec2::new(260.0, 24.0),
+    );
+    painter.rect_filled(legend_rect, CornerRadius::same(6), pal.hud_glass);
+    painter.rect_stroke(
+        legend_rect,
+        CornerRadius::same(6),
+        Stroke::new(1.0, pal.border_subtle),
+        egui::StrokeKind::Inside,
+    );
+    painter.text(
+        legend_rect.center(),
+        Align2::CENTER_CENTER,
+        "Cyan: Settlement  |  Green: NPC  |  Amber: Group",
+        FontId::proportional(10.0),
+        pal.text_secondary,
+    );
 
     if let Some(sel) = state.observer.selected_npc
         && let Some(npc) = session.simulation.living_world.npcs.get(&sel)
@@ -624,10 +697,30 @@ fn render_visual_scripting_workspace(
         }
     });
 
+    let pal = state.palette();
     let (rect, _resp) =
-        ui.allocate_exact_size(Vec2::new(ui.available_width(), 320.0), egui::Sense::drag());
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), 350.0), egui::Sense::drag());
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 3.0, Color32::from_rgb(13, 16, 22));
+    painter.rect_filled(rect, CornerRadius::same(8), Color32::from_rgb(10, 13, 19));
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(8),
+        Stroke::new(1.0, pal.border),
+        egui::StrokeKind::Inside,
+    );
+
+    // Subtle dot-grid canvas
+    let step = 24.0;
+    let dot_col = Color32::from_rgba_unmultiplied(148, 163, 184, 28);
+    let mut y = rect.top() + step;
+    while y < rect.bottom() {
+        let mut x = rect.left() + step;
+        while x < rect.right() {
+            painter.circle_filled(Pos2::new(x, y), 1.0, dot_col);
+            x += step;
+        }
+        y += step;
+    }
 
     if let Some(graph) = session
         .simulation
@@ -640,14 +733,14 @@ fn render_visual_scripting_workspace(
                 graph.find_node(&wire.to_node),
             ) {
                 let pa = Pos2::new(
-                    rect.left() + a.position[0] + 150.0,
-                    rect.top() + a.position[1] + 24.0,
+                    rect.left() + a.position[0] + 172.0,
+                    rect.top() + a.position[1] + 40.0,
                 );
                 let pb = Pos2::new(
                     rect.left() + b.position[0],
-                    rect.top() + b.position[1] + 24.0,
+                    rect.top() + b.position[1] + 40.0,
                 );
-                painter.line_segment([pa, pb], Stroke::new(2.0, Color32::from_rgb(56, 189, 248)));
+                paint_bezier_wire(&painter, pa, pb, pal.accent_selection, 2.2);
             }
         }
         for node in &graph.nodes {
@@ -655,29 +748,79 @@ fn render_visual_scripting_workspace(
                 rect.left() + node.position[0],
                 rect.top() + node.position[1],
             );
-            let box_rect = Rect::from_min_size(pos, Vec2::new(150.0, 52.0));
-            painter.rect_filled(box_rect, 4.0, Color32::from_rgb(26, 32, 44));
+            let box_rect = Rect::from_min_size(pos, Vec2::new(172.0, 66.0));
+            let header_col = match node.kind {
+                aurex_scripting::BlueprintNodeKind::EventBeginPlay
+                | aurex_scripting::BlueprintNodeKind::EventTick
+                | aurex_scripting::BlueprintNodeKind::EventInteract
+                | aurex_scripting::BlueprintNodeKind::EventCustom(_) => pal.accent_primary,
+                aurex_scripting::BlueprintNodeKind::Branch
+                | aurex_scripting::BlueprintNodeKind::ForLoop
+                | aurex_scripting::BlueprintNodeKind::DoOnce
+                | aurex_scripting::BlueprintNodeKind::Sequence => pal.accent_selection,
+                _ => pal.status_ok,
+            };
+
+            // Subtle drop shadow
+            painter.rect_filled(
+                box_rect.translate(Vec2::new(0.0, 4.0)),
+                CornerRadius::same(8),
+                Color32::from_rgba_unmultiplied(0, 0, 0, 95),
+            );
+            // Node card body
+            painter.rect_filled(box_rect, CornerRadius::same(8), pal.surface_card);
+            // Colored header bar
+            let header_rect = Rect::from_min_size(pos, Vec2::new(172.0, 23.0));
+            painter.rect_filled(
+                header_rect,
+                CornerRadius {
+                    nw: 8,
+                    ne: 8,
+                    sw: 0,
+                    se: 0,
+                },
+                Color32::from_rgba_unmultiplied(header_col.r(), header_col.g(), header_col.b(), 54),
+            );
+            painter.line_segment(
+                [header_rect.left_bottom(), header_rect.right_bottom()],
+                Stroke::new(1.0, header_col),
+            );
             painter.rect_stroke(
                 box_rect,
-                4.0,
-                Stroke::new(1.0, Color32::from_rgb(56, 189, 248)),
+                CornerRadius::same(8),
+                Stroke::new(1.0, pal.border),
                 egui::StrokeKind::Inside,
             );
+            // Input & Output pin sockets
+            painter.circle_filled(
+                Pos2::new(box_rect.left(), pos.y + 42.0),
+                4.2,
+                pal.accent_selection,
+            );
+            painter.circle_filled(Pos2::new(box_rect.right(), pos.y + 42.0), 4.2, header_col);
+
             painter.text(
-                pos + Vec2::new(8.0, 10.0),
-                egui::Align2::LEFT_TOP,
+                pos + Vec2::new(10.0, 11.5),
+                Align2::LEFT_CENTER,
                 &node.title,
-                egui::FontId::proportional(12.5),
-                Color32::WHITE,
+                FontId::proportional(11.5),
+                pal.text_primary,
+            );
+            painter.text(
+                pos + Vec2::new(10.0, 42.0),
+                Align2::LEFT_CENTER,
+                format!("{} pins", node.pins.len()),
+                FontId::monospace(10.0),
+                pal.text_muted,
             );
         }
     } else {
         painter.text(
             rect.center(),
-            egui::Align2::CENTER_CENTER,
-            "Create or open a Universal Blueprint Graph.",
-            egui::FontId::proportional(13.0),
-            Color32::GRAY,
+            Align2::CENTER_CENTER,
+            "Click 'New Blueprint' above to open the Universal Blueprints 2.0 node graph",
+            FontId::proportional(12.5),
+            pal.text_secondary,
         );
     }
 }

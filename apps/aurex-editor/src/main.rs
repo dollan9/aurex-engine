@@ -173,7 +173,12 @@ fn render_headless_editor_screenshot(args: &EditorArgs, out_path: &Path) -> Engi
                 depth_slice: None,
                 resolve_target: None,
                 ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    load: wgpu::LoadOp::Clear(wgpu::Color {
+                        r: 0.043,
+                        g: 0.055,
+                        b: 0.078,
+                        a: 1.0,
+                    }),
                     store: wgpu::StoreOp::Store,
                 },
             })],
@@ -477,7 +482,12 @@ impl ApplicationHandler for LiveEditorRunner {
                                 depth_slice: None,
                                 resolve_target: None,
                                 ops: wgpu::Operations {
-                                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                                    load: wgpu::LoadOp::Clear(wgpu::Color {
+                                        r: 0.043,
+                                        g: 0.055,
+                                        b: 0.078,
+                                        a: 1.0,
+                                    }),
                                     store: wgpu::StoreOp::Store,
                                 },
                             })],

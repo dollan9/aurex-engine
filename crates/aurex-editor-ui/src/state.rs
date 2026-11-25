@@ -16,6 +16,147 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
+/// High-level workspace domain categories to keep the studio ribbon structured and clean.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum WorkspaceCategory {
+    #[default]
+    Core,
+    CharactersAi,
+    Simulation,
+    Systems,
+    Studio,
+}
+
+impl WorkspaceCategory {
+    #[must_use]
+    pub const fn all() -> &'static [Self] {
+        &[
+            Self::Core,
+            Self::CharactersAi,
+            Self::Simulation,
+            Self::Systems,
+            Self::Studio,
+        ]
+    }
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Core => "Core 3D",
+            Self::CharactersAi => "Characters & NPC",
+            Self::Simulation => "Living World",
+            Self::Systems => "Systems & Media",
+            Self::Studio => "Studio & Build",
+        }
+    }
+
+    #[must_use]
+    pub fn workspaces(self) -> &'static [WorkspaceKind] {
+        match self {
+            Self::Core => &[
+                WorkspaceKind::World,
+                WorkspaceKind::Terrain,
+                WorkspaceKind::Assets,
+                WorkspaceKind::Materials,
+            ],
+            Self::CharactersAi => &[
+                WorkspaceKind::Animation,
+                WorkspaceKind::Characters,
+                WorkspaceKind::NpcEngine,
+                WorkspaceKind::BrainEditor,
+                WorkspaceKind::Creatures,
+                WorkspaceKind::Factions,
+            ],
+            Self::Simulation => &[
+                WorkspaceKind::WorldGenerator,
+                WorkspaceKind::Simulation,
+                WorkspaceKind::WorldObserver,
+            ],
+            Self::Systems => &[
+                WorkspaceKind::Gameplay,
+                WorkspaceKind::VisualScripting,
+                WorkspaceKind::UiDesigner,
+                WorkspaceKind::Audio,
+                WorkspaceKind::Effects,
+                WorkspaceKind::ScriptEditor,
+            ],
+            Self::Studio => &[
+                WorkspaceKind::Project,
+                WorkspaceKind::AiAgents,
+                WorkspaceKind::Profiler,
+                WorkspaceKind::Debugger,
+                WorkspaceKind::Plugins,
+                WorkspaceKind::Build,
+                WorkspaceKind::Settings,
+            ],
+        }
+    }
+}
+
+/// Sorting modes for Project Manager list/cards.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ProjectSortMode {
+    #[default]
+    NameAsc,
+    NameDesc,
+    Template,
+}
+
+impl ProjectSortMode {
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::NameAsc => "Name A-Z",
+            Self::NameDesc => "Name Z-A",
+            Self::Template => "Template",
+        }
+    }
+}
+
+/// Sorting modes for the World Outliner entity hierarchy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OutlinerSortMode {
+    #[default]
+    NameAsc,
+    NameDesc,
+    EnabledFirst,
+    ComponentsDesc,
+}
+
+impl OutlinerSortMode {
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::NameAsc => "A-Z",
+            Self::NameDesc => "Z-A",
+            Self::EnabledFirst => "Active",
+            Self::ComponentsDesc => "Components",
+        }
+    }
+}
+
+/// Category filters for the World Outliner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OutlinerFilterMode {
+    #[default]
+    All,
+    Meshes,
+    Lights,
+    Npcs,
+}
+
+impl OutlinerFilterMode {
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Meshes => "Meshes",
+            Self::Lights => "Lights",
+            Self::Npcs => "NPCs",
+        }
+    }
+}
+
 /// All 26 mandatory Editor Workspaces.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum WorkspaceKind {
@@ -116,6 +257,35 @@ impl WorkspaceKind {
     pub fn backend_status(&self) -> FeatureStatus {
         let _ = self;
         FeatureStatus::Implemented
+    }
+
+    #[must_use]
+    pub fn category(self) -> WorkspaceCategory {
+        match self {
+            Self::World | Self::Terrain | Self::Assets | Self::Materials => WorkspaceCategory::Core,
+            Self::Animation
+            | Self::Characters
+            | Self::NpcEngine
+            | Self::BrainEditor
+            | Self::Creatures
+            | Self::Factions => WorkspaceCategory::CharactersAi,
+            Self::WorldGenerator | Self::Simulation | Self::WorldObserver => {
+                WorkspaceCategory::Simulation
+            }
+            Self::Gameplay
+            | Self::VisualScripting
+            | Self::UiDesigner
+            | Self::Audio
+            | Self::Effects
+            | Self::ScriptEditor => WorkspaceCategory::Systems,
+            Self::Project
+            | Self::AiAgents
+            | Self::Profiler
+            | Self::Debugger
+            | Self::Plugins
+            | Self::Build
+            | Self::Settings => WorkspaceCategory::Studio,
+        }
     }
 
     #[must_use]
@@ -465,6 +635,9 @@ impl Default for WorldObserverState {
 pub struct EditorUiState {
     pub show_project_manager: bool,
     pub pm_section: ProjectManagerSection,
+    pub pm_search: String,
+    pub pm_sort: ProjectSortMode,
+    pub pm_filter_template: Option<ProjectTemplateKind>,
     pub wizard: NewGameWizardState,
     pub open_path_input: String,
     pub duplicate_source_input: String,
@@ -475,10 +648,14 @@ pub struct EditorUiState {
     pub theme_mode: EditorThemeMode,
     pub settings: EngineSettings,
     pub active_workspace: WorkspaceKind,
+    pub active_workspace_category: WorkspaceCategory,
     pub active_specialized: SpecializedEditorKind,
     pub active_bottom_tab: BottomTabKind,
     pub outliner_search: String,
+    pub outliner_sort: OutlinerSortMode,
+    pub outliner_filter: OutlinerFilterMode,
     pub outliner_selected: Option<EntityUuid>,
+    pub viewport_show_hud: bool,
     pub viewport_camera: ViewportCamera,
     pub camera_mode: CameraMode,
     pub render_mode: RenderMode,
@@ -571,6 +748,9 @@ impl Default for EditorUiState {
         Self {
             show_project_manager: true,
             pm_section: ProjectManagerSection::RecentProjects,
+            pm_search: String::new(),
+            pm_sort: ProjectSortMode::NameAsc,
+            pm_filter_template: None,
             wizard: NewGameWizardState::default(),
             open_path_input: String::new(),
             duplicate_source_input: String::new(),
@@ -581,10 +761,14 @@ impl Default for EditorUiState {
             theme_mode: EditorThemeMode::IndustrialDark,
             settings: EngineSettings::default(),
             active_workspace: WorkspaceKind::World,
+            active_workspace_category: WorkspaceCategory::Core,
             active_specialized: SpecializedEditorKind::Inventory,
             active_bottom_tab: BottomTabKind::AssetBrowser,
             outliner_search: String::new(),
+            outliner_sort: OutlinerSortMode::NameAsc,
+            outliner_filter: OutlinerFilterMode::All,
             outliner_selected: None,
+            viewport_show_hud: true,
             viewport_camera: ViewportCamera::default(),
             camera_mode: CameraMode::FreeFly,
             render_mode: RenderMode::Lit,

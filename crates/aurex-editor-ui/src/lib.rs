@@ -7,6 +7,7 @@ pub mod panels;
 pub mod project_manager;
 pub mod state;
 pub mod theme;
+pub mod ui_kit;
 pub mod workspaces;
 pub mod workspaces_media;
 
@@ -20,7 +21,7 @@ use aurex_scripting::{
 };
 use aurex_session::EngineSession;
 use egui::{TextureId, Ui};
-use egui_dock::{DockArea, DockState, Style as DockStyle, TabViewer};
+use egui_dock::{DockArea, DockState, TabViewer};
 use state::{DockTab, EditorUiState, default_dock_state};
 use syntect::highlighting::ThemeSet;
 use syntect::parsing::SyntaxSet;
@@ -67,6 +68,7 @@ impl AurexEditorApp {
     pub fn focus_workspace(&mut self, ws: WorkspaceKind) {
         self.state.show_project_manager = false;
         self.state.active_workspace = ws;
+        self.state.active_workspace_category = ws.category();
         self.last_workspace = ws;
         let target = if ws == WorkspaceKind::World {
             DockTab::Viewport3D
@@ -319,7 +321,7 @@ impl AurexEditorApp {
                         viewport_size_px: &mut self.viewport_size_px,
                     };
                     DockArea::new(&mut self.dock_state)
-                        .style(DockStyle::from_egui(style_arc.as_ref()))
+                        .style(pal.dock_style(style_arc.as_ref()))
                         .show_inside(ui, &mut viewer);
                 }
             });
@@ -373,8 +375,7 @@ fn render_viewport_panel(
     viewport_texture: Option<TextureId>,
     viewport_size_px: &mut [u32; 2],
 ) {
-    panels::render_viewport_header(ui, state);
-    ui.separator();
+    let pal = state.palette();
     let avail = ui.available_size();
     let w = (avail.x.max(128.0) as u32).clamp(128, 2560);
     let h = (avail.y.max(96.0) as u32).clamp(96, 1440);
@@ -392,16 +393,81 @@ fn render_viewport_panel(
             egui::Sense::click_and_drag(),
         );
         ui.painter()
-            .rect_filled(rect, 4.0, egui::Color32::from_rgb(18, 22, 28));
+            .rect_filled(rect, 6.0, egui::Color32::from_rgb(13, 17, 24));
         ui.painter().text(
             rect.center(),
             egui::Align2::CENTER_CENTER,
-            "3D PBR Viewport (Headless / Software Preview)",
+            "Dorex 3D PBR Viewport (Headless Preview)",
             egui::FontId::proportional(14.0),
-            egui::Color32::from_rgb(150, 175, 200),
+            pal.text_secondary,
         );
         resp
     };
+
+    let vp_rect = resp.rect;
+
+    // Floating translucent HUD overlays inside the 3D viewport (top-left controls, top-right telemetry, bottom hints + 3D compass)
+    if state.viewport_show_hud && vp_rect.width() > 260.0 && vp_rect.height() > 150.0 {
+        let top_left_rect = egui::Rect::from_min_size(
+            vp_rect.left_top() + egui::vec2(10.0, 10.0),
+            egui::vec2((vp_rect.width() - 220.0).max(200.0), 34.0),
+        );
+        ui.scope_builder(egui::UiBuilder::new().max_rect(top_left_rect), |ui| {
+            ui_kit::viewport_hud_frame(&pal).show(ui, |ui| {
+                panels::render_viewport_header(ui, state);
+            });
+        });
+
+        let top_right_w = 198.0_f32.min((vp_rect.width() * 0.4).max(120.0));
+        let top_right_rect = egui::Rect::from_min_size(
+            egui::pos2(vp_rect.right() - top_right_w - 10.0, vp_rect.top() + 10.0),
+            egui::vec2(top_right_w, 34.0),
+        );
+        ui.scope_builder(egui::UiBuilder::new().max_rect(top_right_rect), |ui| {
+            ui_kit::viewport_hud_frame(&pal).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let cam = state.viewport_camera.position;
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "XYZ {:.1}, {:.1}, {:.1}",
+                            cam[0], cam[1], cam[2]
+                        ))
+                        .size(10.5)
+                        .monospace()
+                        .color(pal.text_secondary),
+                    );
+                });
+            });
+        });
+
+        // Bottom-left camera navigation hints pill
+        let hint_rect = egui::Rect::from_min_size(
+            egui::pos2(vp_rect.left() + 10.0, vp_rect.bottom() - 32.0),
+            egui::vec2((vp_rect.width() - 96.0).max(120.0), 24.0),
+        );
+        ui.scope_builder(egui::UiBuilder::new().max_rect(hint_rect), |ui| {
+            ui_kit::viewport_hud_frame(&pal).show(ui, |ui| {
+                ui.label(
+                    egui::RichText::new(
+                        "RMB Look  |  WASD Fly  |  MMB Pan  |  Scroll Zoom  |  LMB Pick",
+                    )
+                    .size(10.5)
+                    .color(pal.text_secondary),
+                );
+            });
+        });
+
+        // Bottom-right live 3D orientation compass
+        let compass_center = egui::pos2(vp_rect.right() - 36.0, vp_rect.bottom() - 36.0);
+        ui_kit::paint_viewport_compass(
+            ui.painter(),
+            compass_center,
+            26.0,
+            state.viewport_camera.yaw_deg,
+            state.viewport_camera.pitch_deg,
+            &pal,
+        );
+    }
 
     if resp.hovered() {
         let scroll_y = ui.ctx().input(|i| i.smooth_scroll_delta.y);
