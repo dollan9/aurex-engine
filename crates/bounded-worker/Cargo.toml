@@ -1,0 +1,11 @@
+[package]
+name = "bounded-worker"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Zero-dependency, memory-safe bounded worker pool with semaphore-gated concurrency and backpressure."
+
+[lints]
+workspace = true
+
+[dependencies]

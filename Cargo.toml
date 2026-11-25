@@ -22,6 +22,7 @@ members = [
     "crates/aurex-session",
     "crates/aurex-editor-ui",
     "crates/aurex-acceptance",
+    "crates/bounded-worker",
     "apps/aurex-editor",
     "apps/aurex-cli",
     "apps/aurex-mcp",
