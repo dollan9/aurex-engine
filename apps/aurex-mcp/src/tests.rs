@@ -249,3 +249,74 @@ fn initialize_rejects_missing_or_invalid_protocol_version() {
     );
     assert!(resp_array.get("result").is_none());
 }
+
+#[test]
+fn mcp_tools_call_batch_execute_commits_and_rolls_back() -> EngineResult<()> {
+    let directory = TestDirectory::new()?;
+    let mut session = EngineSession::new(ProjectManager::new(directory.0.join("mcp-batch.json")));
+
+    let created = session.execute(command_request(
+        "project.create",
+        json!({
+            "name": "McpBatchGame",
+            "location": directory.0,
+            "template": "empty_project",
+            "starter_content": false
+        }),
+    ));
+    assert!(created.ok, "{:?}", created.error);
+
+    // Call batch.execute over MCP tools/call (success case)
+    let batch_success = rpc(
+        &mut session,
+        None,
+        "tools/call",
+        json!({
+            "name": "batch.execute",
+            "arguments": {
+                "commands": [
+                    { "command_id": "entity.create", "params": { "name": "McpBatchCubeA" } },
+                    { "command_id": "entity.create", "params": { "name": "McpBatchCubeB" } }
+                ]
+            }
+        }),
+    );
+    assert_eq!(batch_success["result"]["isError"], false);
+    assert_eq!(
+        batch_success["result"]["structuredContent"]["data"]["executed_count"],
+        2
+    );
+    assert_eq!(session.context.ecs_world.entity_count(), 2);
+
+    // Call batch.execute over MCP tools/call (failure & rollback case)
+    let batch_failure = rpc(
+        &mut session,
+        None,
+        "tools/call",
+        json!({
+            "name": "batch.execute",
+            "arguments": {
+                "commands": [
+                    { "command_id": "entity.create", "params": { "name": "McpFailCube" } },
+                    {
+                        "command_id": "entity.transform",
+                        "params": {
+                            "entity_uuid": "00000000-0000-4000-8000-000000000099",
+                            "position": [1.0, 2.0, 3.0]
+                        }
+                    }
+                ]
+            }
+        }),
+    );
+    assert_eq!(batch_failure["result"]["isError"], true);
+    let details = &batch_failure["result"]["structuredContent"]["error"]["details"];
+    assert_eq!(details["reason"], "BATCH_EXECUTION_FAILED");
+    assert_eq!(details["failed_index"], 1);
+    assert_eq!(details["command_id"], "entity.transform");
+    assert_eq!(details["rolled_back"], true);
+
+    // Entity count remains 2 (McpFailCube was rolled back)
+    assert_eq!(session.context.ecs_world.entity_count(), 2);
+    Ok(())
+}

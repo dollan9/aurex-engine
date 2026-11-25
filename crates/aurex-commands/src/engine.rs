@@ -220,7 +220,7 @@ impl CommandContext {
 /// Central dispatcher executing every GUI, CLI, MCP, and API mutation consistently.
 pub struct CommandEngine {
     pub registry: CommandRegistry,
-    active_transaction_snapshot: Option<(Uuid, WorldDocument)>,
+    active_transactions: Vec<(Uuid, WorldDocument)>,
 }
 
 impl Default for CommandEngine {
@@ -234,7 +234,7 @@ impl CommandEngine {
     pub fn new() -> Self {
         Self {
             registry: CommandRegistry::with_builtin_commands(),
-            active_transaction_snapshot: None,
+            active_transactions: Vec::new(),
         }
     }
 
@@ -244,6 +244,7 @@ impl CommandEngine {
         &[
             "engine.status",
             "engine.list_commands",
+            "batch.execute",
             "project.create",
             "project.open",
             "project.inspect",
@@ -285,17 +286,20 @@ impl CommandEngine {
     pub fn begin_transaction(&mut self, ctx: &mut CommandContext) -> Uuid {
         ctx.sync_world_doc_from_ecs();
         let tx = Uuid::now_v7();
-        self.active_transaction_snapshot = Some((tx, ctx.world_doc.clone()));
+        self.active_transactions.push((tx, ctx.world_doc.clone()));
         tx
     }
 
     pub fn commit_transaction(&mut self, tx_id: Uuid) -> EngineResult<()> {
-        match &self.active_transaction_snapshot {
-            Some((active, _)) if *active == tx_id => {
-                self.active_transaction_snapshot = None;
-                Ok(())
-            }
-            _ => Err(EngineError::not_found("Transaction ID not active")),
+        if let Some(pos) = self
+            .active_transactions
+            .iter()
+            .rposition(|(id, _)| *id == tx_id)
+        {
+            self.active_transactions.remove(pos);
+            Ok(())
+        } else {
+            Err(EngineError::not_found("Transaction ID not active"))
         }
     }
 
@@ -304,18 +308,19 @@ impl CommandEngine {
         ctx: &mut CommandContext,
         tx_id: Uuid,
     ) -> EngineResult<()> {
-        match self.active_transaction_snapshot.take() {
-            Some((active, snapshot)) if active == tx_id => {
-                let mut restored = AurexWorld::new();
-                snapshot.apply_to_aurex_world(&mut restored)?;
-                ctx.world_doc = snapshot;
-                ctx.ecs_world = restored;
-                Ok(())
-            }
-            other => {
-                self.active_transaction_snapshot = other;
-                Err(EngineError::not_found("Transaction ID not active"))
-            }
+        if let Some(pos) = self
+            .active_transactions
+            .iter()
+            .rposition(|(id, _)| *id == tx_id)
+        {
+            let (_, snapshot) = self.active_transactions.remove(pos);
+            let mut restored = AurexWorld::new();
+            snapshot.apply_to_aurex_world(&mut restored)?;
+            ctx.world_doc = snapshot;
+            ctx.ecs_world = restored;
+            Ok(())
+        } else {
+            Err(EngineError::not_found("Transaction ID not active"))
         }
     }
 
@@ -324,6 +329,16 @@ impl CommandEngine {
         ctx: &mut CommandContext,
         req: CommandRequest,
         hooks: Option<&mut dyn LiveCommandHooks>,
+    ) -> CommandResponse {
+        self.execute_internal(ctx, req, hooks, true)
+    }
+
+    fn execute_internal(
+        &mut self,
+        ctx: &mut CommandContext,
+        req: CommandRequest,
+        mut hooks: Option<&mut dyn LiveCommandHooks>,
+        record_undo: bool,
     ) -> CommandResponse {
         let start = Instant::now();
         let meta = match self.registry.get(&req.command_id) {
@@ -388,7 +403,11 @@ impl CommandEngine {
             };
         }
 
-        if let Some(h) = hooks
+        if req.command_id == "batch.execute" {
+            return self.execute_batch(ctx, &req, hooks, start, record_undo);
+        }
+
+        if let Some(ref mut h) = hooks
             && let Some(custom_res) = h.handle_custom_command(ctx, &req)
         {
             return match custom_res {
@@ -397,7 +416,7 @@ impl CommandEngine {
             };
         }
 
-        if meta.supports_undo {
+        if record_undo && meta.supports_undo {
             ctx.sync_world_doc_from_ecs();
             ctx.undo_stack
                 .push_snapshot(req.command_id.clone(), ctx.world_doc.clone());
@@ -406,6 +425,183 @@ impl CommandEngine {
         match self.dispatch_builtin(ctx, &req) {
             Ok((data, undo_token)) => self.finish_ok(ctx, &req, start, data, undo_token),
             Err(err) => self.finish_err(ctx, &req, start, err),
+        }
+    }
+
+    fn execute_batch(
+        &mut self,
+        ctx: &mut CommandContext,
+        req: &CommandRequest,
+        mut hooks: Option<&mut dyn LiveCommandHooks>,
+        start: Instant,
+        record_undo: bool,
+    ) -> CommandResponse {
+        let commands_val = match req.params.get("commands").and_then(Value::as_array) {
+            Some(arr) if !arr.is_empty() => arr,
+            _ => {
+                return self.finish_err(
+                    ctx,
+                    req,
+                    start,
+                    EngineError::validation("batch.execute requires a non-empty 'commands' array"),
+                );
+            }
+        };
+
+        // Snapshot pre-batch world state for atomic rollback and single-entry undo.
+        ctx.sync_world_doc_from_ecs();
+        let pre_batch_doc = ctx.world_doc.clone();
+        let tx_id = self.begin_transaction(ctx);
+
+        let mut results = Vec::with_capacity(commands_val.len());
+
+        for (index, item) in commands_val.iter().enumerate() {
+            let cmd_id = item
+                .get("command_id")
+                .or_else(|| item.get("name"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+
+            if cmd_id.is_empty() {
+                let _ = self.rollback_transaction(ctx, tx_id);
+                return self.finish_batch_err(
+                    ctx,
+                    req,
+                    start,
+                    tx_id,
+                    index,
+                    "",
+                    ErrorCode::ValidationFailed,
+                    format!("Command at index {index} is missing 'command_id'"),
+                    None,
+                );
+            }
+
+            let cmd_params = item
+                .get("params")
+                .or_else(|| item.get("arguments"))
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+
+            let dry_run = item
+                .get("dry_run")
+                .and_then(Value::as_bool)
+                .unwrap_or(req.dry_run);
+
+            let agent_id = item
+                .get("agent_id")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned)
+                .or_else(|| req.agent_id.clone());
+
+            let child_req = CommandRequest {
+                command_id: cmd_id.clone(),
+                params: cmd_params,
+                dry_run,
+                agent_id,
+                transaction_id: Some(tx_id),
+            };
+
+            // Execute child command without individual undo recording.
+            let child_hooks = hooks
+                .as_mut()
+                .map(|h| &mut **h as &mut dyn LiveCommandHooks);
+            let child_resp = self.execute_internal(ctx, child_req, child_hooks, false);
+
+            if !child_resp.ok {
+                // Roll back entire transaction on first error.
+                let _ = self.rollback_transaction(ctx, tx_id);
+                let (err_code, err_msg, err_details) = if let Some(e) = child_resp.error {
+                    (e.code, e.message, e.details)
+                } else {
+                    (
+                        ErrorCode::InternalError,
+                        "Child command failed without error details".to_string(),
+                        None,
+                    )
+                };
+                return self.finish_batch_err(
+                    ctx,
+                    req,
+                    start,
+                    tx_id,
+                    index,
+                    &cmd_id,
+                    err_code,
+                    format!("Batch execution failed at index {index} ('{cmd_id}'): {err_msg}"),
+                    err_details,
+                );
+            }
+
+            results.push(json!({
+                "command_id": child_resp.command_id,
+                "data": child_resp.data,
+            }));
+        }
+
+        // All commands succeeded: commit transaction and sync final world document.
+        let _ = self.commit_transaction(tx_id);
+        ctx.sync_world_doc_from_ecs();
+
+        // Push a single undo snapshot for the whole batch if undo tracking is enabled.
+        if record_undo {
+            ctx.undo_stack
+                .push_snapshot(req.command_id.clone(), pre_batch_doc);
+        }
+
+        let data = json!({
+            "executed_count": results.len(),
+            "transaction_id": tx_id.to_string(),
+            "results": results,
+        });
+
+        self.finish_ok(ctx, req, start, data, Some(tx_id))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_batch_err(
+        &self,
+        ctx: &mut CommandContext,
+        req: &CommandRequest,
+        start: Instant,
+        tx_id: Uuid,
+        failed_index: usize,
+        command_id: &str,
+        err_code: ErrorCode,
+        message: String,
+        child_details: Option<Value>,
+    ) -> CommandResponse {
+        let err_info = CommandErrorInfo {
+            code: err_code,
+            message: message.clone(),
+            details: Some(json!({
+                "reason": "BATCH_EXECUTION_FAILED",
+                "failed_index": failed_index,
+                "command_id": command_id,
+                "transaction_id": tx_id.to_string(),
+                "rolled_back": true,
+                "child_error": child_details,
+            })),
+        };
+        ctx.audit_log.record(
+            req.agent_id.as_deref(),
+            &req.command_id,
+            req.dry_run,
+            false,
+            message,
+        );
+        CommandResponse {
+            ok: false,
+            command_id: req.command_id.clone(),
+            data: json!({
+                "rolled_back": true,
+                "transaction_id": tx_id.to_string(),
+                "executed_count": failed_index,
+            }),
+            error: Some(err_info),
+            undo_token: None,
+            duration_us: start.elapsed().as_micros() as u64,
         }
     }
 
@@ -517,6 +713,9 @@ impl CommandEngine {
                     "commands": self.registry.list(),
                 }),
                 None,
+            )),
+            "batch.execute" => Err(EngineError::validation(
+                "batch.execute must be executed via CommandEngine::execute",
             )),
             "project.create" => {
                 let name = req_str(p, "name")?;

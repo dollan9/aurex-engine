@@ -239,6 +239,54 @@ fn builtin_commands() -> Vec<CommandMetadata> {
             json!({}),
         ),
         def(
+            "batch.execute",
+            "Batch",
+            "Execute a batch of commands atomically inside a single transaction with automatic rollback on error.",
+            CommandPermission::SceneWrite,
+            true,
+            true,
+            json!({
+                "commands": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "command_id": non_empty_str(),
+                            "name": non_empty_str(),
+                            "params": { "type": "object" },
+                            "arguments": { "type": "object" },
+                            "dry_run": { "type": "boolean" },
+                            "agent_id": { "type": "string" }
+                        },
+                        "required": ["command_id"]
+                    },
+                    "minItems": 1
+                }
+            }),
+            &["commands"],
+            json!({
+                "executed_count": { "type": "integer" },
+                "transaction_id": { "type": "string" },
+                "results": {
+                    "type": "array",
+                    "items": { "type": "object" }
+                }
+            }),
+            &["executed_count", "transaction_id", "results"],
+            json!({
+                "commands": [
+                    {
+                        "command_id": "entity.create",
+                        "params": { "name": "BatchCubeA", "position": [0.0, 0.0, 0.0], "primitive": "cube" }
+                    },
+                    {
+                        "command_id": "entity.create",
+                        "params": { "name": "BatchCubeB", "position": [2.0, 0.0, 0.0], "primitive": "cube" }
+                    }
+                ]
+            }),
+        ),
+        def(
             "project.create",
             "Project",
             "Create a new standalone Aurex game project on disk.",
