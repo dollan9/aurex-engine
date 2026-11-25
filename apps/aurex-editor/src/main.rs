@@ -20,9 +20,9 @@ use winit::window::{Window, WindowId};
 
 #[derive(Debug, Parser)]
 #[command(
-    name = "aurex-editor",
+    name = "dorex-editor",
     version,
-    about = "Aurex Engine Native Desktop Editor"
+    about = "Dorex Engine Native Desktop Editor"
 )]
 struct EditorArgs {
     /// Optional project directory to open immediately, bypassing Project Manager.
@@ -269,7 +269,7 @@ impl ApplicationHandler for LiveEditorRunner {
             return;
         }
         let attrs = Window::default_attributes()
-            .with_title("Aurex Engine")
+            .with_title("Dorex Engine")
             .with_inner_size(winit::dpi::LogicalSize::new(1440.0, 900.0));
         let Ok(window) = event_loop.create_window(attrs) else {
             event_loop.exit();
@@ -542,14 +542,14 @@ fn run() -> EngineResult<()> {
             app.render_ui(ui);
         });
         out.textures_delta.clear();
-        println!("aurex-editor smoke_test: ok");
+        println!("dorex-editor smoke_test: ok");
         return Ok(());
     }
 
     if let Some(out_path) = &args.headless_screenshot {
         render_headless_editor_screenshot(&args, out_path)?;
         println!(
-            "aurex-editor headless_screenshot saved: {}",
+            "dorex-editor headless_screenshot saved: {}",
             out_path.display()
         );
         return Ok(());
@@ -587,7 +587,7 @@ fn main() {
         .with_env_filter(EnvFilter::from_default_env())
         .try_init();
     if let Err(err) = run() {
-        eprintln!("aurex-editor error: {err}");
+        eprintln!("dorex-editor error: {err}");
         std::process::exit(1);
     }
 }

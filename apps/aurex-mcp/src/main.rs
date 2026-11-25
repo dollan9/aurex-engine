@@ -15,7 +15,7 @@ use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
 
 #[derive(Debug, Parser)]
-#[command(name = "aurex-mcp", version, about = "Aurex Engine Native MCP Server")]
+#[command(name = "dorex-mcp", version, about = "Dorex Engine Native MCP Server")]
 struct McpArgs {
     /// Optional project root to load at startup.
     #[arg(long)]
@@ -68,7 +68,7 @@ fn handle_rpc(
                     "resources": { "subscribe": false, "listChanged": false }
                 },
                 "serverInfo": {
-                    "name": "aurex-mcp",
+                    "name": "dorex-mcp",
                     "version": env!("CARGO_PKG_VERSION")
                 }
             })),
@@ -241,7 +241,7 @@ fn run_mcp() -> EngineResult<()> {
 
 fn main() {
     if let Err(err) = run_mcp() {
-        eprintln!("aurex-mcp error: {err}");
+        eprintln!("dorex-mcp error: {err}");
         std::process::exit(1);
     }
 }

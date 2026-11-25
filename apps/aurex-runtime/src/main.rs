@@ -17,9 +17,9 @@ use tracing_subscriber::EnvFilter;
 
 #[derive(Debug, Parser)]
 #[command(
-    name = "aurex-runtime",
+    name = "dorex-runtime",
     version,
-    about = "Aurex Standalone Game Runtime"
+    about = "Dorex Engine Standalone Game Runtime"
 )]
 struct RuntimeArgs {
     /// Path to exported or standalone project directory containing aurex.project.toml.
@@ -131,7 +131,7 @@ fn main() {
         .with_env_filter(EnvFilter::from_default_env())
         .try_init();
     if let Err(err) = run() {
-        eprintln!("aurex-runtime error: {err}");
+        eprintln!("dorex-runtime error: {err}");
         std::process::exit(1);
     }
 }

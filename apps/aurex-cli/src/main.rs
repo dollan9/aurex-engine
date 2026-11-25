@@ -21,7 +21,7 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 #[derive(Debug, Parser)]
-#[command(name = "aurex", version, about = "Aurex Game Engine Native CLI")]
+#[command(name = "dorex", version, about = "Dorex Engine Native CLI")]
 struct Cli {
     /// Emit structured JSON output.
     #[arg(long, global = true)]

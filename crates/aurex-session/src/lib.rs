@@ -763,19 +763,24 @@ impl LiveSimulationState {
         let save_db_path = out_dir.join("worlds/initial.aurex_save.db");
         let _save_engine = SaveEngine::open_or_create(&save_db_path)?;
 
-        // Locate compiled aurex-runtime binary if present on the machine.
+        // Locate compiled dorex-runtime binary (inside AppImage, local install, or workspace target).
         let mut executable_copied = false;
         let mut status_note = String::new();
         if platform == "linux_x64" {
-            let candidates = [
+            let mut candidates: Vec<PathBuf> = Vec::new();
+            if let Ok(appdir) = std::env::var("APPDIR") {
+                candidates.push(PathBuf::from(appdir).join("usr/bin/dorex-runtime"));
+            }
+            candidates.extend([
+                PathBuf::from("/home/dollan/.local/bin/dorex-runtime"),
+                PathBuf::from(
+                    "/home/dollan/Workspace/Development/aurex-engine/target/release/dorex-runtime",
+                ),
+                PathBuf::from(
+                    "/home/dollan/Workspace/Development/aurex-engine/target/debug/dorex-runtime",
+                ),
                 PathBuf::from("/home/dollan/.local/bin/aurex-runtime"),
-                PathBuf::from(
-                    "/home/dollan/Workspace/Development/aurex-engine/target/release/aurex-runtime",
-                ),
-                PathBuf::from(
-                    "/home/dollan/Workspace/Development/aurex-engine/target/debug/aurex-runtime",
-                ),
-            ];
+            ]);
             for cand in candidates {
                 if cand.exists() {
                     let dst = out_dir.join(manifest.name.to_lowercase().replace(' ', "_"));
@@ -787,7 +792,7 @@ impl LiveSimulationState {
                 }
             }
             if !executable_copied {
-                status_note = "Packaged data bundle; build aurex-runtime binary to copy executable"
+                status_note = "Packaged data bundle; build dorex-runtime binary to copy executable"
                     .to_string();
             }
         } else {

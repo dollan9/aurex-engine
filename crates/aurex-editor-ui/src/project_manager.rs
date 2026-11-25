@@ -28,7 +28,7 @@ pub fn render_project_manager(
         )
         .show(ui, |ui| {
             ui.label(
-                RichText::new("AUREX ENGINE")
+                RichText::new("DOREX ENGINE")
                     .strong()
                     .size(16.0)
                     .color(pal.accent_primary),
@@ -152,8 +152,8 @@ pub fn render_project_manager(
                 }
                 ProjectManagerSection::AiConnections => {
                     ui.label("Local AI & Tooling Endpoints (Local-Only by Default):");
-                    ui.monospace("CLI Binary: aurex");
-                    ui.monospace("MCP Server: aurex-mcp (JSON-RPC 2.0 over stdio)");
+                    ui.monospace("CLI Binary: dorex");
+                    ui.monospace("MCP Server: dorex-mcp (JSON-RPC 2.0 over stdio)");
                     ui.monospace(format!("IPC Endpoint: ~/.local/state/aurex-engine/ipc.json (port {})", state.settings.ipc_port));
                 }
                 ProjectManagerSection::Documentation => {

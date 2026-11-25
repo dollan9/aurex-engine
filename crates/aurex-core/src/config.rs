@@ -61,7 +61,7 @@ impl Default for EngineSettings {
     fn default() -> Self {
         Self {
             theme: "industrial_dark".to_string(),
-            default_projects_dir: "/home/dollan/Workspace/AurexProjects".to_string(),
+            default_projects_dir: "/home/dollan/Workspace/DorexProjects".to_string(),
             auto_save_interval_secs: 120,
             vsync: true,
             render_profile: RenderingProfile::Balanced,

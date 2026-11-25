@@ -219,7 +219,7 @@ pub fn render_menu_bar(
                 });
 
                 ui.menu_button("Help", |ui| {
-                    ui.label("Aurex Engine v0.1.0");
+                    ui.label(format!("Dorex Engine v{}", env!("CARGO_PKG_VERSION")));
                     ui.label("Press Ctrl+P for Command Palette");
                 });
             });
@@ -1029,7 +1029,7 @@ pub fn render_bottom_deck(ui: &mut Ui, session: &mut EngineSession, state: &mut 
             }
         }
         BottomTabKind::Terminal => {
-            ui.monospace("Integrated command runner active. Use Console tab or `aurex` CLI.");
+            ui.monospace("Integrated command runner active. Use Console tab or `dorex` CLI.");
         }
         BottomTabKind::BuildOutput => {
             if state.build_output_logs.is_empty() {
