@@ -3,7 +3,7 @@
 `aurex-mcp` implements JSON-RPC 2.0 Model Context Protocol over `stdio` (with optional `--ipc` live editor forwarding and `--self-test` verification).
 
 ## Protocol Methods
-- `initialize`: Returns `protocolVersion: "2024-11-05"`, server capabilities (`tools`, `resources`), and server metadata.
+- `initialize`: Negotiates `protocolVersion` (supports `2024-11-05`, `2024-10-07`, and `latest`, counter-offering `2024-11-05` for unknown version strings), returns server capabilities (`tools`, `resources`), and server metadata.
 - `tools/list`: Returns all 60 registered `CommandEngine` tools with JSON `inputSchema` definitions.
 - `tools/call`: Invokes any tool locally inside `EngineSession` or forwards to the live `aurex-editor` via authenticated local loopback IPC when `--ipc` is active.
 - `resources/list` & `resources/read`: Exposes `aurex://engine/commands` (JSON registry) and `aurex://engine/world` (live serialized `WorldDocument`).

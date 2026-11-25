@@ -142,3 +142,110 @@ fn ipc_rejects_a_headless_project_flag_and_unknown_resource() {
     assert_eq!(response["error"]["code"], -32002);
     assert!(response.get("result").is_none());
 }
+
+#[test]
+fn initialize_negotiates_supported_protocol_versions() {
+    let mut session = EngineSession::new(ProjectManager::new("test.json"));
+
+    // Default current version
+    let resp = rpc(
+        &mut session,
+        None,
+        "initialize",
+        json!({ "protocolVersion": "2024-11-05" }),
+    );
+    assert_eq!(resp["result"]["protocolVersion"], "2024-11-05");
+    assert!(resp["result"]["capabilities"]["tools"].is_object());
+    assert_eq!(resp["result"]["serverInfo"]["name"], "dorex-mcp");
+    assert!(resp.get("error").is_none());
+
+    // Alternative supported version
+    let resp_alt = rpc(
+        &mut session,
+        None,
+        "initialize",
+        json!({ "protocolVersion": "2024-10-07" }),
+    );
+    assert_eq!(resp_alt["result"]["protocolVersion"], "2024-10-07");
+    assert!(resp_alt.get("error").is_none());
+
+    // 'latest' negotiation alias
+    let resp_latest = rpc(
+        &mut session,
+        None,
+        "initialize",
+        json!({ "protocolVersion": "latest" }),
+    );
+    assert_eq!(resp_latest["result"]["protocolVersion"], "2024-11-05");
+    assert!(resp_latest.get("error").is_none());
+}
+
+#[test]
+fn initialize_counter_offers_default_for_unknown_protocol_version() {
+    let mut session = EngineSession::new(ProjectManager::new("test.json"));
+
+    // Unknown past version string counter-offers DEFAULT_PROTOCOL_VERSION
+    let resp = rpc(
+        &mut session,
+        None,
+        "initialize",
+        json!({ "protocolVersion": "2023-01-01" }),
+    );
+    assert!(resp.get("error").is_none());
+    assert_eq!(resp["result"]["protocolVersion"], DEFAULT_PROTOCOL_VERSION);
+
+    // Arbitrary unsupported future version string counter-offers DEFAULT_PROTOCOL_VERSION
+    let resp_future = rpc(
+        &mut session,
+        None,
+        "initialize",
+        json!({ "protocolVersion": "9999-12-31" }),
+    );
+    assert!(resp_future.get("error").is_none());
+    assert_eq!(
+        resp_future["result"]["protocolVersion"],
+        DEFAULT_PROTOCOL_VERSION
+    );
+}
+
+#[test]
+fn initialize_rejects_missing_or_invalid_protocol_version() {
+    let mut session = EngineSession::new(ProjectManager::new("test.json"));
+
+    // Missing protocolVersion in params
+    let resp_missing = rpc(&mut session, None, "initialize", json!({}));
+    assert_eq!(resp_missing["error"]["code"], -32602);
+    assert_eq!(
+        resp_missing["error"]["data"]["reason"],
+        "MISSING_PROTOCOL_VERSION"
+    );
+    assert!(resp_missing.get("result").is_none());
+
+    // Invalid type (integer)
+    let resp_invalid = rpc(
+        &mut session,
+        None,
+        "initialize",
+        json!({ "protocolVersion": 42 }),
+    );
+    assert_eq!(resp_invalid["error"]["code"], -32602);
+    assert_eq!(
+        resp_invalid["error"]["data"]["reason"],
+        "INVALID_PROTOCOL_VERSION_TYPE"
+    );
+    assert!(resp_invalid.get("result").is_none());
+
+    // Invalid type (array is not part of initialize schema)
+    let resp_array = rpc(
+        &mut session,
+        None,
+        "initialize",
+        json!({ "protocolVersion": ["2024-11-05"] }),
+    );
+    assert_eq!(resp_array["error"]["code"], -32602);
+    assert_eq!(
+        resp_array["error"]["data"]["reason"],
+        "INVALID_PROTOCOL_VERSION_TYPE"
+    );
+    assert!(resp_array.get("result").is_none());
+}
