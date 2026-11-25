@@ -4,7 +4,7 @@
 //! Exposes every registered CommandEngine tool over JSON-RPC 2.0 (stdio default,
 //! optional live editor IPC forwarding). Local-only access by default.
 
-use aurex_commands::{CommandRequest, IpcClient, IpcServer};
+use aurex_commands::{CommandRequest, CommandResponse, IpcClient, IpcServer};
 use aurex_core::EngineResult;
 use aurex_project::ProjectManager;
 use aurex_session::EngineSession;
@@ -17,12 +17,12 @@ use std::path::PathBuf;
 #[derive(Debug, Parser)]
 #[command(name = "dorex-mcp", version, about = "Dorex Engine Native MCP Server")]
 struct McpArgs {
-    /// Optional project root to load at startup.
+    /// Project root to load in headless mode.
     #[arg(long)]
     project: Option<PathBuf>,
 
-    /// Forward tool calls to an active Aurex Editor instance via local loopback IPC.
-    #[arg(long)]
+    /// Require the live editor for tool calls and world snapshots.
+    #[arg(long, conflicts_with = "project")]
     ipc: bool,
 
     /// Run built-in protocol self-test and exit 0.
@@ -50,10 +50,67 @@ struct JsonRpcResponse {
     error: Option<Value>,
 }
 
+impl JsonRpcResponse {
+    fn failure(id: Value, error: Value) -> Self {
+        Self {
+            jsonrpc: "2.0",
+            id,
+            result: None,
+            error: Some(error),
+        }
+    }
+}
+
+fn command_request(command_id: &str, params: Value) -> CommandRequest {
+    CommandRequest {
+        command_id: command_id.to_owned(),
+        params,
+        dry_run: false,
+        agent_id: Some("mcp-client".to_owned()),
+        transaction_id: None,
+    }
+}
+
+fn send_live(ipc_path: &PathBuf, request: CommandRequest) -> Result<CommandResponse, Value> {
+    IpcClient::try_send(ipc_path, request).map_err(|err| {
+        json!({
+            "code": -32000,
+            "message": format!("Live editor IPC failed: {err}"),
+            "data": { "reason": "TARGET_UNAVAILABLE" }
+        })
+    })
+}
+
+fn read_live_world(ipc_path: &PathBuf) -> Result<String, Value> {
+    let response = send_live(ipc_path, command_request("world.inspect", json!({})))?;
+    if !response.ok {
+        return Err(json!({
+            "code": -32000,
+            "message": "Live editor could not read the world snapshot",
+            "data": response.error
+        }));
+    }
+    let world = response
+        .data
+        .get("world")
+        .filter(|value| value.is_object())
+        .ok_or_else(|| {
+            json!({
+                "code": -32603,
+                "message": "Live editor returned an invalid world snapshot"
+            })
+        })?;
+    serde_json::to_string_pretty(world).map_err(|err| {
+        json!({
+            "code": -32603,
+            "message": format!("Could not serialize the live world snapshot: {err}")
+        })
+    })
+}
+
 fn handle_rpc(
     session: &mut EngineSession,
-    use_ipc: bool,
-    ipc_path: &PathBuf,
+    ipc_path: Option<&PathBuf>,
     req: JsonRpcRequest,
 ) -> Option<JsonRpcResponse> {
     let id = req.id?;
@@ -96,35 +153,17 @@ fn handle_rpc(
             })
         }
         "tools/call" => {
-            let name = req
-                .params
-                .get("name")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
+            let name = req.params.get("name").and_then(Value::as_str).unwrap_or("");
             let arguments = req
                 .params
                 .get("arguments")
                 .cloned()
                 .unwrap_or_else(|| json!({}));
-            let cmd_req = CommandRequest {
-                command_id: name,
-                params: arguments,
-                dry_run: false,
-                agent_id: Some("mcp-client".to_string()),
-                transaction_id: None,
-            };
-            let cmd_resp = if use_ipc && ipc_path.exists() {
-                match IpcClient::try_send(ipc_path, cmd_req) {
+            let cmd_req = command_request(name, arguments);
+            let cmd_resp = if let Some(ipc_path) = ipc_path {
+                match send_live(ipc_path, cmd_req) {
                     Ok(r) => r,
-                    Err(e) => {
-                        return Some(JsonRpcResponse {
-                            jsonrpc: "2.0",
-                            id,
-                            result: None,
-                            error: Some(json!({ "code": -32000, "message": e.to_string() })),
-                        });
-                    }
+                    Err(error) => return Some(JsonRpcResponse::failure(id, error)),
                 }
             } else {
                 session.execute(cmd_req)
@@ -155,11 +194,32 @@ fn handle_rpc(
         }),
         "resources/read" => {
             let uri = req.params.get("uri").and_then(Value::as_str).unwrap_or("");
-            let text = if uri == "aurex://engine/commands" {
-                serde_json::to_string_pretty(&session.engine.registry.list()).unwrap_or_default()
-            } else {
-                session.context.sync_world_doc_from_ecs();
-                serde_json::to_string_pretty(&session.context.world_doc).unwrap_or_default()
+            let text = match uri {
+                "aurex://engine/commands" => {
+                    serde_json::to_string_pretty(&session.engine.registry.list())
+                        .unwrap_or_default()
+                }
+                "aurex://engine/world" => {
+                    if let Some(ipc_path) = ipc_path {
+                        match read_live_world(ipc_path) {
+                            Ok(text) => text,
+                            Err(error) => return Some(JsonRpcResponse::failure(id, error)),
+                        }
+                    } else {
+                        session.context.sync_world_doc_from_ecs();
+                        serde_json::to_string_pretty(&session.context.world_doc).unwrap_or_default()
+                    }
+                }
+                _ => {
+                    return Some(JsonRpcResponse::failure(
+                        id,
+                        json!({
+                            "code": -32002,
+                            "message": "Resource not found",
+                            "data": { "uri": uri }
+                        }),
+                    ));
+                }
             };
             Some(JsonRpcResponse {
                 jsonrpc: "2.0",
@@ -187,13 +247,12 @@ fn run_mcp() -> EngineResult<()> {
     if let Some(proj) = &args.project {
         session.context.open_project_at(proj)?;
     }
-    let ipc_path = IpcServer::default_endpoint_path();
+    let ipc_path = args.ipc.then(IpcServer::default_endpoint_path);
 
     if args.self_test {
         let init = handle_rpc(
             &mut session,
-            false,
-            &ipc_path,
+            None,
             JsonRpcRequest {
                 jsonrpc: Some("2.0".into()),
                 id: Some(json!(1)),
@@ -203,8 +262,7 @@ fn run_mcp() -> EngineResult<()> {
         );
         let list = handle_rpc(
             &mut session,
-            false,
-            &ipc_path,
+            None,
             JsonRpcRequest {
                 jsonrpc: Some("2.0".into()),
                 id: Some(json!(2)),
@@ -230,7 +288,7 @@ fn run_mcp() -> EngineResult<()> {
             continue;
         }
         if let Ok(req) = serde_json::from_str::<JsonRpcRequest>(trimmed)
-            && let Some(resp) = handle_rpc(&mut session, args.ipc, &ipc_path, req)
+            && let Some(resp) = handle_rpc(&mut session, ipc_path.as_ref(), req)
         {
             writeln!(stdout, "{}", serde_json::to_string(&resp)?)?;
             stdout.flush()?;
@@ -245,3 +303,6 @@ fn main() {
         std::process::exit(1);
     }
 }
+
+#[cfg(test)]
+mod tests;
