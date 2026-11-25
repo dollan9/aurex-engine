@@ -8,8 +8,9 @@
 - `tools/call`: Invokes any tool locally inside `EngineSession` or forwards to the live `aurex-editor` via authenticated local loopback IPC when `--ipc` is active.
 - `resources/list` & `resources/read`: Exposes `aurex://engine/commands` (JSON registry) and `aurex://engine/world` (live serialized `WorldDocument`).
 
-## Registered MCP Tools (60 Total)
+## Registered MCP Tools (61 Total)
 - **Engine & Performance**: `engine.status`, `engine.list_commands`, `performance.profile`
+- **Batch Transactions**: `batch.execute`
 - **Project**: `project.create`, `project.open`, `project.inspect`, `project.duplicate`, `project.rename`, `project.delete`, `project.validate`
 - **World, Prefabs, Saves & Terrain**: `world.create`, `world.open`, `world.save`, `world.inspect`, `world.generate`, `prefab.create`, `prefab.instantiate`, `save.snapshot`, `save.restore`, `terrain.sculpt`
 - **Entity & Component**: `entity.create`, `entity.delete`, `entity.duplicate`, `entity.reparent`, `entity.transform`, `entity.add_component`, `entity.remove_component`, `entity.set_property`, `entity.inspect`, `component.register`, `component.list`
