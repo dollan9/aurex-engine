@@ -416,14 +416,20 @@ impl CommandEngine {
             };
         }
 
-        if record_undo && meta.supports_undo {
-            ctx.sync_world_doc_from_ecs();
-            ctx.undo_stack
-                .push_snapshot(req.command_id.clone(), ctx.world_doc.clone());
-        }
+        let pre_doc = if record_undo && meta.supports_undo {
+            Some(ctx.world_doc.clone())
+        } else {
+            None
+        };
 
         match self.dispatch_builtin(ctx, &req) {
-            Ok((data, undo_token)) => self.finish_ok(ctx, &req, start, data, undo_token),
+            Ok((data, undo_token)) => {
+                if let Some(pre) = pre_doc {
+                    ctx.undo_stack
+                        .record_diff(req.command_id.clone(), &pre, &ctx.world_doc);
+                }
+                self.finish_ok(ctx, &req, start, data, undo_token)
+            }
             Err(err) => self.finish_err(ctx, &req, start, err),
         }
     }
@@ -449,7 +455,6 @@ impl CommandEngine {
         };
 
         // Snapshot pre-batch world state for atomic rollback and single-entry undo.
-        ctx.sync_world_doc_from_ecs();
         let pre_batch_doc = ctx.world_doc.clone();
         let tx_id = self.begin_transaction(ctx);
 
@@ -540,14 +545,12 @@ impl CommandEngine {
             }));
         }
 
-        // All commands succeeded: commit transaction and sync final world document.
+        // All commands succeeded: commit transaction and record single-entry batch delta.
         let _ = self.commit_transaction(tx_id);
-        ctx.sync_world_doc_from_ecs();
 
-        // Push a single undo snapshot for the whole batch if undo tracking is enabled.
         if record_undo {
             ctx.undo_stack
-                .push_snapshot(req.command_id.clone(), pre_batch_doc);
+                .record_diff(req.command_id.clone(), &pre_batch_doc, &ctx.world_doc);
         }
 
         let data = json!({
@@ -1260,24 +1263,20 @@ impl CommandEngine {
                 ))
             }
             "editor.undo" => {
-                ctx.sync_world_doc_from_ecs();
-                if let Some((label, prev)) = ctx.undo_stack.undo(&ctx.world_doc) {
-                    let mut restored = AurexWorld::new();
-                    prev.apply_to_aurex_world(&mut restored)?;
-                    ctx.world_doc = prev;
-                    ctx.ecs_world = restored;
+                if let Some(label) = ctx
+                    .undo_stack
+                    .undo_in_place(&mut ctx.world_doc, &mut ctx.ecs_world)?
+                {
                     Ok((json!({ "undone": true, "label": label }), None))
                 } else {
                     Ok((json!({ "undone": false }), None))
                 }
             }
             "editor.redo" => {
-                ctx.sync_world_doc_from_ecs();
-                if let Some((label, next_doc)) = ctx.undo_stack.redo(&ctx.world_doc) {
-                    let mut restored = AurexWorld::new();
-                    next_doc.apply_to_aurex_world(&mut restored)?;
-                    ctx.world_doc = next_doc;
-                    ctx.ecs_world = restored;
+                if let Some(label) = ctx
+                    .undo_stack
+                    .redo_in_place(&mut ctx.world_doc, &mut ctx.ecs_world)?
+                {
                     Ok((json!({ "redone": true, "label": label }), None))
                 } else {
                     Ok((json!({ "redone": false }), None))
