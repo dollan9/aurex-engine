@@ -1,10 +1,10 @@
 #![forbid(unsafe_code)]
 
 use crate::importer::{
-    classify_extension, compress_and_write_zstd, convert_via_blender, current_unix_secs,
-    parse_gltf_to_mesh_data, parse_image_to_texture_data, parse_obj_to_mesh_data,
-    read_and_decompress_zstd, read_meta_sidecar, sha256_hex, validate_audio_bytes,
-    write_meta_sidecar,
+    classify_extension, convert_via_blender, current_unix_secs, parse_gltf_to_mesh_data,
+    parse_image_to_texture_data, parse_obj_to_mesh_data, read_cached_mesh_zstd,
+    read_cached_texture_zstd, read_meta_sidecar, sha256_hex, validate_audio_bytes,
+    write_cached_mesh_zstd, write_cached_texture_zstd, write_meta_sidecar,
 };
 use crate::types::{AssetKind, AssetMetadata, MeshData, TextureData};
 use aurex_core::{AssetId, EngineError, EngineResult, ErrorCode};
@@ -59,8 +59,8 @@ impl AssetDatabase {
         Ok(db)
     }
 
-    /// Persist the asset database index and all `.meta.ron` sidecar files to disk.
-    pub fn save(&self) -> EngineResult<()> {
+    /// Persist only the `.aurex_cache/asset_db.ron` index without rewriting unrelated `.meta.ron` sidecars.
+    pub fn save_index(&self) -> EngineResult<()> {
         let project_root = self.require_project_root()?;
         ensure_asset_directories(project_root)?;
 
@@ -73,6 +73,13 @@ impl AssetDatabase {
                 )
             })?;
         fs::write(project_root.join(ASSET_DB_REL_PATH), ron_str)?;
+        Ok(())
+    }
+
+    /// Persist the asset database index and all `.meta.ron` sidecar files to disk.
+    pub fn save(&self) -> EngineResult<()> {
+        let project_root = self.require_project_root()?;
+        self.save_index()?;
 
         for meta in self.assets.values() {
             let sidecar_path = sidecar_path_for(project_root, &meta.relative_path);
@@ -120,15 +127,19 @@ impl AssetDatabase {
             && let Some(existing) = self.assets.get_mut(&existing_id)
             && project_root.join(&existing.relative_path).exists()
         {
+            let mut tags_changed = false;
             for tag in tags {
                 if !existing.tags.contains(&tag) {
                     existing.tags.push(tag);
+                    tags_changed = true;
                 }
             }
             let updated = existing.clone();
             let sidecar_path = sidecar_path_for(project_root, &updated.relative_path);
-            write_meta_sidecar(&sidecar_path, &updated)?;
-            self.save()?;
+            if tags_changed || !sidecar_path.exists() {
+                write_meta_sidecar(&sidecar_path, &updated)?;
+                self.save_index()?;
+            }
             return Ok(updated);
         }
 
@@ -181,7 +192,9 @@ impl AssetDatabase {
         };
 
         self.insert_record(meta.clone());
-        self.save()?;
+        let sidecar_path = sidecar_path_for(project_root, &meta.relative_path);
+        write_meta_sidecar(&sidecar_path, &meta)?;
+        self.save_index()?;
         Ok(meta)
     }
 
@@ -233,7 +246,9 @@ impl AssetDatabase {
         updated.compressed_cache_path = compressed_cache_path;
 
         self.insert_record(updated.clone());
-        self.save()?;
+        let sidecar_path = sidecar_path_for(project_root, &updated.relative_path);
+        write_meta_sidecar(&sidecar_path, &updated)?;
+        self.save_index()?;
         Ok(updated)
     }
 
@@ -281,7 +296,7 @@ impl AssetDatabase {
         if let Some(cache_rel) = &meta.compressed_cache_path {
             let cache_abs = project_root.join(cache_rel);
             if cache_abs.exists() {
-                return read_and_decompress_zstd(&cache_abs);
+                return read_cached_mesh_zstd(&cache_abs);
             }
         }
 
@@ -323,7 +338,7 @@ impl AssetDatabase {
         if let Some(cache_rel) = &meta.compressed_cache_path {
             let cache_abs = project_root.join(cache_rel);
             if cache_abs.exists() {
-                return read_and_decompress_zstd(&cache_abs);
+                return read_cached_texture_zstd(&cache_abs);
             }
         }
 
@@ -451,13 +466,13 @@ fn process_and_cache_asset(
         "gltf" | "glb" => {
             let mesh = parse_gltf_to_mesh_data(source)?;
             let cache_rel = format!(".aurex_cache/{asset_id}.mesh.zst");
-            compress_and_write_zstd(&mesh, &project_root.join(&cache_rel))?;
+            write_cached_mesh_zstd(&mesh, &project_root.join(&cache_rel))?;
             Ok(Some(cache_rel))
         }
         "obj" => {
             let mesh = parse_obj_to_mesh_data(source)?;
             let cache_rel = format!(".aurex_cache/{asset_id}.mesh.zst");
-            compress_and_write_zstd(&mesh, &project_root.join(&cache_rel))?;
+            write_cached_mesh_zstd(&mesh, &project_root.join(&cache_rel))?;
             Ok(Some(cache_rel))
         }
         "blend" | "fbx" => {
@@ -466,13 +481,13 @@ fn process_and_cache_asset(
             let mesh = parse_gltf_to_mesh_data(&temp_glb)?;
             let _ = fs::remove_file(&temp_glb);
             let cache_rel = format!(".aurex_cache/{asset_id}.mesh.zst");
-            compress_and_write_zstd(&mesh, &project_root.join(&cache_rel))?;
+            write_cached_mesh_zstd(&mesh, &project_root.join(&cache_rel))?;
             Ok(Some(cache_rel))
         }
         "png" | "jpg" | "jpeg" | "webp" | "tga" | "hdr" => {
             let tex = parse_image_to_texture_data(source)?;
             let cache_rel = format!(".aurex_cache/{asset_id}.tex.zst");
-            compress_and_write_zstd(&tex, &project_root.join(&cache_rel))?;
+            write_cached_texture_zstd(&tex, &project_root.join(&cache_rel))?;
             Ok(Some(cache_rel))
         }
         "wav" | "ogg" | "flac" | "mp3" => {

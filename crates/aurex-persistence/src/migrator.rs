@@ -58,6 +58,8 @@ CREATE TABLE IF NOT EXISTS event_log (
     event_json TEXT NOT NULL
 );
 
+CREATE INDEX IF NOT EXISTS idx_event_log_sim_tick ON event_log (sim_tick, id);
+
 CREATE TABLE IF NOT EXISTS snapshots (
     snapshot_id TEXT PRIMARY KEY,
     created_unix_secs INTEGER NOT NULL,

@@ -1,8 +1,15 @@
 #![forbid(unsafe_code)]
 
-use aurex_assets::{AssetDatabase, AssetKind, AssetStreamingCache};
-use aurex_core::{EngineError, EngineResult, ErrorCode};
+use aurex_assets::importer::{
+    BINARY_ASSET_FORMAT_VERSION, MESH_BINARY_MAGIC, TEXTURE_BINARY_MAGIC, compress_and_write_zstd,
+    decode_mesh_binary, decode_texture_binary, encode_mesh_binary, encode_texture_binary,
+    read_cached_mesh_zstd, read_cached_texture_zstd, write_cached_mesh_zstd,
+    write_cached_texture_zstd,
+};
+use aurex_assets::{AssetDatabase, AssetKind, AssetStreamingCache, MeshData, TextureData};
+use aurex_core::{AssetId, EngineError, EngineResult, ErrorCode};
 use image::{ImageBuffer, Rgba};
+use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::Path;
 use tempfile::TempDir;
@@ -395,5 +402,289 @@ fn audio_validation_and_missing_blender_error_are_honest() -> EngineResult<()> {
         assert_eq!(e.code(), ErrorCode::UnsupportedOperation);
     }
 
+    Ok(())
+}
+
+#[test]
+fn binary_mesh_and_texture_roundtrip_fidelity_and_size() -> EngineResult<()> {
+    let dir = TempDir::new()?;
+
+    // Build a 2,000-vertex mesh with negative, fractional, and -0.0 float bit patterns
+    let vertex_count = 2_000usize;
+    let mut positions = Vec::with_capacity(vertex_count);
+    let mut normals = Vec::with_capacity(vertex_count);
+    let mut uvs = Vec::with_capacity(vertex_count);
+    for i in 0..vertex_count {
+        let f = i as f32;
+        positions.push([
+            if i == 0 { -0.0_f32 } else { f * 0.123_456_79 },
+            -f * 0.333_333_34,
+            (f * 0.017).sin(),
+        ]);
+        normals.push([(f * 0.01).cos(), (f * 0.01).sin(), 0.25]);
+        uvs.push([(i % 64) as f32 / 63.0, (i / 64) as f32 / 32.0]);
+    }
+    let indices: Vec<u32> = (0..6_000u32).map(|i| i % (vertex_count as u32)).collect();
+    let mesh = MeshData {
+        positions,
+        normals,
+        uvs,
+        indices,
+        submesh_names: vec!["Body".into(), "Visor".into()],
+        has_skeleton: true,
+        bone_names: vec!["Root".into(), "Spine".into(), "Head".into()],
+        bounding_min: [-0.0_f32, -666.666_7, -1.0],
+        bounding_max: [246.913_57, 0.0, 1.0],
+    };
+
+    let mesh_bin_a = encode_mesh_binary(&mesh)?;
+    let mesh_bin_b = encode_mesh_binary(&mesh)?;
+    assert_eq!(
+        mesh_bin_a, mesh_bin_b,
+        "binary encoding must be deterministic"
+    );
+    assert_eq!(&mesh_bin_a[..4], MESH_BINARY_MAGIC);
+    assert_eq!(
+        &mesh_bin_a[4..8],
+        &BINARY_ASSET_FORMAT_VERSION.to_le_bytes()
+    );
+
+    let decoded_mesh = decode_mesh_binary(&mesh_bin_a)?;
+    assert_eq!(decoded_mesh, mesh);
+    // Verify IEEE-754 bit-exact fidelity including -0.0
+    assert_eq!(decoded_mesh.positions[0][0].to_bits(), (-0.0_f32).to_bits());
+    assert_eq!(decoded_mesh.bounding_min[0].to_bits(), (-0.0_f32).to_bits());
+
+    let mesh_json_raw = serde_json::to_vec(&mesh)?;
+    assert!(
+        mesh_bin_a.len() * 2 < mesh_json_raw.len(),
+        "binary mesh ({}) should be dramatically smaller than JSON ({})",
+        mesh_bin_a.len(),
+        mesh_json_raw.len()
+    );
+
+    let mesh_bin_zst_path = dir.path().join("mesh_bin.mesh.zst");
+    let mesh_json_zst_path = dir.path().join("mesh_json.mesh.zst");
+    write_cached_mesh_zstd(&mesh, &mesh_bin_zst_path)?;
+    compress_and_write_zstd(&mesh, &mesh_json_zst_path)?;
+    assert!(
+        fs::metadata(&mesh_bin_zst_path)?.len() < fs::metadata(&mesh_json_zst_path)?.len(),
+        "compressed binary mesh should be smaller than compressed JSON mesh"
+    );
+    assert_eq!(read_cached_mesh_zstd(&mesh_bin_zst_path)?, mesh);
+    // Legacy JSON-inside-Zstd backward compatibility
+    assert_eq!(read_cached_mesh_zstd(&mesh_json_zst_path)?, mesh);
+
+    // Corruption detection (checksum mismatch)
+    let mut corrupted_mesh = mesh_bin_a.clone();
+    let flip_idx = corrupted_mesh.len() / 2;
+    corrupted_mesh[flip_idx] ^= 0xFF;
+    let corrupt_err = decode_mesh_binary(&corrupted_mesh);
+    assert!(matches!(corrupt_err, Err(e) if e.code() == ErrorCode::SerializationFailure));
+
+    // Unsupported version detection (with valid SHA-256 trailer)
+    let mut future_mesh = mesh_bin_a;
+    future_mesh[4..8].copy_from_slice(&99u32.to_le_bytes());
+    let body_end = future_mesh.len() - 32;
+    let digest = Sha256::digest(&future_mesh[..body_end]);
+    future_mesh[body_end..].copy_from_slice(&digest);
+    let version_err = decode_mesh_binary(&future_mesh);
+    assert!(matches!(version_err, Err(e) if e.code() == ErrorCode::SerializationFailure));
+
+    // TextureData 128x128 RGBA8 round-trip and size comparison
+    let width = 128u32;
+    let height = 128u32;
+    let mut rgba8 = Vec::with_capacity((width * height * 4) as usize);
+    for y in 0..height {
+        for x in 0..width {
+            let mix = x.wrapping_mul(37).wrapping_add(y.wrapping_mul(91));
+            rgba8.push((mix & 0xFF) as u8);
+            rgba8.push(((mix >> 2) ^ y) as u8);
+            rgba8.push(((x.wrapping_mul(13) ^ y.wrapping_mul(7)) & 0xFF) as u8);
+            rgba8.push(255);
+        }
+    }
+    let tex = TextureData {
+        width,
+        height,
+        rgba8,
+    };
+
+    let tex_bin = encode_texture_binary(&tex)?;
+    assert_eq!(&tex_bin[..4], TEXTURE_BINARY_MAGIC);
+    assert_eq!(&tex_bin[4..8], &BINARY_ASSET_FORMAT_VERSION.to_le_bytes());
+    assert_eq!(decode_texture_binary(&tex_bin)?, tex);
+
+    let tex_json_raw = serde_json::to_vec(&tex)?;
+    assert!(
+        tex_bin.len() * 3 < tex_json_raw.len(),
+        "binary texture ({}) should be dramatically smaller than JSON ({})",
+        tex_bin.len(),
+        tex_json_raw.len()
+    );
+
+    let tex_bin_zst_path = dir.path().join("tex_bin.tex.zst");
+    let tex_json_zst_path = dir.path().join("tex_json.tex.zst");
+    write_cached_texture_zstd(&tex, &tex_bin_zst_path)?;
+    compress_and_write_zstd(&tex, &tex_json_zst_path)?;
+    assert!(
+        fs::metadata(&tex_bin_zst_path)?.len() < fs::metadata(&tex_json_zst_path)?.len(),
+        "compressed binary texture should be smaller than compressed JSON texture"
+    );
+    assert_eq!(read_cached_texture_zstd(&tex_bin_zst_path)?, tex);
+    // Legacy JSON-inside-Zstd backward compatibility
+    assert_eq!(read_cached_texture_zstd(&tex_json_zst_path)?, tex);
+
+    // Imported assets on disk write binary headers inside Zstd caches
+    let project_dir = TempDir::new()?;
+    let root = project_dir.path();
+    let mut db = AssetDatabase::load_or_init(root)?;
+
+    let glb_path = dir.path().join("check_magic.glb");
+    fs::write(&glb_path, build_minimal_glb_with_skin())?;
+    let mesh_meta = db.import_file(root, &glb_path, vec![])?;
+    let mesh_cache_rel = mesh_meta
+        .compressed_cache_path
+        .as_deref()
+        .ok_or_else(|| EngineError::not_found("Missing mesh cache path"))?;
+    let mesh_cache_raw = zstd::stream::decode_all(&fs::read(root.join(mesh_cache_rel))?[..])
+        .map_err(|e| EngineError::new(ErrorCode::SerializationFailure, e.to_string()))?;
+    assert_eq!(&mesh_cache_raw[..4], MESH_BINARY_MAGIC);
+
+    let png_path = dir.path().join("check_magic.png");
+    write_test_png(&png_path)?;
+    let tex_meta = db.import_file(root, &png_path, vec![])?;
+    let tex_cache_rel = tex_meta
+        .compressed_cache_path
+        .as_deref()
+        .ok_or_else(|| EngineError::not_found("Missing texture cache path"))?;
+    let tex_cache_raw = zstd::stream::decode_all(&fs::read(root.join(tex_cache_rel))?[..])
+        .map_err(|e| EngineError::new(ErrorCode::SerializationFailure, e.to_string()))?;
+    assert_eq!(&tex_cache_raw[..4], TEXTURE_BINARY_MAGIC);
+
+    Ok(())
+}
+
+#[test]
+fn import_and_reimport_write_only_target_sidecar() -> EngineResult<()> {
+    let project_dir = TempDir::new()?;
+    let staging_dir = TempDir::new()?;
+    let root = project_dir.path();
+
+    let mut db = AssetDatabase::load_or_init(root)?;
+    let obj_a = staging_dir.path().join("sidecar_a.obj");
+    let obj_b = staging_dir.path().join("sidecar_b.obj");
+    let obj_c = staging_dir.path().join("sidecar_c.obj");
+    fs::write(&obj_a, "o A\nv 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n")?;
+    fs::write(&obj_b, "o B\nv 0 0 0\nv 2 0 0\nv 0 2 0\nf 1 2 3\n")?;
+    fs::write(&obj_c, "o C\nv 0 0 0\nv 3 0 0\nv 0 3 0\nf 1 2 3\n")?;
+
+    let meta_a = db.import_file(root, &obj_a, vec!["alpha".into()])?;
+    let meta_b = db.import_file(root, &obj_b, vec!["beta".into()])?;
+
+    // Plant a valid RON comment sentinel in Asset A's sidecar to prove it is never rewritten
+    let sidecar_a_path = root.join(format!("{}.meta.ron", meta_a.relative_path));
+    let sentinel = "// sidecar-a-untouched-sentinel\n";
+    let original_a = fs::read_to_string(&sidecar_a_path)?;
+    fs::write(&sidecar_a_path, format!("{sentinel}{original_a}"))?;
+
+    // Importing a new asset must not touch Asset A's sidecar
+    let meta_c = db.import_file(root, &obj_c, vec!["gamma".into()])?;
+    assert!(
+        fs::read_to_string(&sidecar_a_path)?.starts_with(sentinel),
+        "importing asset C must not rewrite asset A's sidecar"
+    );
+    let sidecar_c_path = root.join(format!("{}.meta.ron", meta_c.relative_path));
+    assert!(sidecar_c_path.exists());
+
+    // Reimporting Asset B must not touch Asset A's sidecar
+    fs::write(
+        root.join(&meta_b.relative_path),
+        "o B2\nv 0 0 0\nv 4 0 0\nv 0 4 0\nf 1 2 3\n",
+    )?;
+    let _ = db.reimport(root, meta_b.id)?;
+    assert!(
+        fs::read_to_string(&sidecar_a_path)?.starts_with(sentinel),
+        "reimporting asset B must not rewrite asset A's sidecar"
+    );
+
+    // Dedup import of Asset C with an added tag must update only Asset C's sidecar
+    let obj_c_dup = staging_dir.path().join("sidecar_c_copy.obj");
+    fs::copy(&obj_c, &obj_c_dup)?;
+    let _ = db.import_file(root, &obj_c_dup, vec!["gamma_extra".into()])?;
+    assert!(
+        fs::read_to_string(&sidecar_a_path)?.starts_with(sentinel),
+        "dedup importing asset C must not rewrite asset A's sidecar"
+    );
+    assert!(fs::read_to_string(&sidecar_c_path)?.contains("gamma_extra"));
+
+    // Reload verifies index and all sidecars remain consistent
+    let reloaded = AssetDatabase::load_or_init(root)?;
+    assert_eq!(reloaded.list_all().len(), 3);
+    assert_eq!(reloaded.find_by_tag("gamma_extra").len(), 1);
+    Ok(())
+}
+
+#[test]
+fn streaming_cache_bounded_lru_eviction_deterministic() -> EngineResult<()> {
+    let make_mesh = |n: usize| MeshData {
+        positions: vec![[n as f32, 0.0, 0.0]; 32],
+        normals: vec![[0.0, 1.0, 0.0]; 32],
+        uvs: vec![[0.0, 0.0]; 32],
+        indices: vec![0, 1, 2],
+        submesh_names: Vec::new(),
+        has_skeleton: false,
+        bone_names: Vec::new(),
+        bounding_min: [0.0; 3],
+        bounding_max: [1.0; 3],
+    };
+
+    let sample_size = make_mesh(0).approx_byte_size();
+    let max_entries = 16usize;
+    let budget = sample_size * max_entries;
+    let mut cache = AssetStreamingCache::new(budget);
+
+    let total = 512usize;
+    let ids: Vec<AssetId> = (0..total)
+        .map(|i| AssetId::from_relative_path(&format!("assets/meshes/m_{i}.glb")))
+        .collect();
+
+    // Insert 512 unpinned meshes: automatic O(1) LRU eviction must keep cache bounded at every step
+    for (i, &id) in ids.iter().enumerate() {
+        let _handle = cache.insert_mesh(id, make_mesh(i));
+        assert!(cache.loaded_bytes() <= budget);
+        assert!(cache.loaded_count() <= max_entries);
+    }
+
+    // Only the last `max_entries` meshes should remain
+    assert_eq!(cache.loaded_count(), max_entries);
+    for (i, &id) in ids.iter().enumerate() {
+        let should_exist = i >= total - max_entries;
+        assert_eq!(cache.contains(id), should_exist, "mismatch at index {i}");
+    }
+
+    // Pin 4 entries and verify they survive eviction while newer unpinned entries are evicted
+    let pinned_start = total - max_entries;
+    let pinned: Vec<_> = (0..4)
+        .map(|offset| {
+            let idx = pinned_start + offset;
+            cache.insert_mesh(ids[idx], make_mesh(idx))
+        })
+        .collect();
+
+    for extra in 0..32usize {
+        let id = AssetId::from_relative_path(&format!("assets/meshes/extra_{extra}.glb"));
+        let _handle = cache.insert_mesh(id, make_mesh(extra));
+    }
+
+    for offset in 0..4 {
+        assert!(cache.contains(ids[pinned_start + offset]));
+    }
+    assert!(cache.loaded_bytes() <= budget);
+
+    // Drop pins and verify strict budget compliance holds after explicit eviction
+    drop(pinned);
+    let _ = cache.evict_unused_over_budget();
+    assert!(cache.loaded_bytes() <= budget);
     Ok(())
 }

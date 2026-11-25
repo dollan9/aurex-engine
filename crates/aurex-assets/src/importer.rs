@@ -13,6 +13,15 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 const ZSTD_COMPRESSION_LEVEL: i32 = 3;
 
+/// Magic header identifying versioned compact binary `MeshData` cache payloads.
+pub const MESH_BINARY_MAGIC: &[u8; 4] = b"AMSH";
+/// Magic header identifying versioned compact binary `TextureData` cache payloads.
+pub const TEXTURE_BINARY_MAGIC: &[u8; 4] = b"ATEX";
+/// Current format version for compact binary mesh and texture cache payloads.
+pub const BINARY_ASSET_FORMAT_VERSION: u32 = 1;
+
+const SHA256_LEN: usize = 32;
+
 #[must_use]
 pub fn sha256_hex(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
@@ -360,11 +369,21 @@ pub fn convert_via_blender(source: &Path, ext: &str, output_glb: &Path) -> Engin
 }
 
 pub fn compress_and_write_zstd<T: Serialize>(value: &T, dest: &Path) -> EngineResult<()> {
+    let raw = serde_json::to_vec(value)?;
+    compress_raw_and_write_zstd(&raw, dest)
+}
+
+pub fn read_and_decompress_zstd<T: DeserializeOwned>(src: &Path) -> EngineResult<T> {
+    let raw = read_and_decompress_raw_zstd(src)?;
+    let parsed = serde_json::from_slice(&raw)?;
+    Ok(parsed)
+}
+
+fn compress_raw_and_write_zstd(raw: &[u8], dest: &Path) -> EngineResult<()> {
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent)?;
     }
-    let raw = serde_json::to_vec(value)?;
-    let compressed = zstd::stream::encode_all(&raw[..], ZSTD_COMPRESSION_LEVEL).map_err(|e| {
+    let compressed = zstd::stream::encode_all(raw, ZSTD_COMPRESSION_LEVEL).map_err(|e| {
         EngineError::new(
             ErrorCode::IoFailure,
             format!("Zstd compression failed for '{}': {e}", dest.display()),
@@ -374,16 +393,450 @@ pub fn compress_and_write_zstd<T: Serialize>(value: &T, dest: &Path) -> EngineRe
     Ok(())
 }
 
-pub fn read_and_decompress_zstd<T: DeserializeOwned>(src: &Path) -> EngineResult<T> {
+fn read_and_decompress_raw_zstd(src: &Path) -> EngineResult<Vec<u8>> {
     let compressed = fs::read(src)?;
-    let raw = zstd::stream::decode_all(&compressed[..]).map_err(|e| {
+    zstd::stream::decode_all(&compressed[..]).map_err(|e| {
         EngineError::new(
             ErrorCode::SerializationFailure,
             format!("Zstd decompression failed for '{}': {e}", src.display()),
         )
+    })
+}
+
+fn is_legacy_json_object(raw: &[u8]) -> bool {
+    raw.iter()
+        .find(|b| !b.is_ascii_whitespace())
+        .is_some_and(|&b| b == b'{')
+}
+
+fn checked_u32_len(len: usize, label: &str) -> EngineResult<u32> {
+    u32::try_from(len).map_err(|_| {
+        EngineError::new(
+            ErrorCode::SerializationFailure,
+            format!("{label} length {len} exceeds u32"),
+        )
+    })
+}
+
+fn push_string_binary(buf: &mut Vec<u8>, s: &str, label: &str) -> EngineResult<()> {
+    let len = checked_u32_len(s.len(), label)?;
+    buf.extend_from_slice(&len.to_le_bytes());
+    buf.extend_from_slice(s.as_bytes());
+    Ok(())
+}
+
+fn append_sha256_trailer(buf: &mut Vec<u8>) {
+    let digest = Sha256::digest(&buf[..]);
+    buf.extend_from_slice(&digest);
+}
+
+fn verify_and_strip_sha256_trailer<'a>(raw: &'a [u8], label: &str) -> EngineResult<&'a [u8]> {
+    if raw.len() < 8 + SHA256_LEN {
+        return Err(EngineError::new(
+            ErrorCode::SerializationFailure,
+            format!("Truncated binary {label} payload ({} bytes)", raw.len()),
+        ));
+    }
+    let body_len = raw.len() - SHA256_LEN;
+    let Some((body, expected_digest)) = raw.split_at_checked(body_len) else {
+        return Err(EngineError::new(
+            ErrorCode::SerializationFailure,
+            format!("Invalid binary {label} payload length"),
+        ));
+    };
+    let actual_digest = Sha256::digest(body);
+    if &actual_digest[..] != expected_digest {
+        return Err(EngineError::new(
+            ErrorCode::SerializationFailure,
+            format!("Binary {label} payload SHA-256 checksum mismatch"),
+        ));
+    }
+    Ok(body)
+}
+
+struct BinaryCursor<'a> {
+    remaining: &'a [u8],
+}
+
+impl<'a> BinaryCursor<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self { remaining: bytes }
+    }
+
+    fn read_bytes(&mut self, len: usize, label: &str) -> EngineResult<&'a [u8]> {
+        let Some((head, tail)) = self.remaining.split_at_checked(len) else {
+            return Err(EngineError::new(
+                ErrorCode::SerializationFailure,
+                format!(
+                    "Unexpected EOF reading {label}: needed {len} bytes, {} remaining",
+                    self.remaining.len()
+                ),
+            ));
+        };
+        self.remaining = tail;
+        Ok(head)
+    }
+
+    fn read_u8(&mut self, label: &str) -> EngineResult<u8> {
+        let bytes = self.read_bytes(1, label)?;
+        Ok(bytes[0])
+    }
+
+    fn read_u32(&mut self, label: &str) -> EngineResult<u32> {
+        let bytes = self.read_bytes(4, label)?;
+        let arr: [u8; 4] = bytes.try_into().map_err(|_| {
+            EngineError::new(
+                ErrorCode::SerializationFailure,
+                format!("Failed to decode u32 for {label}"),
+            )
+        })?;
+        Ok(u32::from_le_bytes(arr))
+    }
+
+    fn read_u64(&mut self, label: &str) -> EngineResult<u64> {
+        let bytes = self.read_bytes(8, label)?;
+        let arr: [u8; 8] = bytes.try_into().map_err(|_| {
+            EngineError::new(
+                ErrorCode::SerializationFailure,
+                format!("Failed to decode u64 for {label}"),
+            )
+        })?;
+        Ok(u64::from_le_bytes(arr))
+    }
+
+    fn read_f32(&mut self, label: &str) -> EngineResult<f32> {
+        let bytes = self.read_bytes(4, label)?;
+        let arr: [u8; 4] = bytes.try_into().map_err(|_| {
+            EngineError::new(
+                ErrorCode::SerializationFailure,
+                format!("Failed to decode f32 for {label}"),
+            )
+        })?;
+        Ok(f32::from_le_bytes(arr))
+    }
+
+    fn read_vec3(&mut self, label: &str) -> EngineResult<[f32; 3]> {
+        Ok([
+            self.read_f32(label)?,
+            self.read_f32(label)?,
+            self.read_f32(label)?,
+        ])
+    }
+
+    fn read_vec2(&mut self, label: &str) -> EngineResult<[f32; 2]> {
+        Ok([self.read_f32(label)?, self.read_f32(label)?])
+    }
+
+    fn read_string(&mut self, label: &str) -> EngineResult<String> {
+        let len_u32 = self.read_u32(label)?;
+        let len = usize::try_from(len_u32).map_err(|_| {
+            EngineError::new(
+                ErrorCode::SerializationFailure,
+                format!("{label} string length exceeds usize"),
+            )
+        })?;
+        let bytes = self.read_bytes(len, label)?;
+        let text = std::str::from_utf8(bytes).map_err(|e| {
+            EngineError::new(
+                ErrorCode::SerializationFailure,
+                format!("Invalid UTF-8 in {label}: {e}"),
+            )
+        })?;
+        Ok(text.to_owned())
+    }
+
+    fn read_vec_checked<T>(
+        &mut self,
+        elem_min_bytes: usize,
+        label: &str,
+        mut read_elem: impl FnMut(&mut Self) -> EngineResult<T>,
+    ) -> EngineResult<Vec<T>> {
+        let count_u32 = self.read_u32(label)?;
+        let count = usize::try_from(count_u32).map_err(|_| {
+            EngineError::new(
+                ErrorCode::SerializationFailure,
+                format!("{label} count exceeds usize"),
+            )
+        })?;
+        let min_required = count.checked_mul(elem_min_bytes).ok_or_else(|| {
+            EngineError::new(
+                ErrorCode::SerializationFailure,
+                format!("{label} byte length overflow"),
+            )
+        })?;
+        if min_required > self.remaining.len() {
+            return Err(EngineError::new(
+                ErrorCode::SerializationFailure,
+                format!(
+                    "Truncated {label} array: declared {count} items ({min_required} min bytes), {} remaining",
+                    self.remaining.len()
+                ),
+            ));
+        }
+        let mut out = Vec::with_capacity(count);
+        for _ in 0..count {
+            out.push(read_elem(self)?);
+        }
+        Ok(out)
+    }
+
+    fn ensure_exhausted(&self, label: &str) -> EngineResult<()> {
+        if !self.remaining.is_empty() {
+            return Err(EngineError::new(
+                ErrorCode::SerializationFailure,
+                format!(
+                    "Unexpected trailing {} bytes in binary {label} payload",
+                    self.remaining.len()
+                ),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Encode `MeshData` into the deterministic, versioned compact binary format (`AMSH` v1)
+/// with a 32-byte SHA-256 integrity trailer.
+pub fn encode_mesh_binary(mesh: &MeshData) -> EngineResult<Vec<u8>> {
+    let pos_len = checked_u32_len(mesh.positions.len(), "mesh positions")?;
+    let norm_len = checked_u32_len(mesh.normals.len(), "mesh normals")?;
+    let uv_len = checked_u32_len(mesh.uvs.len(), "mesh uvs")?;
+    let idx_len = checked_u32_len(mesh.indices.len(), "mesh indices")?;
+    let submesh_len = checked_u32_len(mesh.submesh_names.len(), "mesh submesh_names")?;
+    let bone_len = checked_u32_len(mesh.bone_names.len(), "mesh bone_names")?;
+
+    let strings_bytes: usize = mesh
+        .submesh_names
+        .iter()
+        .chain(mesh.bone_names.iter())
+        .map(|s| 4usize.saturating_add(s.len()))
+        .sum();
+    let approx_capacity = 4
+        + 4
+        + 1
+        + 24
+        + 24
+        + mesh.positions.len().saturating_mul(12)
+        + mesh.normals.len().saturating_mul(12)
+        + mesh.uvs.len().saturating_mul(8)
+        + mesh.indices.len().saturating_mul(4)
+        + strings_bytes
+        + SHA256_LEN;
+
+    let mut buf = Vec::with_capacity(approx_capacity);
+    buf.extend_from_slice(MESH_BINARY_MAGIC);
+    buf.extend_from_slice(&BINARY_ASSET_FORMAT_VERSION.to_le_bytes());
+    buf.push(u8::from(mesh.has_skeleton));
+
+    for c in mesh.bounding_min {
+        buf.extend_from_slice(&c.to_le_bytes());
+    }
+    for c in mesh.bounding_max {
+        buf.extend_from_slice(&c.to_le_bytes());
+    }
+
+    buf.extend_from_slice(&pos_len.to_le_bytes());
+    for p in &mesh.positions {
+        for c in p {
+            buf.extend_from_slice(&c.to_le_bytes());
+        }
+    }
+
+    buf.extend_from_slice(&norm_len.to_le_bytes());
+    for n in &mesh.normals {
+        for c in n {
+            buf.extend_from_slice(&c.to_le_bytes());
+        }
+    }
+
+    buf.extend_from_slice(&uv_len.to_le_bytes());
+    for uv in &mesh.uvs {
+        for c in uv {
+            buf.extend_from_slice(&c.to_le_bytes());
+        }
+    }
+
+    buf.extend_from_slice(&idx_len.to_le_bytes());
+    for &idx in &mesh.indices {
+        buf.extend_from_slice(&idx.to_le_bytes());
+    }
+
+    buf.extend_from_slice(&submesh_len.to_le_bytes());
+    for name in &mesh.submesh_names {
+        push_string_binary(&mut buf, name, "submesh_name")?;
+    }
+
+    buf.extend_from_slice(&bone_len.to_le_bytes());
+    for name in &mesh.bone_names {
+        push_string_binary(&mut buf, name, "bone_name")?;
+    }
+
+    append_sha256_trailer(&mut buf);
+    Ok(buf)
+}
+
+/// Decode `MeshData` from the versioned compact binary format (`AMSH` v1).
+pub fn decode_mesh_binary(raw: &[u8]) -> EngineResult<MeshData> {
+    let body = verify_and_strip_sha256_trailer(raw, "mesh")?;
+    let mut cursor = BinaryCursor::new(body);
+
+    let magic = cursor.read_bytes(4, "mesh magic")?;
+    if magic != MESH_BINARY_MAGIC {
+        return Err(EngineError::new(
+            ErrorCode::SerializationFailure,
+            "Invalid binary mesh magic header",
+        ));
+    }
+
+    let version = cursor.read_u32("mesh version")?;
+    if version != BINARY_ASSET_FORMAT_VERSION {
+        return Err(EngineError::new(
+            ErrorCode::SerializationFailure,
+            format!("Unsupported binary mesh format version {version}"),
+        ));
+    }
+
+    let flags = cursor.read_u8("mesh flags")?;
+    if flags & !1 != 0 {
+        return Err(EngineError::new(
+            ErrorCode::SerializationFailure,
+            format!("Unsupported binary mesh flags 0x{flags:02x}"),
+        ));
+    }
+    let has_skeleton = (flags & 1) != 0;
+
+    let bounding_min = cursor.read_vec3("mesh bounding_min")?;
+    let bounding_max = cursor.read_vec3("mesh bounding_max")?;
+    let positions = cursor.read_vec_checked(12, "mesh positions", |c| c.read_vec3("position"))?;
+    let normals = cursor.read_vec_checked(12, "mesh normals", |c| c.read_vec3("normal"))?;
+    let uvs = cursor.read_vec_checked(8, "mesh uvs", |c| c.read_vec2("uv"))?;
+    let indices = cursor.read_vec_checked(4, "mesh indices", |c| c.read_u32("index"))?;
+    let submesh_names =
+        cursor.read_vec_checked(4, "mesh submesh_names", |c| c.read_string("submesh_name"))?;
+    let bone_names =
+        cursor.read_vec_checked(4, "mesh bone_names", |c| c.read_string("bone_name"))?;
+
+    cursor.ensure_exhausted("mesh")?;
+
+    Ok(MeshData {
+        positions,
+        normals,
+        uvs,
+        indices,
+        submesh_names,
+        has_skeleton,
+        bone_names,
+        bounding_min,
+        bounding_max,
+    })
+}
+
+/// Encode `TextureData` into the deterministic, versioned compact binary format (`ATEX` v1)
+/// with a 32-byte SHA-256 integrity trailer.
+pub fn encode_texture_binary(tex: &TextureData) -> EngineResult<Vec<u8>> {
+    let rgba_len = u64::try_from(tex.rgba8.len()).map_err(|_| {
+        EngineError::new(
+            ErrorCode::SerializationFailure,
+            "Texture byte length exceeds u64",
+        )
     })?;
-    let parsed = serde_json::from_slice(&raw)?;
-    Ok(parsed)
+
+    let mut buf = Vec::with_capacity(
+        24usize
+            .saturating_add(tex.rgba8.len())
+            .saturating_add(SHA256_LEN),
+    );
+    buf.extend_from_slice(TEXTURE_BINARY_MAGIC);
+    buf.extend_from_slice(&BINARY_ASSET_FORMAT_VERSION.to_le_bytes());
+    buf.extend_from_slice(&tex.width.to_le_bytes());
+    buf.extend_from_slice(&tex.height.to_le_bytes());
+    buf.extend_from_slice(&rgba_len.to_le_bytes());
+    buf.extend_from_slice(&tex.rgba8);
+    append_sha256_trailer(&mut buf);
+    Ok(buf)
+}
+
+/// Decode `TextureData` from the versioned compact binary format (`ATEX` v1).
+pub fn decode_texture_binary(raw: &[u8]) -> EngineResult<TextureData> {
+    let body = verify_and_strip_sha256_trailer(raw, "texture")?;
+    let mut cursor = BinaryCursor::new(body);
+
+    let magic = cursor.read_bytes(4, "texture magic")?;
+    if magic != TEXTURE_BINARY_MAGIC {
+        return Err(EngineError::new(
+            ErrorCode::SerializationFailure,
+            "Invalid binary texture magic header",
+        ));
+    }
+
+    let version = cursor.read_u32("texture version")?;
+    if version != BINARY_ASSET_FORMAT_VERSION {
+        return Err(EngineError::new(
+            ErrorCode::SerializationFailure,
+            format!("Unsupported binary texture format version {version}"),
+        ));
+    }
+
+    let width = cursor.read_u32("texture width")?;
+    let height = cursor.read_u32("texture height")?;
+    let rgba_len_u64 = cursor.read_u64("texture rgba8_len")?;
+    let rgba_len = usize::try_from(rgba_len_u64).map_err(|_| {
+        EngineError::new(
+            ErrorCode::SerializationFailure,
+            format!("Texture rgba8 length {rgba_len_u64} exceeds usize"),
+        )
+    })?;
+    let rgba8 = cursor.read_bytes(rgba_len, "texture rgba8")?.to_vec();
+    cursor.ensure_exhausted("texture")?;
+
+    Ok(TextureData {
+        width,
+        height,
+        rgba8,
+    })
+}
+
+/// Encode `MeshData` using the compact binary format (`AMSH` v1) and write Zstd-compressed bytes.
+pub fn write_cached_mesh_zstd(mesh: &MeshData, dest: &Path) -> EngineResult<()> {
+    let encoded = encode_mesh_binary(mesh)?;
+    compress_raw_and_write_zstd(&encoded, dest)
+}
+
+/// Read a Zstd-compressed cached `MeshData`, supporting `AMSH` binary v1 and legacy JSON payloads.
+pub fn read_cached_mesh_zstd(src: &Path) -> EngineResult<MeshData> {
+    let raw = read_and_decompress_raw_zstd(src)?;
+    if raw.starts_with(MESH_BINARY_MAGIC) {
+        decode_mesh_binary(&raw)
+    } else if is_legacy_json_object(&raw) {
+        let parsed = serde_json::from_slice(&raw)?;
+        Ok(parsed)
+    } else {
+        Err(EngineError::new(
+            ErrorCode::SerializationFailure,
+            format!("Unrecognized cached mesh payload in '{}'", src.display()),
+        ))
+    }
+}
+
+/// Encode `TextureData` using the compact binary format (`ATEX` v1) and write Zstd-compressed bytes.
+pub fn write_cached_texture_zstd(tex: &TextureData, dest: &Path) -> EngineResult<()> {
+    let encoded = encode_texture_binary(tex)?;
+    compress_raw_and_write_zstd(&encoded, dest)
+}
+
+/// Read a Zstd-compressed cached `TextureData`, supporting `ATEX` binary v1 and legacy JSON payloads.
+pub fn read_cached_texture_zstd(src: &Path) -> EngineResult<TextureData> {
+    let raw = read_and_decompress_raw_zstd(src)?;
+    if raw.starts_with(TEXTURE_BINARY_MAGIC) {
+        decode_texture_binary(&raw)
+    } else if is_legacy_json_object(&raw) {
+        let parsed = serde_json::from_slice(&raw)?;
+        Ok(parsed)
+    } else {
+        Err(EngineError::new(
+            ErrorCode::SerializationFailure,
+            format!("Unrecognized cached texture payload in '{}'", src.display()),
+        ))
+    }
 }
 
 pub fn write_meta_sidecar(meta_path: &Path, meta: &AssetMetadata) -> EngineResult<()> {
