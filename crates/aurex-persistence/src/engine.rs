@@ -534,7 +534,7 @@ impl SaveEngine {
         sim_tick: u64,
     ) -> EngineResult<SnapshotInfo> {
         let bundle = self.collect_snapshot_bundle()?;
-        let serialized = serde_json::to_vec(&bundle)?;
+        let serialized = serialize_snapshot_bundle(&bundle)?;
         let compressed = compress_zstd(&serialized)?;
         let created_unix_secs = current_unix_secs();
 
@@ -580,7 +580,7 @@ impl SaveEngine {
         let compressed = compressed
             .ok_or_else(|| EngineError::not_found(format!("Snapshot '{snapshot_id}' not found")))?;
         let raw = decompress_zstd(&compressed)?;
-        let bundle: SnapshotBundle = serde_json::from_slice(&raw)?;
+        let bundle = deserialize_snapshot_bundle(&raw)?;
 
         let tx = self.db.connection_mut().transaction().map_err(db_err)?;
         tx.execute_batch(
@@ -855,4 +855,297 @@ fn current_unix_secs() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+/// Magic header identifying the F05 raw-BLOB snapshot bundle format.
+const SNAPSHOT_BUNDLE_MAGIC: u32 = 0x444F5253;
+/// Bundle format version handled by this implementation.
+const SNAPSHOT_BUNDLE_VERSION: u32 = 1;
+/// First byte of a legacy serde_json-encoded snapshot bundle, used for format detection.
+const LEGACY_JSON_BUNDLE_FIRST_BYTE: u8 = b'{';
+
+fn write_u32(buf: &mut Vec<u8>, value: u32) -> EngineResult<()> {
+    buf.extend_from_slice(&value.to_le_bytes());
+    Ok(())
+}
+
+fn write_i32(buf: &mut Vec<u8>, value: i32) -> EngineResult<()> {
+    buf.extend_from_slice(&value.to_le_bytes());
+    Ok(())
+}
+
+fn write_i64(buf: &mut Vec<u8>, value: i64) -> EngineResult<()> {
+    buf.extend_from_slice(&value.to_le_bytes());
+    Ok(())
+}
+
+fn write_f64(buf: &mut Vec<u8>, value: f64) -> EngineResult<()> {
+    buf.extend_from_slice(&value.to_le_bytes());
+    Ok(())
+}
+
+fn write_count(buf: &mut Vec<u8>, count: usize) -> EngineResult<()> {
+    let n = u32::try_from(count).map_err(|_| {
+        EngineError::new(
+            ErrorCode::SerializationFailure,
+            "snapshot bundle section too large",
+        )
+    })?;
+    buf.extend_from_slice(&n.to_le_bytes());
+    Ok(())
+}
+
+fn write_len_prefixed_bytes(buf: &mut Vec<u8>, bytes: &[u8]) -> EngineResult<()> {
+    let len = u32::try_from(bytes.len()).map_err(|_| {
+        EngineError::new(
+            ErrorCode::SerializationFailure,
+            "snapshot payload exceeds u32::MAX bytes",
+        )
+    })?;
+    buf.extend_from_slice(&len.to_le_bytes());
+    buf.extend_from_slice(bytes);
+    Ok(())
+}
+
+fn write_len_prefixed_str(buf: &mut Vec<u8>, text: &str) -> EngineResult<()> {
+    write_len_prefixed_bytes(buf, text.as_bytes())
+}
+
+/// Serializes a `SnapshotBundle` into a compact binary buffer where every
+/// `payload_zstd` field is stored as raw bytes (length-prefixed) instead of
+/// being JSON-encoded into an array of numbers.
+fn serialize_snapshot_bundle(bundle: &SnapshotBundle) -> EngineResult<Vec<u8>> {
+    let mut buf = Vec::new();
+    write_u32(&mut buf, SNAPSHOT_BUNDLE_MAGIC)?;
+    write_u32(&mut buf, SNAPSHOT_BUNDLE_VERSION)?;
+
+    write_count(&mut buf, bundle.save_meta.len())?;
+    for (key, value) in &bundle.save_meta {
+        write_len_prefixed_str(&mut buf, key)?;
+        write_len_prefixed_str(&mut buf, value)?;
+    }
+
+    write_count(&mut buf, bundle.chunk_deltas.len())?;
+    for chunk in &bundle.chunk_deltas {
+        write_i32(&mut buf, chunk.chunk_x)?;
+        write_i32(&mut buf, chunk.chunk_z)?;
+        write_i32(&mut buf, chunk.layer)?;
+        write_i64(&mut buf, chunk.modified)?;
+        write_len_prefixed_bytes(&mut buf, &chunk.payload_zstd)?;
+        write_len_prefixed_str(&mut buf, &chunk.sha256)?;
+    }
+
+    write_count(&mut buf, bundle.entities.len())?;
+    for entity in &bundle.entities {
+        write_len_prefixed_str(&mut buf, &entity.entity_uuid)?;
+        write_i32(&mut buf, entity.chunk_x)?;
+        write_i32(&mut buf, entity.chunk_z)?;
+        write_len_prefixed_bytes(&mut buf, &entity.payload_zstd)?;
+    }
+
+    write_count(&mut buf, bundle.structural_damage.len())?;
+    for damage in &bundle.structural_damage {
+        write_len_prefixed_str(&mut buf, &damage.building_uuid)?;
+        write_i64(&mut buf, damage.part_id)?;
+        write_f64(&mut buf, damage.health)?;
+        write_i64(&mut buf, damage.destroyed)?;
+        write_len_prefixed_str(&mut buf, &damage.state_json)?;
+    }
+
+    write_count(&mut buf, bundle.factions.len())?;
+    for (faction_id, payload) in &bundle.factions {
+        write_len_prefixed_str(&mut buf, faction_id)?;
+        write_len_prefixed_bytes(&mut buf, payload)?;
+    }
+
+    write_count(&mut buf, bundle.populations.len())?;
+    for (region, payload) in &bundle.populations {
+        write_len_prefixed_str(&mut buf, region)?;
+        write_len_prefixed_bytes(&mut buf, payload)?;
+    }
+
+    write_count(&mut buf, bundle.event_log.len())?;
+    for event in &bundle.event_log {
+        write_i64(&mut buf, event.id)?;
+        write_i64(&mut buf, event.sim_tick)?;
+        write_len_prefixed_str(&mut buf, &event.event_json)?;
+    }
+
+    Ok(buf)
+}
+
+/// Cursor over a raw snapshot bundle buffer with bounds-checked reads.
+struct BundleCursor<'a> {
+    data: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> BundleCursor<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self { data, pos: 0 }
+    }
+
+    fn take(&mut self, count: usize) -> EngineResult<&'a [u8]> {
+        let end = self.pos.checked_add(count).ok_or_else(|| {
+            EngineError::new(
+                ErrorCode::SerializationFailure,
+                "snapshot bundle length overflow",
+            )
+        })?;
+        if end > self.data.len() {
+            return Err(EngineError::new(
+                ErrorCode::SerializationFailure,
+                "snapshot bundle truncated",
+            ));
+        }
+        let slice = &self.data[self.pos..end];
+        self.pos = end;
+        Ok(slice)
+    }
+
+    fn read_u32(&mut self) -> EngineResult<u32> {
+        let bytes = self.take(4)?;
+        Ok(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+    }
+
+    fn read_i32(&mut self) -> EngineResult<i32> {
+        let bytes = self.take(4)?;
+        Ok(i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+    }
+
+    fn read_i64(&mut self) -> EngineResult<i64> {
+        let bytes = self.take(8)?;
+        Ok(i64::from_le_bytes([
+            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+        ]))
+    }
+
+    fn read_f64(&mut self) -> EngineResult<f64> {
+        let bytes = self.take(8)?;
+        Ok(f64::from_le_bytes([
+            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+        ]))
+    }
+
+    fn read_len_prefixed_bytes(&mut self) -> EngineResult<Vec<u8>> {
+        let len = self.read_u32()? as usize;
+        self.take(len).map(|slice| slice.to_vec())
+    }
+
+    fn read_len_prefixed_str(&mut self) -> EngineResult<String> {
+        let bytes = self.read_len_prefixed_bytes()?;
+        String::from_utf8(bytes).map_err(|_| {
+            EngineError::new(
+                ErrorCode::SerializationFailure,
+                "snapshot bundle contains invalid UTF-8 text",
+            )
+        })
+    }
+}
+
+/// Deserializes a snapshot bundle buffer.
+///
+/// Accepts both the F05 raw-BLOB binary bundle and the legacy serde_json bundle
+/// (detected by a leading `{` byte) so snapshots written before F05 still restore.
+fn deserialize_snapshot_bundle(raw: &[u8]) -> EngineResult<SnapshotBundle> {
+    if raw.first() == Some(&LEGACY_JSON_BUNDLE_FIRST_BYTE) {
+        return serde_json::from_slice(raw).map_err(|e| {
+            EngineError::new(
+                ErrorCode::SerializationFailure,
+                format!("Failed to parse legacy JSON snapshot bundle: {e}"),
+            )
+        });
+    }
+
+    let mut cursor = BundleCursor::new(raw);
+    let magic = cursor.read_u32()?;
+    if magic != SNAPSHOT_BUNDLE_MAGIC {
+        return Err(EngineError::new(
+            ErrorCode::SerializationFailure,
+            format!("Unknown snapshot bundle magic 0x{magic:08X}"),
+        ));
+    }
+    let version = cursor.read_u32()?;
+    if version != SNAPSHOT_BUNDLE_VERSION {
+        return Err(EngineError::new(
+            ErrorCode::SerializationFailure,
+            format!("Unsupported snapshot bundle version {version}"),
+        ));
+    }
+
+    let mut save_meta = Vec::new();
+    for _ in 0..cursor.read_u32()? as usize {
+        save_meta.push((
+            cursor.read_len_prefixed_str()?,
+            cursor.read_len_prefixed_str()?,
+        ));
+    }
+
+    let mut chunk_deltas = Vec::new();
+    for _ in 0..cursor.read_u32()? as usize {
+        chunk_deltas.push(SnapshotChunkRow {
+            chunk_x: cursor.read_i32()?,
+            chunk_z: cursor.read_i32()?,
+            layer: cursor.read_i32()?,
+            modified: cursor.read_i64()?,
+            payload_zstd: cursor.read_len_prefixed_bytes()?,
+            sha256: cursor.read_len_prefixed_str()?,
+        });
+    }
+
+    let mut entities = Vec::new();
+    for _ in 0..cursor.read_u32()? as usize {
+        entities.push(SnapshotEntityRow {
+            entity_uuid: cursor.read_len_prefixed_str()?,
+            chunk_x: cursor.read_i32()?,
+            chunk_z: cursor.read_i32()?,
+            payload_zstd: cursor.read_len_prefixed_bytes()?,
+        });
+    }
+
+    let mut structural_damage = Vec::new();
+    for _ in 0..cursor.read_u32()? as usize {
+        structural_damage.push(SnapshotStructuralRow {
+            building_uuid: cursor.read_len_prefixed_str()?,
+            part_id: cursor.read_i64()?,
+            health: cursor.read_f64()?,
+            destroyed: cursor.read_i64()?,
+            state_json: cursor.read_len_prefixed_str()?,
+        });
+    }
+
+    let mut factions = Vec::new();
+    for _ in 0..cursor.read_u32()? as usize {
+        factions.push((
+            cursor.read_len_prefixed_str()?,
+            cursor.read_len_prefixed_bytes()?,
+        ));
+    }
+
+    let mut populations = Vec::new();
+    for _ in 0..cursor.read_u32()? as usize {
+        populations.push((
+            cursor.read_len_prefixed_str()?,
+            cursor.read_len_prefixed_bytes()?,
+        ));
+    }
+
+    let mut event_log = Vec::new();
+    for _ in 0..cursor.read_u32()? as usize {
+        event_log.push(SnapshotEventRow {
+            id: cursor.read_i64()?,
+            sim_tick: cursor.read_i64()?,
+            event_json: cursor.read_len_prefixed_str()?,
+        });
+    }
+
+    Ok(SnapshotBundle {
+        save_meta,
+        chunk_deltas,
+        entities,
+        structural_damage,
+        factions,
+        populations,
+        event_log,
+    })
 }

@@ -515,3 +515,174 @@ fn batch_entity_upsert_and_reopen_roundtrip_integrity() -> EngineResult<()> {
 
     Ok(())
 }
+
+#[test]
+fn snapshot_round_trip_preserves_all_tables_as_raw_blobs() -> EngineResult<()> {
+    let dir = TempDir::new()?;
+    let db_path = dir.path().join("snapshot_roundtrip.sqlite");
+    let mut engine = SaveEngine::open_or_create(&db_path)?;
+
+    let meta = WorldSaveMeta {
+        save_format_version: CURRENT_SAVE_VERSION,
+        world_id: WorldId::new(),
+        world_seed: 9_876_543,
+        generator_version: 1,
+        sim_tick: 1_234,
+        sim_seconds: 42.5,
+        rng_state_json: r#"{"seed":9876543}"#.to_string(),
+        sha256: String::new(),
+    };
+    engine.save_world_meta(&meta)?;
+
+    let chunk = ChunkCoord::new(3, -2);
+    let chunk_payload = b"repeat repeat repeat repeat repeat chunk payload";
+    engine.save_chunk_delta(chunk, true, chunk_payload)?;
+
+    let building = EntityUuid::new();
+    let door = StructuralPartId::from_building_and_slot(building, 0, "gate");
+    engine.upsert_structural_damage(building, door, 75.0, false, r#"{"open":false}"#)?;
+
+    let entity = EntityUuid::new();
+    engine.upsert_entity(entity, chunk, b"entity_alpha")?;
+
+    let faction = FactionId::new();
+    engine.upsert_faction(faction, b"faction_omega")?;
+
+    engine.upsert_population("east_march", b"pop_x9")?;
+
+    let _ev = engine.append_event(1_234, r#"{"kind":"snapshot_seed"}"#)?;
+
+    let snap = engine.create_snapshot("full_world", 1_234)?;
+    assert_eq!(snap.snapshot_id, "full_world");
+    assert!(snap.compressed_bytes > 0);
+    assert_eq!(engine.list_snapshots()?.len(), 1);
+
+    // Mutate world state after the snapshot; restore must roll it back.
+    engine.save_chunk_delta(chunk, true, b"mutated")?;
+    engine.upsert_entity(entity, ChunkCoord::new(7, 7), b"entity_moved")?;
+    engine.upsert_structural_damage(building, door, 0.0, true, r#"{"breached":true}"#)?;
+    engine.upsert_faction(faction, b"faction_changed")?;
+
+    engine.restore_snapshot("full_world")?;
+
+    assert_eq!(
+        engine.load_chunk_delta(chunk)?.as_deref(),
+        Some(chunk_payload.as_slice())
+    );
+    let ents = engine.load_entities_in_chunk(chunk)?;
+    assert_eq!(ents.len(), 1);
+    assert_eq!(ents[0].1, b"entity_alpha");
+    let parts = engine.load_structural_damage(building)?;
+    assert_eq!(parts.len(), 1);
+    assert!(!parts[0].destroyed);
+    assert_eq!(parts[0].health, 75.0);
+    assert_eq!(parts[0].state_json, r#"{"open":false}"#);
+    assert_eq!(
+        engine.load_faction(faction)?.as_deref(),
+        Some(b"faction_omega".as_slice())
+    );
+    assert_eq!(
+        engine.load_population("east_march")?.as_deref(),
+        Some(b"pop_x9".as_slice())
+    );
+    let events = engine.load_events_since(0)?;
+    assert!(
+        events
+            .iter()
+            .any(|e| e.event_json == r#"{"kind":"snapshot_seed"}"#)
+    );
+    assert!(engine.verify_integrity()?);
+
+    Ok(())
+}
+
+#[test]
+fn snapshot_restores_legacy_json_bundle_for_backward_compat() -> EngineResult<()> {
+    let dir = TempDir::new()?;
+    let db_path = dir.path().join("legacy_snapshot.sqlite");
+    let mut engine = SaveEngine::open_or_create(&db_path)?;
+
+    // Seed current state that the legacy restore should replace.
+    let chunk = ChunkCoord::new(0, 0);
+    engine.save_chunk_delta(chunk, true, b"current_chunk")?;
+    let entity = EntityUuid::new();
+    engine.upsert_entity(entity, chunk, b"current_entity")?;
+    let door = StructuralPartId::from_building_and_slot(entity, 0, "door");
+    engine.upsert_structural_damage(entity, door, 50.0, false, r#"{"open":true}"#)?;
+    let faction = FactionId::new();
+    engine.upsert_faction(faction, b"current_faction")?;
+    engine.upsert_population("zone", b"current_pop")?;
+    let _ = engine.append_event(10, r#"{"tick":10}"#)?;
+
+    let entity_str = entity.to_string();
+    let faction_str = faction.to_string();
+
+    // Legacy serde_json bundle: payload_zstd fields are JSON number arrays.
+    let chunk_bytes = compress_zstd(b"legacy_chunk_payload")?;
+    let chunk_array: serde_json::Value = chunk_bytes
+        .iter()
+        .map(|b| serde_json::Value::Number((*b).into()))
+        .collect();
+    let entity_bytes = compress_zstd(b"legacy_entity_payload")?;
+    let entity_array: serde_json::Value = entity_bytes
+        .iter()
+        .map(|b| serde_json::Value::Number((*b).into()))
+        .collect();
+    let faction_bytes = compress_zstd(b"legacy_faction_payload")?;
+    let faction_array: serde_json::Value = faction_bytes
+        .iter()
+        .map(|b| serde_json::Value::Number((*b).into()))
+        .collect();
+    let pop_bytes = compress_zstd(b"legacy_pop_payload")?;
+    let pop_array: serde_json::Value = pop_bytes
+        .iter()
+        .map(|b| serde_json::Value::Number((*b).into()))
+        .collect();
+
+    let legacy_bundle = serde_json::json!({
+        "save_meta": [["save_format_version","2"],["world_id","00000000-0000-0000-0000-000000000001"],["sim_tick","555"]],
+        "chunk_deltas": [{"chunk_x":0,"chunk_z":0,"layer":0,"modified":1,"payload_zstd":chunk_array,"sha256":"cafebabe"}],
+        "entities": [{"entity_uuid":entity_str,"chunk_x":0,"chunk_z":0,"payload_zstd":entity_array}],
+        "structural_damage": [{"building_uuid":entity_str,"part_id":0,"health":100.0,"destroyed":0,"state_json":"{\"door\":true}"}],
+        "factions": [[faction_str, faction_array]],
+        "populations": [["zone", pop_array]],
+        "event_log": [{"id":9,"sim_tick":555,"event_json":"{\"kind\":\"legacy\"}"}]
+    });
+
+    let compressed = compress_zstd(&serde_json::to_vec(&legacy_bundle)?)?;
+    engine
+        .database_mut()
+        .connection()
+        .execute(
+            "INSERT INTO snapshots (snapshot_id, created_unix_secs, sim_tick, payload_zstd) VALUES (?1,?2,?3,?4)",
+            params!["legacy_snap", 1000i64, 555i64, compressed],
+        )
+        .map_err(db_err)?;
+
+    // Restore must understand the legacy JSON format (migration/compat path).
+    engine.restore_snapshot("legacy_snap")?;
+
+    assert_eq!(
+        engine.load_chunk_delta(chunk)?.as_deref(),
+        Some(b"legacy_chunk_payload".as_slice())
+    );
+    let ents = engine.load_entities_in_chunk(chunk)?;
+    assert_eq!(ents.len(), 1);
+    assert_eq!(ents[0].1, b"legacy_entity_payload");
+    let parts = engine.load_structural_damage(entity)?;
+    assert_eq!(parts.len(), 1);
+    assert_eq!(parts[0].state_json, r#"{"door":true}"#);
+    assert_eq!(
+        engine.load_faction(faction)?.as_deref(),
+        Some(b"legacy_faction_payload".as_slice())
+    );
+    assert_eq!(
+        engine.load_population("zone")?.as_deref(),
+        Some(b"legacy_pop_payload".as_slice())
+    );
+    let events = engine.load_events_since(0)?;
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].event_json, r#"{"kind":"legacy"}"#);
+
+    Ok(())
+}
