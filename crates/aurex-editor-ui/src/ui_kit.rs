@@ -85,20 +85,22 @@ pub fn paint_vertical_gradient(painter: &egui::Painter, rect: Rect, top: Color32
     painter.with_clip_rect(rect).add(egui::Shape::mesh(mesh));
 }
 
-/// Builds a rounded-rectangle vertical gradient mesh bounded strictly to `rect` (never overflows corners or `max_rect`).
-pub fn rounded_gradient_shape(
+/// Builds a per-corner rounded-rectangle vertical gradient mesh bounded strictly to `rect`
+/// (`radii` order: `[nw, ne, se, sw]`). Never overflows rounded corners or `max_rect`.
+fn rounded_gradient_shape_radii(
     rect: Rect,
-    corner_radius: f32,
+    radii: [f32; 4],
     top: Color32,
     bottom: Color32,
 ) -> egui::Shape {
-    if rect.width() <= 2.0 || rect.height() <= 2.0 {
+    if rect.width() <= 1.0 || rect.height() <= 1.0 {
         return egui::Shape::Noop;
     }
-    let r = corner_radius
-        .min(rect.width() * 0.5)
-        .min(rect.height() * 0.5)
-        .max(0.0);
+    let max_r = (rect.width() * 0.5).min(rect.height() * 0.5).max(0.0);
+    let r_nw = radii[0].clamp(0.0, max_r);
+    let r_ne = radii[1].clamp(0.0, max_r);
+    let r_se = radii[2].clamp(0.0, max_r);
+    let r_sw = radii[3].clamp(0.0, max_r);
     let h = rect.height().max(1.0);
     let color_at_y = |y: f32| -> Color32 {
         let t = ((y - rect.top()) / h).clamp(0.0, 1.0);
@@ -116,37 +118,49 @@ pub fn rounded_gradient_shape(
 
     let corners = [
         (
-            Pos2::new(rect.left() + r, rect.top() + r),
+            Pos2::new(rect.left() + r_nw, rect.top() + r_nw),
+            r_nw,
             std::f32::consts::PI,
             1.5 * std::f32::consts::PI,
         ),
         (
-            Pos2::new(rect.right() - r, rect.top() + r),
+            Pos2::new(rect.right() - r_ne, rect.top() + r_ne),
+            r_ne,
             1.5 * std::f32::consts::PI,
             2.0 * std::f32::consts::PI,
         ),
         (
-            Pos2::new(rect.right() - r, rect.bottom() - r),
+            Pos2::new(rect.right() - r_se, rect.bottom() - r_se),
+            r_se,
             0.0,
             0.5 * std::f32::consts::PI,
         ),
         (
-            Pos2::new(rect.left() + r, rect.bottom() - r),
+            Pos2::new(rect.left() + r_sw, rect.bottom() - r_sw),
+            r_sw,
             0.5 * std::f32::consts::PI,
             std::f32::consts::PI,
         ),
     ];
 
-    for (c, a0, a1) in corners {
-        for step in 0..=4 {
-            let frac = step as f32 / 4.0;
-            let ang = a0 + (a1 - a0) * frac;
-            let p = Pos2::new(c.x + ang.cos() * r, c.y + ang.sin() * r);
+    for (c, r, a0, a1) in corners {
+        if r <= 0.05 {
             mesh.vertices.push(egui::epaint::Vertex {
-                pos: p,
+                pos: c,
                 uv,
-                color: color_at_y(p.y),
+                color: color_at_y(c.y),
             });
+        } else {
+            for step in 0..=5 {
+                let frac = step as f32 / 5.0;
+                let ang = a0 + (a1 - a0) * frac;
+                let p = Pos2::new(c.x + ang.cos() * r, c.y + ang.sin() * r);
+                mesh.vertices.push(egui::epaint::Vertex {
+                    pos: p,
+                    uv,
+                    color: color_at_y(p.y),
+                });
+            }
         }
     }
 
@@ -157,6 +171,50 @@ pub fn rounded_gradient_shape(
         mesh.add_triangle(0, v1, v2);
     }
     egui::Shape::mesh(mesh)
+}
+
+/// Builds a uniform rounded-rectangle vertical gradient mesh bounded strictly to `rect` (never overflows corners or `max_rect`).
+pub fn rounded_gradient_shape(
+    rect: Rect,
+    corner_radius: f32,
+    top: Color32,
+    bottom: Color32,
+) -> egui::Shape {
+    rounded_gradient_shape_radii(rect, [corner_radius; 4], top, bottom)
+}
+
+/// Builds a per-corner rounded-rectangle vertical gradient mesh bounded strictly to `rect`.
+pub fn rounded_gradient_shape_corners(
+    rect: Rect,
+    corner_radius: CornerRadius,
+    top: Color32,
+    bottom: Color32,
+) -> egui::Shape {
+    rounded_gradient_shape_radii(
+        rect,
+        [
+            f32::from(corner_radius.nw),
+            f32::from(corner_radius.ne),
+            f32::from(corner_radius.se),
+            f32::from(corner_radius.sw),
+        ],
+        top,
+        bottom,
+    )
+}
+
+/// Paints a vertical gradient clipped strictly to per-corner `corner_radius` inside `rect`.
+pub fn paint_rounded_vertical_gradient(
+    painter: &egui::Painter,
+    rect: Rect,
+    corner_radius: CornerRadius,
+    top: Color32,
+    bottom: Color32,
+) {
+    let shape = rounded_gradient_shape_corners(rect, corner_radius, top, bottom);
+    if !matches!(shape, egui::Shape::Noop) {
+        painter.add(shape);
+    }
 }
 
 /// Fills a reserved background `ShapeIdx` with a rounded vertical gradient sized to the final `Frame` rect.
@@ -174,19 +232,42 @@ pub fn paint_frame_gradient(
     );
 }
 
+/// Fills a reserved background `ShapeIdx` with a per-corner rounded vertical gradient sized to `rect`.
+pub fn paint_frame_gradient_corners(
+    painter: &egui::Painter,
+    slot: egui::layers::ShapeIdx,
+    rect: Rect,
+    corner_radius: CornerRadius,
+    top: Color32,
+    bottom: Color32,
+) {
+    painter.set(
+        slot,
+        rounded_gradient_shape_corners(rect, corner_radius, top, bottom),
+    );
+}
+
 /// Soft 2-layer elevation drop shadow under cards, buttons, and floating panels.
 pub fn paint_drop_shadow(painter: &egui::Painter, rect: Rect, cr: CornerRadius, lift: f32) {
+    let is_light = matches!(painter.ctx().theme(), egui::Theme::Light);
+    let (outer_col, inner_col) = if is_light {
+        (
+            Color32::from_rgba_unmultiplied(15, 23, 42, 14),
+            Color32::from_rgba_unmultiplied(15, 23, 42, 24),
+        )
+    } else {
+        (
+            Color32::from_rgba_unmultiplied(0, 0, 0, 42),
+            Color32::from_rgba_unmultiplied(0, 0, 0, 74),
+        )
+    };
     painter.rect_filled(
         rect.expand2(Vec2::new(1.0, 0.5))
             .translate(Vec2::new(0.0, lift * 1.4)),
         cr,
-        Color32::from_rgba_unmultiplied(0, 0, 0, 42),
+        outer_col,
     );
-    painter.rect_filled(
-        rect.translate(Vec2::new(0.0, lift * 0.7)),
-        cr,
-        Color32::from_rgba_unmultiplied(0, 0, 0, 74),
-    );
+    painter.rect_filled(rect.translate(Vec2::new(0.0, lift * 0.7)), cr, inner_col);
 }
 
 /// Crisp 1px top specular catch-light simulating machined studio hardware depth.
@@ -208,14 +289,32 @@ pub fn paint_recessed_well_overlay(painter: &egui::Painter, rect: Rect) {
     if rect.width() <= 6.0 || rect.height() <= 6.0 {
         return;
     }
+    let is_light = matches!(painter.ctx().theme(), egui::Theme::Light);
+    let (top_shadow, bottom_rim) = if is_light {
+        (
+            Color32::from_rgba_unmultiplied(15, 23, 42, 22),
+            Color32::from_rgba_unmultiplied(255, 255, 255, 160),
+        )
+    } else {
+        (
+            Color32::from_rgba_unmultiplied(0, 0, 0, 96),
+            Color32::from_rgba_unmultiplied(255, 255, 255, 14),
+        )
+    };
     let shadow_rect = Rect::from_min_size(
         Pos2::new(rect.left() + 1.0, rect.top() + 1.0),
         Vec2::new((rect.width() - 2.0).max(1.0), 3.0),
     );
-    paint_vertical_gradient(
+    paint_rounded_vertical_gradient(
         painter,
         shadow_rect,
-        Color32::from_rgba_unmultiplied(0, 0, 0, 96),
+        CornerRadius {
+            nw: 3,
+            ne: 3,
+            sw: 0,
+            se: 0,
+        },
+        top_shadow,
         Color32::TRANSPARENT,
     );
     painter.line_segment(
@@ -223,7 +322,7 @@ pub fn paint_recessed_well_overlay(painter: &egui::Painter, rect: Rect) {
             Pos2::new(rect.left() + 3.0, rect.bottom() - 1.0),
             Pos2::new(rect.right() - 3.0, rect.bottom() - 1.0),
         ],
-        Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 14)),
+        Stroke::new(1.0, bottom_rim),
     );
 }
 
@@ -437,7 +536,7 @@ fn styled_action_button(
             paint_drop_shadow(p, rect, radius::MD, 1.6);
             p.rect_filled(rect, radius::MD, fill);
             let top_col = lerp_color(fill, Color32::WHITE, 0.05);
-            let bot_col = lerp_color(fill, Color32::BLACK, 0.16);
+            let bot_col = lerp_color(fill, Color32::from_rgb(12, 24, 62), 0.18);
             p.add(rounded_gradient_shape(
                 rect.shrink(1.0),
                 5.0,
@@ -449,15 +548,15 @@ fn styled_action_button(
         ButtonVariant::Secondary => {
             paint_drop_shadow(p, rect, radius::MD, 1.2);
             p.rect_filled(rect, radius::MD, fill);
-            let top_col = lerp_color(fill, Color32::WHITE, 0.06);
-            let bot_col = lerp_color(fill, Color32::BLACK, 0.16);
+            let top_col = pal.gradient_top(fill, 0.06);
+            let bot_col = pal.gradient_bottom(fill, 0.16, 0.22);
             p.add(rounded_gradient_shape(
                 rect.shrink(1.0),
                 5.0,
                 top_col,
                 bot_col,
             ));
-            paint_top_bevel(p, rect, 4.0, 26);
+            paint_top_bevel(p, rect, 4.0, if pal.is_light() { 140 } else { 26 });
         }
         ButtonVariant::Ghost | ButtonVariant::Danger => {
             p.rect_filled(rect, radius::MD, fill);
@@ -539,11 +638,12 @@ pub fn icon_button_toned(
     let p = ui.painter();
     p.rect_filled(rect, radius::SM, bg);
     if active {
-        paint_vertical_gradient(
+        paint_rounded_vertical_gradient(
             p,
             rect.shrink(1.0),
-            lerp_color(bg, Color32::WHITE, 0.08),
-            lerp_color(bg, Color32::BLACK, 0.12),
+            CornerRadius::same(3),
+            pal.gradient_top(bg, 0.08),
+            pal.gradient_bottom(bg, 0.12, 0.14),
         );
         paint_top_bevel(p, rect, 3.0, 32);
     }
@@ -602,12 +702,19 @@ pub fn toggle_switch(ui: &mut Ui, pal: &AurexPalette, on: &mut bool) -> Response
     );
     let thumb_x = egui::lerp((rect.left() + 9.0)..=(rect.right() - 9.0), t);
     let thumb_c = Pos2::new(thumb_x, rect.center().y);
+    p.circle_filled(thumb_c + Vec2::new(0.0, 1.2), 6.2, pal.shadow_color(90));
     p.circle_filled(
-        thumb_c + Vec2::new(0.0, 1.2),
-        6.2,
-        Color32::from_rgba_unmultiplied(0, 0, 0, 90),
+        thumb_c,
+        6.0,
+        if pal.is_light() {
+            Color32::WHITE
+        } else {
+            Color32::from_rgb(236, 240, 248)
+        },
     );
-    p.circle_filled(thumb_c, 6.0, Color32::from_rgb(236, 240, 248));
+    if pal.is_light() {
+        p.circle_stroke(thumb_c, 6.0, Stroke::new(1.0, border_col));
+    }
     p.circle_filled(
         thumb_c + Vec2::new(-1.0, -1.5),
         2.5,
@@ -716,11 +823,12 @@ pub fn sidebar_nav_item(
     p.rect_filled(rect, radius::MD, bg);
 
     if active {
-        paint_vertical_gradient(
+        paint_rounded_vertical_gradient(
             p,
             rect.shrink(1.0),
-            lerp_color(bg, Color32::WHITE, 0.08),
-            lerp_color(bg, Color32::BLACK, 0.14),
+            CornerRadius::same(5),
+            pal.gradient_top(bg, 0.08),
+            pal.gradient_bottom(bg, 0.14, 0.16),
         );
         paint_top_bevel(p, rect, 4.0, 30);
         p.rect_stroke(
@@ -885,7 +993,7 @@ pub fn surface_panel<R>(
             offset: [0, 4],
             blur: 12,
             spread: 0,
-            color: Color32::from_rgba_unmultiplied(0, 0, 0, 88),
+            color: pal.shadow_color(88),
         })
         .inner_margin(Margin::same(12))
         .show(ui, |ui| {
@@ -908,7 +1016,7 @@ pub fn surface_panel<R>(
             resp.response.rect.shrink(1.0),
             5.0,
             lerp_color(pal.surface_elevated, pal.panel, 0.45),
-            lerp_color(pal.panel, Color32::BLACK, 0.15),
+            pal.gradient_bottom(pal.panel, 0.15, 0.20),
         );
     }
     paint_top_bevel(ui.painter(), resp.response.rect, 5.0, 26);
@@ -942,7 +1050,7 @@ pub fn panel_section(
             offset: [0, 3],
             blur: 9,
             spread: 0,
-            color: Color32::from_rgba_unmultiplied(0, 0, 0, 72),
+            color: pal.shadow_color(72),
         })
         .inner_margin(Margin::same(0))
         .show(ui, |ui| {
@@ -956,25 +1064,33 @@ pub fn panel_section(
             } else {
                 pal.surface_elevated
             };
-            p.rect_filled(
-                h_rect,
-                if is_open {
-                    CornerRadius {
-                        nw: 6,
-                        ne: 6,
-                        sw: 0,
-                        se: 0,
-                    }
-                } else {
-                    radius::MD
-                },
-                h_bg,
-            );
-            paint_vertical_gradient(
+            let hdr_cr = if is_open {
+                CornerRadius {
+                    nw: 6,
+                    ne: 6,
+                    sw: 0,
+                    se: 0,
+                }
+            } else {
+                radius::MD
+            };
+            let hdr_inner_cr = if is_open {
+                CornerRadius {
+                    nw: 5,
+                    ne: 5,
+                    sw: 0,
+                    se: 0,
+                }
+            } else {
+                CornerRadius::same(5)
+            };
+            p.rect_filled(h_rect, hdr_cr, h_bg);
+            paint_rounded_vertical_gradient(
                 p,
                 h_rect.shrink(1.0),
-                lerp_color(h_bg, Color32::WHITE, 0.05),
-                lerp_color(h_bg, Color32::BLACK, 0.14),
+                hdr_inner_cr,
+                pal.gradient_top(h_bg, 0.05),
+                pal.gradient_bottom(h_bg, 0.14, 0.20),
             );
             paint_top_bevel(p, h_rect, 4.0, 24);
             paint_icon(
@@ -1033,7 +1149,7 @@ pub fn panel_section(
                         Pos2::new(h_rect.left() + 1.0, sep_y + 1.0),
                         Vec2::new((h_rect.width() - 2.0).max(1.0), 4.0),
                     ),
-                    Color32::from_rgba_unmultiplied(0, 0, 0, 56),
+                    pal.shadow_color(56),
                     Color32::TRANSPARENT,
                 );
                 Frame::new()
@@ -1155,9 +1271,10 @@ pub fn vec3_input(
                 se: 0,
             };
             ui.painter().rect_filled(cap, cap_cr, *axis_col);
-            paint_vertical_gradient(
+            paint_rounded_vertical_gradient(
                 ui.painter(),
                 cap,
+                cap_cr,
                 lerp_color(*axis_col, Color32::WHITE, 0.14),
                 lerp_color(*axis_col, Color32::BLACK, 0.18),
             );
@@ -1357,12 +1474,14 @@ pub fn paint_bezier_wire(
         pts.push(p.to_pos2());
     }
     let shadow_pts: Vec<Pos2> = pts.iter().map(|p| *p + Vec2::new(0.0, 2.2)).collect();
+    let wire_shadow_col = if matches!(painter.ctx().theme(), egui::Theme::Light) {
+        Color32::from_rgba_unmultiplied(15, 23, 42, 34)
+    } else {
+        Color32::from_rgba_unmultiplied(0, 0, 0, 120)
+    };
     painter.add(egui::Shape::line(
         shadow_pts,
-        Stroke::new(
-            if selected { 4.2 } else { 3.2 },
-            Color32::from_rgba_unmultiplied(0, 0, 0, 120),
-        ),
+        Stroke::new(if selected { 4.2 } else { 3.2 }, wire_shadow_col),
     ));
     let width = if selected { 2.5 } else { 1.9 };
     painter.add(egui::Shape::line(pts, Stroke::new(width, color)));
@@ -1380,7 +1499,7 @@ pub fn paint_orientation_gizmo(
     painter.circle_filled(
         center + Vec2::new(0.0, 2.5),
         radius_px + 4.0,
-        Color32::from_rgba_unmultiplied(0, 0, 0, 96),
+        pal.shadow_color(96),
     );
     painter.circle_filled(
         center,

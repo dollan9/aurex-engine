@@ -236,6 +236,60 @@ impl AurexPalette {
         }
     }
 
+    /// Returns `true` when this palette represents `StudioLight`.
+    #[must_use]
+    pub const fn is_light(&self) -> bool {
+        self.bg.r() > 128
+    }
+
+    /// Top highlight stop for brushed studio vertical gradients (theme-aware).
+    #[must_use]
+    pub fn gradient_top(&self, base: Color32, dark_lift: f32) -> Color32 {
+        let lift = if self.is_light() {
+            (dark_lift * 1.6).clamp(0.0, 0.45)
+        } else {
+            dark_lift.clamp(0.0, 1.0)
+        };
+        crate::ui_kit::lerp_color(base, Color32::WHITE, lift)
+    }
+
+    /// Bottom shaded stop for brushed studio surfaces, avoiding muddy black lerps in `StudioLight`.
+    #[must_use]
+    pub fn gradient_bottom(&self, base: Color32, dark_depth: f32, light_depth: f32) -> Color32 {
+        if self.is_light() {
+            crate::ui_kit::lerp_color(base, self.border, light_depth)
+        } else {
+            crate::ui_kit::lerp_color(base, Color32::BLACK, dark_depth)
+        }
+    }
+
+    /// Theme-aware soft drop shadow color (crisp slate tint in `StudioLight`, deep umbra in `IndustrialDark`).
+    #[must_use]
+    pub fn shadow_color(&self, dark_alpha: u8) -> Color32 {
+        if self.is_light() {
+            let light_alpha = (f32::from(dark_alpha) * 0.28).round().clamp(10.0, 42.0) as u8;
+            Color32::from_rgba_unmultiplied(15, 23, 42, light_alpha)
+        } else {
+            Color32::from_rgba_unmultiplied(0, 0, 0, dark_alpha)
+        }
+    }
+
+    /// Translucent floating overlay fill derived from the active theme surface.
+    #[must_use]
+    pub fn overlay_fill(&self, alpha: u8) -> Color32 {
+        Color32::from_rgba_unmultiplied(self.panel.r(), self.panel.g(), self.panel.b(), alpha)
+    }
+
+    /// Theme-aware node/canvas grid line color.
+    #[must_use]
+    pub fn grid_line_color(&self, major: bool) -> Color32 {
+        if self.is_light() {
+            Color32::from_rgba_unmultiplied(100, 116, 139, if major { 38 } else { 18 })
+        } else {
+            Color32::from_rgba_unmultiplied(160, 168, 186, if major { 26 } else { 12 })
+        }
+    }
+
     /// Installs bundled SIL OFL Inter (Regular/Medium/SemiBold) and JetBrains Mono once per context.
     pub fn ensure_fonts_installed(ctx: &egui::Context) {
         let marker = egui::Id::unique("dorex_fonts_installed_v2");
@@ -405,13 +459,13 @@ impl AurexPalette {
             offset: [0, 8],
             blur: 24,
             spread: 0,
-            color: Color32::from_rgba_unmultiplied(0, 0, 0, 128),
+            color: self.shadow_color(128),
         };
         visuals.popup_shadow = Shadow {
             offset: [0, 6],
             blur: 18,
             spread: 0,
-            color: Color32::from_rgba_unmultiplied(0, 0, 0, 110),
+            color: self.shadow_color(110),
         };
         visuals.menu_corner_radius = radius::MD;
 

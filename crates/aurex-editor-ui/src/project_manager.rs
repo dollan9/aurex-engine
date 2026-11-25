@@ -12,9 +12,9 @@ use crate::state::{
 use crate::theme::{AurexPalette, EditorThemeMode, radius, space, type_scale};
 use crate::ui_kit::{
     SemanticTone, danger_button, empty_state, ghost_button, icon_button, lerp_color,
-    paint_drop_shadow, paint_frame_gradient, paint_top_bevel, paint_vertical_gradient,
-    primary_button, property_row, search_field, secondary_button, semantic_badge, sidebar_nav_item,
-    surface_panel, toggle_switch,
+    paint_drop_shadow, paint_frame_gradient_corners, paint_rounded_vertical_gradient,
+    paint_top_bevel, paint_vertical_gradient, primary_button, property_row, search_field,
+    secondary_button, semantic_badge, sidebar_nav_item, surface_panel, toggle_switch,
 };
 use aurex_commands::CommandRequest;
 use aurex_core::RenderingProfile;
@@ -92,8 +92,8 @@ fn paint_template_preview(
         se: 0,
     };
 
-    // Restrained studio lighting mood per template (dark cinematic slate tones, never garish neon)
-    let (sky_top, sky_hor, floor_top, floor_bot, rim_tint) = match tmpl {
+    // Restrained studio lighting mood per template (adapts cleanly to IndustrialDark & StudioLight)
+    let (dark_sky_top, dark_sky_hor, dark_floor_top, dark_floor_bot, rim_tint) = match tmpl {
         ProjectTemplateKind::OpenWorld | ProjectTemplateKind::Survival => (
             Color32::from_rgb(16, 21, 31),
             Color32::from_rgb(44, 52, 68),
@@ -130,6 +130,16 @@ fn paint_template_preview(
             Color32::from_rgb(122, 156, 232),
         ),
     };
+    let (sky_top, sky_hor, floor_top, floor_bot) = if pal.is_light() {
+        (
+            lerp_color(Color32::from_rgb(225, 231, 242), rim_tint, 0.10),
+            lerp_color(Color32::from_rgb(239, 243, 249), rim_tint, 0.12),
+            lerp_color(Color32::from_rgb(218, 225, 237), rim_tint, 0.08),
+            lerp_color(Color32::from_rgb(201, 210, 224), rim_tint, 0.08),
+        )
+    } else {
+        (dark_sky_top, dark_sky_hor, dark_floor_top, dark_floor_bot)
+    };
 
     // Rounded backdrop clip base
     painter.rect_filled(rect, top_cr, floor_bot);
@@ -138,7 +148,7 @@ fn paint_template_preview(
     let sky_rect = Rect::from_min_max(rect.min, Pos2::new(rect.right(), horizon_y));
     let floor_rect = Rect::from_min_max(Pos2::new(rect.left(), horizon_y), rect.max);
 
-    paint_vertical_gradient(painter, sky_rect, sky_top, sky_hor);
+    paint_rounded_vertical_gradient(painter, sky_rect, top_cr, sky_top, sky_hor);
     paint_vertical_gradient(painter, floor_rect, floor_top, floor_bot);
 
     // Volumetric studio rim spotlight behind focal silhouette
@@ -198,7 +208,7 @@ fn paint_template_preview(
     let base_y = horizon_y + rect.height() * 0.16;
     let face_top = lerp_color(pal.surface_elevated, rim_tint, 0.42);
     let face_left = lerp_color(pal.panel, rim_tint, 0.22);
-    let face_right = lerp_color(pal.sidebar, Color32::BLACK, 0.28);
+    let face_right = pal.gradient_bottom(pal.sidebar, 0.28, 0.48);
     let rim_stroke = Stroke::new(
         1.0,
         Color32::from_rgba_unmultiplied(rim_tint.r(), rim_tint.g(), rim_tint.b(), 125),
@@ -477,7 +487,11 @@ fn paint_template_preview(
         painter,
         Rect::from_min_max(Pos2::new(rect.left(), rect.bottom() - 20.0), rect.max),
         Color32::TRANSPARENT,
-        Color32::from_rgba_unmultiplied(12, 14, 19, 175),
+        if pal.is_light() {
+            Color32::from_rgba_unmultiplied(pal.panel.r(), pal.panel.g(), pal.panel.b(), 155)
+        } else {
+            Color32::from_rgba_unmultiplied(12, 14, 19, 175)
+        },
     );
 
     // Crisp elevated template icon badge in top-left corner (keeps focal diorama unobstructed)
@@ -488,7 +502,7 @@ fn paint_template_preview(
     painter.rect_filled(
         chip_rect.translate(Vec2::new(0.0, 1.5)),
         radius::SM,
-        Color32::from_rgba_unmultiplied(0, 0, 0, 95),
+        pal.shadow_color(95),
     );
     painter.rect_filled(
         chip_rect,
@@ -496,7 +510,12 @@ fn paint_template_preview(
         if selected {
             pal.selected_bg
         } else {
-            Color32::from_rgba_unmultiplied(24, 28, 36, 224)
+            Color32::from_rgba_unmultiplied(
+                pal.surface_elevated.r(),
+                pal.surface_elevated.g(),
+                pal.surface_elevated.b(),
+                232,
+            )
         },
     );
     paint_top_bevel(painter, chip_rect, 2.0, 32);
@@ -556,7 +575,7 @@ pub fn render_project_manager(
                 ui.painter(),
                 sb_bg,
                 lerp_color(pal.surface_elevated, pal.sidebar, 0.58),
-                lerp_color(pal.sidebar, Color32::BLACK, 0.24),
+                pal.gradient_bottom(pal.sidebar, 0.24, 0.24),
             );
             // Studio Brand Lockup
             ui.horizontal(|ui| {
@@ -674,14 +693,23 @@ pub fn render_project_manager(
             paint_vertical_gradient(
                 ui.painter(),
                 Rect::from_min_size(full_r.min, Vec2::new(full_r.width(), 220.0)),
-                Color32::from_rgba_unmultiplied(36, 48, 76, 38),
+                if pal.is_light() {
+                    Color32::from_rgba_unmultiplied(
+                        pal.accent.r(),
+                        pal.accent.g(),
+                        pal.accent.b(),
+                        18,
+                    )
+                } else {
+                    Color32::from_rgba_unmultiplied(36, 48, 76, 38)
+                },
                 Color32::TRANSPARENT,
             );
             // Soft drop shadow cast along the left sidebar edge for physical layering
             let mut sb_mesh = egui::Mesh::default();
             let uv = egui::epaint::WHITE_UV;
             let sh_r = Rect::from_min_size(full_r.min, Vec2::new(14.0, full_r.height()));
-            let dark = Color32::from_rgba_unmultiplied(0, 0, 0, 88);
+            let dark = pal.shadow_color(88);
             sb_mesh.colored_vertex(sh_r.left_top(), dark);
             sb_mesh.colored_vertex(sh_r.right_top(), Color32::TRANSPARENT);
             sb_mesh.colored_vertex(sh_r.right_bottom(), Color32::TRANSPARENT);
@@ -981,11 +1009,17 @@ fn render_wizard_step_template(ui: &mut Ui, state: &mut EditorUiState, pal: &Aur
                     Pos2::new(rect.left() + 1.0, prev_rect.bottom()),
                     Pos2::new(rect.right() - 1.0, rect.bottom() - 1.0),
                 );
-                paint_vertical_gradient(
+                paint_rounded_vertical_gradient(
                     p,
                     body_rect,
-                    lerp_color(fill, Color32::WHITE, 0.03),
-                    lerp_color(fill, Color32::BLACK, 0.14),
+                    CornerRadius {
+                        nw: 0,
+                        ne: 0,
+                        sw: 5,
+                        se: 5,
+                    },
+                    pal.gradient_top(fill, 0.03),
+                    pal.gradient_bottom(fill, 0.14, 0.18),
                 );
                 paint_template_preview(p, prev_rect, *tmpl, selected, pal);
 
@@ -1746,7 +1780,7 @@ fn render_projects_view(ui: &mut Ui, session: &mut EngineSession, state: &mut Ed
                                 offset: [0, 5],
                                 blur: 14,
                                 spread: 0,
-                                color: Color32::from_rgba_unmultiplied(0, 0, 0, 96),
+                                color: pal.shadow_color(96),
                             })
                             .inner_margin(Margin::same(0))
                             .show(ui, |ui| {
@@ -1936,13 +1970,18 @@ fn render_projects_view(ui: &mut Ui, session: &mut EngineSession, state: &mut Ed
                                             }
                                         });
                                     if let Some(slot) = footer_grad {
-                                        paint_frame_gradient(
+                                        paint_frame_gradient_corners(
                                             ui.painter(),
                                             slot,
                                             footer_resp.response.rect.shrink(1.0),
-                                            5.0,
+                                            CornerRadius {
+                                                nw: 0,
+                                                ne: 0,
+                                                sw: 5,
+                                                se: 5,
+                                            },
                                             lerp_color(pal.surface_elevated, pal.panel, 0.42),
-                                            lerp_color(pal.panel, Color32::BLACK, 0.16),
+                                            pal.gradient_bottom(pal.panel, 0.16, 0.20),
                                         );
                                     }
                                 });
