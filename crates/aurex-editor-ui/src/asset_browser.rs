@@ -270,7 +270,7 @@ pub fn render_asset_browser(
                     tree_resp.response.rect.shrink(1.0),
                     5.0,
                     lerp_color(pal.surface_elevated, pal.sidebar, 0.65),
-                    lerp_color(pal.sidebar, Color32::BLACK, 0.16),
+                    pal.gradient_bottom(pal.sidebar, 0.16, 0.22),
                 );
             }
             paint_top_bevel(ui.painter(), tree_resp.response.rect, 4.0, 20);

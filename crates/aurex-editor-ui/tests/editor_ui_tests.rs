@@ -1,15 +1,20 @@
 #![forbid(unsafe_code)]
 
 use aurex_core::{EntityUuid, FeatureStatus};
-use aurex_editor_ui::ui_kit::lerp_color;
+use aurex_editor_ui::icons::Icon;
+use aurex_editor_ui::ui_kit::{
+    icon_button, lerp_color, panel_section, primary_button, rounded_gradient_shape,
+    rounded_gradient_shape_corners, secondary_button, sidebar_nav_item, surface_panel,
+};
 use aurex_editor_ui::{
     AurexEditorApp, AurexPalette, EditorThemeMode, ProjectManagerSection, WorkspaceKind,
     format_fps_readout, mcp_status_display, sync_selection_to_session, wcag_contrast_ratio,
+    wcag_relative_luminance,
 };
 use aurex_profiler::FrameMetricsSummary;
 use aurex_project::ProjectManager;
 use aurex_rendering::RenderStats;
-use egui::Color32;
+use egui::{Color32, CornerRadius, Pos2, Rect, Vec2};
 use tempfile::tempdir;
 
 #[test]
@@ -386,6 +391,326 @@ fn idle_editor_does_not_request_continuous_redraw_until_active_sim_or_pie()
     assert!(stop.ok, "game.stop failed: {:?}", stop.error);
     assert!(app.session.context.pie_session.is_none());
     assert!(!app.needs_continuous_redraw());
+
+    Ok(())
+}
+
+fn assert_mesh_respects_rounded_corners(mesh: &egui::Mesh, rect: Rect, cr: CornerRadius) {
+    assert!(!mesh.vertices.is_empty());
+    let max_r = (rect.width() * 0.5).min(rect.height() * 0.5).max(0.0);
+    let r_nw = f32::from(cr.nw).clamp(0.0, max_r);
+    let r_ne = f32::from(cr.ne).clamp(0.0, max_r);
+    let r_se = f32::from(cr.se).clamp(0.0, max_r);
+    let r_sw = f32::from(cr.sw).clamp(0.0, max_r);
+
+    for v in &mesh.vertices {
+        assert!(
+            v.pos.x >= rect.left() - 1e-3
+                && v.pos.x <= rect.right() + 1e-3
+                && v.pos.y >= rect.top() - 1e-3
+                && v.pos.y <= rect.bottom() + 1e-3,
+            "gradient vertex {:?} overflowed rect {:?}",
+            v.pos,
+            rect
+        );
+        if r_nw > 0.5 && v.pos.x < rect.left() + r_nw && v.pos.y < rect.top() + r_nw {
+            let c = Pos2::new(rect.left() + r_nw, rect.top() + r_nw);
+            assert!(
+                v.pos.distance(c) <= r_nw + 1e-2,
+                "NW vertex {:?} escaped corner radius {r_nw} of {:?}",
+                v.pos,
+                rect
+            );
+        }
+        if r_ne > 0.5 && v.pos.x > rect.right() - r_ne && v.pos.y < rect.top() + r_ne {
+            let c = Pos2::new(rect.right() - r_ne, rect.top() + r_ne);
+            assert!(
+                v.pos.distance(c) <= r_ne + 1e-2,
+                "NE vertex {:?} escaped corner radius {r_ne} of {:?}",
+                v.pos,
+                rect
+            );
+        }
+        if r_se > 0.5 && v.pos.x > rect.right() - r_se && v.pos.y > rect.bottom() - r_se {
+            let c = Pos2::new(rect.right() - r_se, rect.bottom() - r_se);
+            assert!(
+                v.pos.distance(c) <= r_se + 1e-2,
+                "SE vertex {:?} escaped corner radius {r_se} of {:?}",
+                v.pos,
+                rect
+            );
+        }
+        if r_sw > 0.5 && v.pos.x < rect.left() + r_sw && v.pos.y > rect.bottom() - r_sw {
+            let c = Pos2::new(rect.left() + r_sw, rect.bottom() - r_sw);
+            assert!(
+                v.pos.distance(c) <= r_sw + 1e-2,
+                "SW vertex {:?} escaped corner radius {r_sw} of {:?}",
+                v.pos,
+                rect
+            );
+        }
+    }
+
+    let has_corner = |corner: Pos2| -> bool {
+        mesh.vertices
+            .iter()
+            .any(|v| (v.pos.x - corner.x).abs() < 1e-2 && (v.pos.y - corner.y).abs() < 1e-2)
+    };
+    assert_eq!(has_corner(rect.left_top()), r_nw <= 0.05);
+    assert_eq!(has_corner(rect.right_top()), r_ne <= 0.05);
+    assert_eq!(has_corner(rect.right_bottom()), r_se <= 0.05);
+    assert_eq!(has_corner(rect.left_bottom()), r_sw <= 0.05);
+}
+
+fn collect_meshes(shape: &egui::Shape, out: &mut Vec<egui::Mesh>) {
+    match shape {
+        egui::Shape::Mesh(m) => out.push((**m).clone()),
+        egui::Shape::Vec(list) => {
+            for s in list {
+                collect_meshes(s, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_dark_large_rects(shape: &egui::Shape, bad: &mut Vec<(Rect, Color32)>) {
+    match shape {
+        egui::Shape::Rect(r) => {
+            let c = r.fill;
+            if r.rect.width() >= 20.0
+                && r.rect.height() >= 20.0
+                && c.a() >= 180
+                && c.r() < 50
+                && c.g() < 50
+                && c.b() < 50
+            {
+                bad.push((r.rect, c));
+            }
+        }
+        egui::Shape::Vec(list) => {
+            for s in list {
+                collect_dark_large_rects(s, bad);
+            }
+        }
+        _ => {}
+    }
+}
+
+#[test]
+fn rounded_gradient_shape_clips_strictly_to_rounded_corners_and_bounds()
+-> Result<(), Box<dyn std::error::Error>> {
+    let rect = Rect::from_min_size(Pos2::new(24.0, 48.0), Vec2::new(160.0, 40.0));
+    let top = Color32::from_rgb(245, 247, 250);
+    let bottom = Color32::from_rgb(220, 224, 232);
+
+    // Uniform rounded gradient
+    let uniform = rounded_gradient_shape(rect, 6.0, top, bottom);
+    let egui::Shape::Mesh(mesh) = &uniform else {
+        return Err(format!("expected rounded Mesh shape, got {uniform:?}").into());
+    };
+    assert_mesh_respects_rounded_corners(mesh, rect, CornerRadius::same(6));
+
+    // Top-only rounded header gradient (e.g. node headers, open panel_section headers)
+    let top_cr = CornerRadius {
+        nw: 6,
+        ne: 6,
+        sw: 0,
+        se: 0,
+    };
+    let top_only = rounded_gradient_shape_corners(rect, top_cr, top, bottom);
+    let egui::Shape::Mesh(mesh) = &top_only else {
+        return Err(format!("expected top-rounded Mesh shape, got {top_only:?}").into());
+    };
+    assert_mesh_respects_rounded_corners(mesh, rect, top_cr);
+
+    // Bottom-only rounded card body gradient (e.g. template card body, project card footer)
+    let bot_cr = CornerRadius {
+        nw: 0,
+        ne: 0,
+        sw: 5,
+        se: 5,
+    };
+    let bot_only = rounded_gradient_shape_corners(rect, bot_cr, top, bottom);
+    let egui::Shape::Mesh(mesh) = &bot_only else {
+        return Err(format!("expected bottom-rounded Mesh shape, got {bot_only:?}").into());
+    };
+    assert_mesh_respects_rounded_corners(mesh, rect, bot_cr);
+
+    // Degenerate rects yield Noop without panic
+    assert!(matches!(
+        rounded_gradient_shape(
+            Rect::from_min_size(Pos2::ZERO, Vec2::new(1.0, 20.0)),
+            6.0,
+            top,
+            bottom
+        ),
+        egui::Shape::Noop
+    ));
+    Ok(())
+}
+
+#[test]
+fn rounded_ui_widgets_emit_rounded_gradient_meshes_without_square_corner_clipping() {
+    let ctx = egui::Context::default();
+    let pal = AurexPalette::studio_light();
+    pal.apply_to_ctx(&ctx, EditorThemeMode::StudioLight, 1.0);
+
+    let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let _ = primary_button(ui, &pal, Some(Icon::Plus), "Create");
+        let _ = secondary_button(ui, &pal, Some(Icon::Settings), "Options");
+        let _ = icon_button(ui, &pal, Icon::Play, true, "Active Play");
+        let _ = sidebar_nav_item(ui, &pal, Icon::Home, "Home", Some("3"), true);
+        surface_panel(ui, &pal, Some("Card"), |ui| {
+            ui.label("Body");
+        });
+        panel_section(
+            ui,
+            &pal,
+            "test_sec",
+            Icon::Layers,
+            "Section",
+            true,
+            None,
+            |ui| {
+                ui.label("Inner");
+            },
+        );
+    });
+    out.textures_delta.clear();
+
+    let mut meshes = Vec::new();
+    for clipped in &out.shapes {
+        collect_meshes(&clipped.shape, &mut meshes);
+    }
+    assert!(
+        !meshes.is_empty(),
+        "expected gradient meshes from rounded ui_kit widgets"
+    );
+    // Every rounded widget gradient mesh has more than 4 perimeter vertices (center + curved arcs),
+    // verifying none fell back to a 4-vertex sharp rectangle.
+    let rounded_mesh_count = meshes.iter().filter(|m| m.vertices.len() > 8).count();
+    assert!(
+        rounded_mesh_count >= 5,
+        "expected >= 5 rounded gradient meshes across buttons, active nav/icon, card, and section header, found {rounded_mesh_count}"
+    );
+}
+
+#[test]
+fn studio_light_theme_parity_gradients_and_surfaces_avoid_dark_fills()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dark = AurexPalette::industrial_dark();
+    let light = AurexPalette::studio_light();
+    assert!(!dark.is_light());
+    assert!(light.is_light());
+
+    // Neutral light surfaces must stay bright at gradient bottoms (no muddy black lerps)
+    // and retain WCAG AA >= 4.5:1 text contrast across primary, secondary, and muted labels.
+    for surface in [light.bg, light.sidebar, light.panel, light.surface_elevated] {
+        let bottom = light.gradient_bottom(surface, 0.20, 0.24);
+        let lum = wcag_relative_luminance(bottom);
+        assert!(
+            lum >= 0.70,
+            "StudioLight gradient bottom {bottom:?} became too dark (luminance={lum:.3}) for surface {surface:?}"
+        );
+        for (label, fg) in [
+            ("text_primary", light.text_primary),
+            ("text_secondary", light.text_secondary),
+            ("text_muted", light.text_muted),
+        ] {
+            let ratio = wcag_contrast_ratio(fg, bottom);
+            assert!(
+                ratio >= 4.5,
+                "StudioLight {label} contrast ({ratio:.2}:1) failed on gradient bottom {bottom:?}"
+            );
+        }
+    }
+
+    // Floating HUD / minimap overlay fill in StudioLight must remain bright and readable
+    let overlay = light.overlay_fill(236);
+    let [or, og, ob, oa] = overlay.to_srgba_unmultiplied();
+    assert_eq!(oa, 236);
+    let overlay_opaque = Color32::from_rgb(or, og, ob);
+    assert!(wcag_relative_luminance(overlay_opaque) >= 0.85);
+    assert!(wcag_contrast_ratio(light.text_primary, overlay_opaque) >= 12.0);
+    assert!(wcag_contrast_ratio(light.text_secondary, overlay_opaque) >= 6.5);
+
+    // Light drop shadow must be subtle rather than heavy black soot
+    assert!(light.shadow_color(96).a() <= 42);
+    assert_ne!(light.grid_line_color(true), dark.grid_line_color(true));
+
+    // Render full editor workspaces in StudioLight and verify zero large dark RectShape regressions
+    let dir = tempdir()?;
+    let pm = ProjectManager::new(dir.path().join("projects.json"));
+    let mut app = AurexEditorApp::new(pm, false);
+    app.state.theme_mode = EditorThemeMode::StudioLight;
+
+    let ctx = egui::Context::default();
+    let raw = egui::RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1440.0, 900.0))),
+        ..Default::default()
+    };
+
+    // Check Project Manager (Home / NewGame / RecentProjects / ProjectTemplates)
+    for sec in [
+        ProjectManagerSection::Home,
+        ProjectManagerSection::NewGame,
+        ProjectManagerSection::RecentProjects,
+        ProjectManagerSection::ProjectTemplates,
+    ] {
+        app.state.pm_section = sec;
+        let mut out = ctx.run_ui(raw.clone(), |ui| {
+            app.render_ui(ui);
+        });
+        let mut dark_rects = Vec::new();
+        for clipped in &out.shapes {
+            collect_dark_large_rects(&clipped.shape, &mut dark_rects);
+        }
+        out.textures_delta.clear();
+        assert!(
+            dark_rects.is_empty(),
+            "StudioLight Project Manager ({sec:?}) emitted dark fills: {dark_rects:?}"
+        );
+    }
+
+    // Create a project and check World (viewport HUD), VisualScripting (node editor + minimap),
+    // Materials (PBR stage), and Assets (asset browser) in StudioLight
+    let create = app.session.execute(aurex_commands::CommandRequest {
+        command_id: "project.create".into(),
+        params: serde_json::json!({
+            "name": "LightParityProject",
+            "location": dir.path(),
+            "template": "empty_project",
+            "starter_content": false
+        }),
+        dry_run: false,
+        agent_id: None,
+        transaction_id: None,
+    });
+    assert!(create.ok);
+    app.state.show_project_manager = false;
+
+    for ws in [
+        WorkspaceKind::World,
+        WorkspaceKind::VisualScripting,
+        WorkspaceKind::Materials,
+        WorkspaceKind::Assets,
+    ] {
+        app.state.active_workspace = ws;
+        let mut out = ctx.run_ui(raw.clone(), |ui| {
+            app.render_ui(ui);
+        });
+        assert_eq!(ctx.theme(), egui::Theme::Light);
+        let mut dark_rects = Vec::new();
+        for clipped in &out.shapes {
+            collect_dark_large_rects(&clipped.shape, &mut dark_rects);
+        }
+        out.textures_delta.clear();
+        assert!(
+            dark_rects.is_empty(),
+            "StudioLight workspace {ws:?} emitted dark fills: {dark_rects:?}"
+        );
+    }
 
     Ok(())
 }

@@ -11,8 +11,8 @@ use crate::state::NodeCanvasState;
 use crate::theme::{AurexPalette, radius, space, type_scale};
 use crate::ui_kit::{
     SemanticTone, icon_button, lerp_color, paint_bezier_wire, paint_drop_shadow,
-    paint_frame_gradient, paint_recessed_well_overlay, paint_top_bevel, paint_vertical_gradient,
-    search_field, secondary_button, semantic_badge, toolbar_divider,
+    paint_frame_gradient, paint_recessed_well_overlay, paint_rounded_vertical_gradient,
+    paint_top_bevel, search_field, secondary_button, semantic_badge, toolbar_divider,
 };
 use egui::{
     Align2, Color32, CornerRadius, Frame, Margin, Pos2, Rect, RichText, ScrollArea, Sense, Stroke,
@@ -184,8 +184,8 @@ pub fn render_node_editor(
             slot,
             gbar.response.rect.shrink(1.0),
             5.0,
-            lerp_color(pal.surface_elevated, Color32::WHITE, 0.05),
-            lerp_color(pal.sidebar, Color32::BLACK, 0.12),
+            pal.gradient_top(pal.surface_elevated, 0.05),
+            pal.gradient_bottom(pal.sidebar, 0.12, 0.18),
         );
     }
     paint_top_bevel(ui.painter(), gbar.response.rect, 4.0, 24);
@@ -286,7 +286,7 @@ pub fn render_node_editor(
                     lib_frame.response.rect.shrink(1.0),
                     5.0,
                     lerp_color(pal.surface_elevated, pal.panel, 0.55),
-                    lerp_color(pal.sidebar, Color32::BLACK, 0.14),
+                    pal.gradient_bottom(pal.sidebar, 0.14, 0.20),
                 );
             }
             paint_top_bevel(ui.painter(), lib_frame.response.rect, 4.0, 22);
@@ -312,10 +312,16 @@ pub fn render_node_editor(
 
         let painter = ui.painter_at(canvas_rect);
         painter.rect_filled(canvas_rect, radius::MD, pal.bg);
-        paint_vertical_gradient(
+        paint_rounded_vertical_gradient(
             &painter,
             Rect::from_min_size(canvas_rect.min, Vec2::new(canvas_rect.width(), 44.0)),
-            Color32::from_rgba_unmultiplied(0, 0, 0, 110),
+            CornerRadius {
+                nw: 6,
+                ne: 6,
+                sw: 0,
+                se: 0,
+            },
+            pal.shadow_color(110),
             Color32::TRANSPARENT,
         );
         paint_recessed_well_overlay(&painter, canvas_rect);
@@ -338,8 +344,8 @@ pub fn render_node_editor(
         // Unreal Engine 5-style dual-scale Blueprint graph grid (minor + major lines)
         let step = (20.0 * zoom).clamp(12.0, 40.0);
         let major_step = step * 4.0;
-        let minor_col = Color32::from_rgba_unmultiplied(160, 168, 186, 12);
-        let major_col = Color32::from_rgba_unmultiplied(160, 168, 186, 26);
+        let minor_col = pal.grid_line_color(false);
+        let major_col = pal.grid_line_color(true);
 
         let ox = canvas_rect.left() + pan.x.rem_euclid(step);
         let oy = canvas_rect.top() + pan.y.rem_euclid(step);
@@ -495,11 +501,12 @@ pub fn render_node_editor(
 
             // Body with subtle machined vertical shading
             painter.rect_filled(*rect, radius::MD, pal.panel);
-            paint_vertical_gradient(
+            paint_rounded_vertical_gradient(
                 &painter,
                 rect.shrink(1.0),
-                lerp_color(pal.panel, Color32::WHITE, 0.04),
-                lerp_color(pal.panel, Color32::BLACK, 0.16),
+                CornerRadius::same(5),
+                pal.gradient_top(pal.panel, 0.04),
+                pal.gradient_bottom(pal.panel, 0.16, 0.20),
             );
 
             // UE5-style glossy-matte tinted node header with specular top edge
@@ -516,11 +523,17 @@ pub fn render_node_editor(
                 },
                 hdr_fill,
             );
-            paint_vertical_gradient(
+            paint_rounded_vertical_gradient(
                 &painter,
                 hdr_rect.shrink(1.0),
-                lerp_color(hdr_fill, Color32::WHITE, 0.10),
-                lerp_color(hdr_fill, Color32::BLACK, 0.16),
+                CornerRadius {
+                    nw: 5,
+                    ne: 5,
+                    sw: 0,
+                    se: 0,
+                },
+                pal.gradient_top(hdr_fill, 0.10),
+                pal.gradient_bottom(hdr_fill, 0.16, 0.18),
             );
 
             // Crisp 2.5px category indicator strip + specular catch-light at top of node
@@ -718,11 +731,7 @@ pub fn render_node_editor(
                 mm_size,
             );
             paint_drop_shadow(&painter, mm_rect, radius::SM, 2.4);
-            painter.rect_filled(
-                mm_rect,
-                radius::SM,
-                Color32::from_rgba_unmultiplied(22, 26, 35, 232),
-            );
+            painter.rect_filled(mm_rect, radius::SM, pal.overlay_fill(236));
             paint_top_bevel(&painter, mm_rect, 3.0, 26);
             painter.rect_stroke(
                 mm_rect,
@@ -835,7 +844,7 @@ pub fn render_node_editor(
                     insp_frame.response.rect.shrink(1.0),
                     5.0,
                     lerp_color(pal.surface_elevated, pal.panel, 0.55),
-                    lerp_color(pal.sidebar, Color32::BLACK, 0.14),
+                    pal.gradient_bottom(pal.sidebar, 0.14, 0.20),
                 );
             }
             paint_top_bevel(ui.painter(), insp_frame.response.rect, 4.0, 22);

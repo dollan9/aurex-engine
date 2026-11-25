@@ -684,14 +684,21 @@ fn render_viewport_panel(
     ui.painter().rect_stroke(
         rect,
         radius::SM,
-        Stroke::new(1.0, Color32::from_rgba_unmultiplied(0, 0, 0, 140)),
+        Stroke::new(
+            1.0,
+            if pal.is_light() {
+                pal.border
+            } else {
+                Color32::from_rgba_unmultiplied(0, 0, 0, 140)
+            },
+        ),
         egui::StrokeKind::Inside,
     );
 
-    // Sleek UE5 matte-dark Viewport Toolbar + Camera Telemetry + Orientation Gizmo
+    // Sleek UE5 Viewport Toolbar + Camera Telemetry + Orientation Gizmo
     if state.viewport_show_hud && rect.width() > 240.0 && rect.height() > 140.0 {
-        let hud_bg = Color32::from_rgba_unmultiplied(18, 21, 28, 232);
-        let hud_stroke = Stroke::new(1.0, Color32::from_rgba_unmultiplied(64, 72, 88, 190));
+        let hud_bg = pal.overlay_fill(236);
+        let hud_stroke = Stroke::new(1.0, pal.border);
         let top_left = Rect::from_min_size(
             Pos2::new(rect.left() + 10.0, rect.top() + 10.0),
             Vec2::new((rect.width() - 180.0).max(200.0), 34.0),
@@ -705,7 +712,7 @@ fn render_viewport_panel(
                 offset: [0, 4],
                 blur: 12,
                 spread: 0,
-                color: Color32::from_rgba_unmultiplied(0, 0, 0, 115),
+                color: pal.shadow_color(115),
             })
             .inner_margin(Margin::symmetric(6, 3))
             .show(&mut child_tl, |ui| {

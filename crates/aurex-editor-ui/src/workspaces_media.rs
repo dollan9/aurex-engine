@@ -359,7 +359,7 @@ pub fn render_material_graph_actions(ui: &mut Ui, state: &mut EditorUiState) {
             offset: [0, 4],
             blur: 12,
             spread: 0,
-            color: egui::Color32::from_rgba_unmultiplied(0, 0, 0, 86),
+            color: pal.shadow_color(86),
         })
         .inner_margin(egui::Margin::symmetric(12, 10))
         .show(ui, |ui| {
@@ -372,23 +372,55 @@ pub fn render_material_graph_actions(ui: &mut Ui, state: &mut EditorUiState) {
                 ui.painter()
                     .rect_filled(stage_rect, crate::theme::radius::SM, pal.input_bg);
                 let floor_y = stage_rect.top() + stage_rect.height() * 0.66;
-                crate::ui_kit::paint_vertical_gradient(
+                let (sky_top, sky_bot, floor_top, floor_bot, grid_col, hor_col) =
+                    if pal.is_light() {
+                        (
+                            egui::Color32::from_rgb(228, 234, 244),
+                            egui::Color32::from_rgb(240, 244, 250),
+                            egui::Color32::from_rgb(218, 226, 238),
+                            egui::Color32::from_rgb(200, 210, 226),
+                            egui::Color32::from_rgba_unmultiplied(72, 92, 132, 34),
+                            egui::Color32::from_rgba_unmultiplied(72, 92, 132, 64),
+                        )
+                    } else {
+                        (
+                            egui::Color32::from_rgb(20, 26, 40),
+                            egui::Color32::from_rgb(44, 56, 82),
+                            egui::Color32::from_rgb(22, 27, 38),
+                            egui::Color32::from_rgb(10, 12, 18),
+                            egui::Color32::from_rgba_unmultiplied(128, 156, 224, 30),
+                            egui::Color32::from_rgba_unmultiplied(140, 168, 232, 52),
+                        )
+                    };
+                crate::ui_kit::paint_rounded_vertical_gradient(
                     ui.painter(),
                     egui::Rect::from_min_max(
                         stage_rect.min + egui::Vec2::splat(1.0),
                         egui::Pos2::new(stage_rect.right() - 1.0, floor_y),
                     ),
-                    egui::Color32::from_rgb(20, 26, 40),
-                    egui::Color32::from_rgb(44, 56, 82),
+                    egui::CornerRadius {
+                        nw: 3,
+                        ne: 3,
+                        sw: 0,
+                        se: 0,
+                    },
+                    sky_top,
+                    sky_bot,
                 );
-                crate::ui_kit::paint_vertical_gradient(
+                crate::ui_kit::paint_rounded_vertical_gradient(
                     ui.painter(),
                     egui::Rect::from_min_max(
                         egui::Pos2::new(stage_rect.left() + 1.0, floor_y),
                         stage_rect.max - egui::Vec2::splat(1.0),
                     ),
-                    egui::Color32::from_rgb(22, 27, 38),
-                    egui::Color32::from_rgb(10, 12, 18),
+                    egui::CornerRadius {
+                        nw: 0,
+                        ne: 0,
+                        sw: 3,
+                        se: 3,
+                    },
+                    floor_top,
+                    floor_bot,
                 );
                 for gx in [-2_i32, -1, 0, 1, 2] {
                     let top_x = stage_rect.center().x + (gx as f32) * 8.0;
@@ -401,10 +433,7 @@ pub fn render_material_graph_actions(ui: &mut Ui, state: &mut EditorUiState) {
                                 stage_rect.bottom() - 1.0,
                             ),
                         ],
-                        egui::Stroke::new(
-                            1.0,
-                            egui::Color32::from_rgba_unmultiplied(128, 156, 224, 30),
-                        ),
+                        egui::Stroke::new(1.0, grid_col),
                     );
                 }
                 ui.painter().line_segment(
@@ -412,10 +441,7 @@ pub fn render_material_graph_actions(ui: &mut Ui, state: &mut EditorUiState) {
                         egui::Pos2::new(stage_rect.left() + 2.0, floor_y),
                         egui::Pos2::new(stage_rect.right() - 2.0, floor_y),
                     ],
-                    egui::Stroke::new(
-                        1.0,
-                        egui::Color32::from_rgba_unmultiplied(140, 168, 232, 52),
-                    ),
+                    egui::Stroke::new(1.0, hor_col),
                 );
                 crate::ui_kit::paint_recessed_well_overlay(ui.painter(), stage_rect);
                 ui.painter().rect_stroke(
@@ -488,7 +514,7 @@ pub fn render_material_graph_actions(ui: &mut Ui, state: &mut EditorUiState) {
             strip_resp.response.rect.shrink(1.0),
             5.0,
             crate::ui_kit::lerp_color(pal.surface_elevated, pal.panel, 0.48),
-            crate::ui_kit::lerp_color(pal.panel, egui::Color32::BLACK, 0.16),
+            pal.gradient_bottom(pal.panel, 0.16, 0.20),
         );
     }
     crate::ui_kit::paint_top_bevel(ui.painter(), strip_resp.response.rect, 5.0, 26);

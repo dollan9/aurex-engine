@@ -88,7 +88,7 @@ pub fn render_menu_bar(
             paint_vertical_gradient(
                 ui.painter(),
                 bar_r,
-                lerp_color(pal.surface_elevated, pal.sidebar, 0.35),
+                pal.gradient_top(lerp_color(pal.surface_elevated, pal.sidebar, 0.35), 0.02),
                 pal.sidebar,
             );
             paint_top_bevel(ui.painter(), bar_r, 0.0, 18);
@@ -432,7 +432,7 @@ pub fn render_toolbar(ui: &mut Ui, session: &mut EngineSession, state: &mut Edit
                 ui.painter(),
                 tb_r,
                 lerp_color(pal.surface_elevated, pal.sidebar, 0.55),
-                lerp_color(pal.sidebar, Color32::BLACK, 0.14),
+                pal.gradient_bottom(pal.sidebar, 0.14, 0.18),
             );
             paint_top_bevel(ui.painter(), tb_r, 0.0, 18);
             ui.horizontal_centered(|ui| {
@@ -687,7 +687,7 @@ pub fn render_status_bar(ui: &mut Ui, session: &mut EngineSession, state: &mut E
                 ui.painter(),
                 sb_r,
                 lerp_color(pal.surface_elevated, pal.sidebar, 0.55),
-                lerp_color(pal.sidebar, Color32::BLACK, 0.20),
+                pal.gradient_bottom(pal.sidebar, 0.20, 0.22),
             );
             paint_top_bevel(ui.painter(), sb_r, 0.0, 16);
             ui.horizontal(|ui| {
@@ -1297,7 +1297,7 @@ pub fn render_inspector(ui: &mut Ui, session: &mut EngineSession, state: &mut Ed
                 offset: [0, 3],
                 blur: 9,
                 spread: 0,
-                color: Color32::from_rgba_unmultiplied(0, 0, 0, 72),
+                color: pal.shadow_color(72),
             })
             .inner_margin(Margin::same(10))
             .show(ui, |ui| {
@@ -1349,7 +1349,7 @@ pub fn render_inspector(ui: &mut Ui, session: &mut EngineSession, state: &mut Ed
                 id_card.response.rect.shrink(1.0),
                 5.0,
                 lerp_color(pal.surface_elevated, pal.panel, 0.45),
-                lerp_color(pal.panel, Color32::BLACK, 0.14),
+                pal.gradient_bottom(pal.panel, 0.14, 0.18),
             );
         }
         paint_top_bevel(ui.painter(), id_card.response.rect, 4.0, 24);
@@ -1828,7 +1828,7 @@ pub fn render_bottom_deck(ui: &mut Ui, session: &mut EngineSession, state: &mut 
             offset: [0, 2],
             blur: 8,
             spread: 0,
-            color: Color32::from_rgba_unmultiplied(0, 0, 0, 68),
+            color: pal.shadow_color(68),
         })
         .inner_margin(Margin::symmetric(6, 2))
         .show(ui, |ui| {
@@ -1887,8 +1887,8 @@ pub fn render_bottom_deck(ui: &mut Ui, session: &mut EngineSession, state: &mut 
             slot,
             tab_strip.response.rect.shrink(1.0),
             3.0,
-            lerp_color(pal.surface_elevated, Color32::WHITE, 0.05),
-            lerp_color(pal.sidebar, Color32::BLACK, 0.12),
+            pal.gradient_top(pal.surface_elevated, 0.05),
+            pal.gradient_bottom(pal.sidebar, 0.12, 0.18),
         );
     }
     paint_top_bevel(ui.painter(), tab_strip.response.rect, 4.0, 24);
