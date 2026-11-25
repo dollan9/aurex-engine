@@ -305,6 +305,9 @@ impl Frustum {
     /// Test whether an axis-aligned bounding box intersects or lies inside the frustum.
     #[must_use]
     pub fn intersects_aabb(&self, min: [f32; 3], max: [f32; 3]) -> bool {
+        if !min.iter().chain(max.iter()).all(|v| v.is_finite()) {
+            return false;
+        }
         for plane in &self.planes {
             let p_vertex = Vec3::new(
                 if plane.normal.x >= 0.0 {

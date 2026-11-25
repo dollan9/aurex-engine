@@ -119,6 +119,18 @@ impl PrimitiveKind {
             Self::Cone => "primitive:cone",
         }
     }
+
+    /// Local-space conservative bounding box `(min, max)` matching `build_primitive_mesh(self)`.
+    #[must_use]
+    pub const fn local_bounds(self) -> ([f32; 3], [f32; 3]) {
+        match self {
+            Self::Cube | Self::Sphere | Self::Cylinder | Self::Cone => {
+                ([-0.5, -0.5, -0.5], [0.5, 0.5, 0.5])
+            }
+            Self::Capsule => ([-0.5, -1.0, -0.5], [0.5, 1.0, 0.5]),
+            Self::Plane => ([-0.5, 0.0, -0.5], [0.5, 0.0, 0.5]),
+        }
+    }
 }
 
 /// Transform gizmo visualization mode.
@@ -749,30 +761,24 @@ pub fn build_wireframe_lines(mesh: &MeshData, model: Mat4, color: [f32; 4]) -> V
     lines
 }
 
-/// Transform a local-space AABB into a conservative world-space AABB.
+/// Transform a local-space AABB into a conservative world-space AABB using center/half-extent projection.
 #[must_use]
 pub fn transform_aabb(min: [f32; 3], max: [f32; 3], model: Mat4) -> ([f32; 3], [f32; 3]) {
-    let mut out_min = [f32::INFINITY; 3];
-    let mut out_max = [f32::NEG_INFINITY; 3];
-    for ix in 0..2 {
-        for iy in 0..2 {
-            for iz in 0..2 {
-                let corner = Vec3::new(
-                    if ix == 0 { min[0] } else { max[0] },
-                    if iy == 0 { min[1] } else { max[1] },
-                    if iz == 0 { min[2] } else { max[2] },
-                );
-                let world = model.transform_point3(corner);
-                out_min[0] = out_min[0].min(world.x);
-                out_min[1] = out_min[1].min(world.y);
-                out_min[2] = out_min[2].min(world.z);
-                out_max[0] = out_max[0].max(world.x);
-                out_max[1] = out_max[1].max(world.y);
-                out_max[2] = out_max[2].max(world.z);
-            }
-        }
+    let min_v = Vec3::from_array(min);
+    let max_v = Vec3::from_array(max);
+    if !min_v.is_finite() || !max_v.is_finite() || !model.is_finite() {
+        return ([0.0, 0.0, 0.0], [0.0, 0.0, 0.0]);
     }
-    (out_min, out_max)
+    let center = (min_v + max_v) * 0.5;
+    let half = (max_v - min_v) * 0.5;
+    let world_center = model.transform_point3(center);
+    let world_half = model.x_axis.truncate().abs() * half.x
+        + model.y_axis.truncate().abs() * half.y
+        + model.z_axis.truncate().abs() * half.z;
+    (
+        (world_center - world_half).to_array(),
+        (world_center + world_half).to_array(),
+    )
 }
 
 /// Slab-method ray-AABB intersection returning the nearest non-negative hit distance `t`.
