@@ -6,7 +6,7 @@ use aurex_core::{
 use aurex_ecs::{AurexWorld, ComponentInstance, EntityMeta, PropertyValue, Transform3D};
 use aurex_scene::{
     DEFAULT_UNDO_HISTORY_LIMIT, PieSession, PrefabDefinition, PrefabInstanceRef, SerializedEntity,
-    StructuralPartRecord, UndoRedoStack, WorldDocument,
+    StructuralPartRecord, UndoRedoStack, WorldDocument, apply_serialized_entity_to_ecs,
 };
 use std::collections::BTreeMap;
 use tempfile::TempDir;
@@ -317,6 +317,117 @@ fn pie_session_isolates_runtime_mutations_from_editor_scene() -> EngineResult<()
         recovered_editor.entities[0].transform.position,
         [1.0, 2.0, 3.0]
     );
+
+    Ok(())
+}
+
+#[test]
+fn incremental_undo_diff_entity_create_modify_delete_and_max_history() -> EngineResult<()> {
+    let mut stack = UndoRedoStack::with_max_history(3);
+    assert_eq!(stack.max_history(), 3);
+
+    let mut doc = WorldDocument::new_empty("Scene");
+    let mut ecs = AurexWorld::new();
+    doc.apply_to_aurex_world(&mut ecs)?;
+
+    // 1. Create Entity A
+    let doc_before_create = doc.clone();
+    let uuid_a = EntityUuid::new();
+    let ent_a = SerializedEntity::new(
+        uuid_a,
+        "EntityA",
+        Transform3D::from_translation(1.0, 2.0, 3.0),
+    );
+    doc.entities.push(ent_a.clone());
+    apply_serialized_entity_to_ecs(&mut ecs, &ent_a)?;
+
+    assert!(stack.record_diff("Create A", &doc_before_create, &doc));
+    assert_eq!(stack.undo_len(), 1);
+    assert_eq!(stack.total_stored_entity_deltas(), 1);
+    assert_eq!(ecs.entity_count(), 1);
+
+    // 2. Modify Entity A
+    let doc_before_modify = doc.clone();
+    doc.entities[0].name = "EntityA_Modified".to_string();
+    doc.entities[0].transform.position = [10.0, 20.0, 30.0];
+    apply_serialized_entity_to_ecs(&mut ecs, &doc.entities[0])?;
+
+    assert!(stack.record_diff("Modify A", &doc_before_modify, &doc));
+    assert_eq!(stack.undo_len(), 2);
+    assert_eq!(stack.total_stored_entity_deltas(), 2);
+
+    // 3. Create Entity B
+    let doc_before_b = doc.clone();
+    let uuid_b = EntityUuid::new();
+    let ent_b = SerializedEntity::new(
+        uuid_b,
+        "EntityB",
+        Transform3D::from_translation(4.0, 5.0, 6.0),
+    );
+    doc.entities.push(ent_b.clone());
+    apply_serialized_entity_to_ecs(&mut ecs, &ent_b)?;
+
+    assert!(stack.record_diff("Create B", &doc_before_b, &doc));
+    assert_eq!(stack.undo_len(), 3);
+    assert_eq!(ecs.entity_count(), 2);
+
+    // 4. Delete Entity A (should trigger eviction of "Create A" because max_history is 3)
+    let doc_before_delete = doc.clone();
+    doc.entities.retain(|e| e.uuid != uuid_a);
+    ecs.despawn(uuid_a);
+
+    assert!(stack.record_diff("Delete A", &doc_before_delete, &doc));
+    assert_eq!(stack.undo_len(), 3); // Capped at max_history=3
+    assert_eq!(ecs.entity_count(), 1);
+
+    // Undo Delete A -> should restore Entity A
+    let label = stack
+        .undo_in_place(&mut doc, &mut ecs)?
+        .ok_or_else(|| EngineError::not_found("Undo Delete A"))?;
+    assert_eq!(label, "Delete A");
+    assert_eq!(ecs.entity_count(), 2);
+    assert_eq!(doc.entities.len(), 2);
+    let restored_a = doc
+        .entities
+        .iter()
+        .find(|e| e.uuid == uuid_a)
+        .ok_or_else(|| EngineError::not_found("A restored"))?;
+    assert_eq!(restored_a.name, "EntityA_Modified");
+
+    // Redo Delete A -> should despawn Entity A again
+    let redo_label = stack
+        .redo_in_place(&mut doc, &mut ecs)?
+        .ok_or_else(|| EngineError::not_found("Redo Delete A"))?;
+    assert_eq!(redo_label, "Delete A");
+    assert_eq!(ecs.entity_count(), 1);
+    assert!(ecs.identities.get_entity(uuid_a).is_none());
+
+    // Undo Delete A, then Undo Create B
+    stack.undo_in_place(&mut doc, &mut ecs)?;
+    assert_eq!(ecs.entity_count(), 2);
+    let label_b = stack
+        .undo_in_place(&mut doc, &mut ecs)?
+        .ok_or_else(|| EngineError::not_found("Undo Create B"))?;
+    assert_eq!(label_b, "Create B");
+    assert_eq!(ecs.entity_count(), 1);
+    assert!(ecs.identities.get_entity(uuid_b).is_none());
+
+    // Undo Modify A -> should restore original EntityA name and position
+    let label_mod = stack
+        .undo_in_place(&mut doc, &mut ecs)?
+        .ok_or_else(|| EngineError::not_found("Undo Modify A"))?;
+    assert_eq!(label_mod, "Modify A");
+    let initial_a = doc
+        .entities
+        .iter()
+        .find(|e| e.uuid == uuid_a)
+        .ok_or_else(|| EngineError::not_found("Initial A"))?;
+    assert_eq!(initial_a.name, "EntityA");
+    assert_eq!(initial_a.transform.position, [1.0, 2.0, 3.0]);
+
+    // Stack should now have 0 undos because "Create A" was evicted
+    assert!(!stack.can_undo());
+    assert_eq!(stack.undo_len(), 0);
 
     Ok(())
 }
