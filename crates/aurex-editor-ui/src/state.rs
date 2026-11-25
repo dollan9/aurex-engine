@@ -369,8 +369,33 @@ impl WorkspaceKind {
 
     #[must_use]
     pub fn backend_status(&self) -> FeatureStatus {
-        let _ = self;
-        FeatureStatus::Implemented
+        match self {
+            Self::World | Self::Assets | Self::NpcEngine | Self::WorldObserver => {
+                FeatureStatus::Implemented
+            }
+            Self::Project
+            | Self::Terrain
+            | Self::Materials
+            | Self::Animation
+            | Self::Characters
+            | Self::BrainEditor
+            | Self::Creatures
+            | Self::Factions
+            | Self::WorldGenerator
+            | Self::Simulation
+            | Self::Gameplay
+            | Self::VisualScripting
+            | Self::UiDesigner
+            | Self::Audio
+            | Self::Effects
+            | Self::AiAgents
+            | Self::Profiler
+            | Self::Debugger
+            | Self::Plugins
+            | Self::Build
+            | Self::Settings
+            | Self::ScriptEditor => FeatureStatus::InDevelopment,
+        }
     }
 
     #[must_use]
@@ -771,6 +796,10 @@ pub struct EditorUiState {
     pub pm_sort: ProjectSortMode,
     pub pm_view_mode: ViewDisplayMode,
     pub pm_filter_template: Option<ProjectTemplateKind>,
+    pub pm_registry_cache: Option<aurex_project::ProjectRegistryIndex>,
+    pub pm_registry_dirty: bool,
+    pub pm_registry_loads: u64,
+    pub mcp_ipc_active: bool,
     pub wizard: NewGameWizardState,
     pub wizard_step: NewGameStep,
     pub wizard_module_search: String,
@@ -936,6 +965,10 @@ impl Default for EditorUiState {
             pm_sort: ProjectSortMode::LastOpened,
             pm_view_mode: ViewDisplayMode::Grid,
             pm_filter_template: None,
+            pm_registry_cache: None,
+            pm_registry_dirty: true,
+            pm_registry_loads: 0,
+            mcp_ipc_active: false,
             wizard: NewGameWizardState::default(),
             wizard_step: NewGameStep::Template,
             wizard_module_search: String::new(),
@@ -1030,5 +1063,63 @@ impl EditorUiState {
     #[must_use]
     pub fn palette(&self) -> AurexPalette {
         AurexPalette::for_mode(self.theme_mode)
+    }
+
+    /// Returns cached project registry entries, reading from disk only on initial load
+    /// or after `invalidate_project_registry_cache()` is called.
+    pub fn cached_project_entries(
+        &mut self,
+        pm: &aurex_project::ProjectManager,
+    ) -> &[aurex_project::ProjectIndexEntry] {
+        if self.pm_registry_cache.is_none() || self.pm_registry_dirty {
+            let loaded = pm.load_registry().unwrap_or_default();
+            self.pm_registry_cache = Some(loaded);
+            self.pm_registry_dirty = false;
+            self.pm_registry_loads = self.pm_registry_loads.saturating_add(1);
+        }
+        self.pm_registry_cache
+            .as_ref()
+            .map_or(&[], |r| r.recent.as_slice())
+    }
+
+    /// Marks the cached project registry dirty so the next Project Manager draw reloads it once.
+    pub fn invalidate_project_registry_cache(&mut self) {
+        self.pm_registry_dirty = true;
+    }
+
+    /// Replaces the current Outliner/Viewport selection with a single entity (or clears it).
+    pub fn set_single_selection(&mut self, entity: Option<EntityUuid>) {
+        self.outliner_multi_selected.clear();
+        self.outliner_selected = entity;
+    }
+
+    /// Toggles an entity inside the multi-selection set and keeps `outliner_selected` consistent.
+    pub fn toggle_multi_selection(&mut self, entity: EntityUuid) {
+        if let Some(prev) = self.outliner_selected {
+            self.outliner_multi_selected.insert(prev);
+        }
+        if !self.outliner_multi_selected.insert(entity) {
+            self.outliner_multi_selected.remove(&entity);
+            if self.outliner_selected == Some(entity) {
+                self.outliner_selected = self.outliner_multi_selected.iter().next().copied();
+            }
+        } else {
+            self.outliner_selected = Some(entity);
+        }
+    }
+
+    /// Builds the ordered selection list mirrored into `CommandContext::selected_entities`.
+    #[must_use]
+    pub fn selected_entity_list(&self) -> Vec<EntityUuid> {
+        let mut selected = Vec::with_capacity(self.outliner_multi_selected.len() + 1);
+        if let Some(primary) = self.outliner_selected {
+            selected.push(primary);
+        }
+        for id in &self.outliner_multi_selected {
+            if !selected.contains(id) {
+                selected.push(*id);
+            }
+        }
+        selected
     }
 }

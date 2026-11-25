@@ -32,6 +32,40 @@ use egui::{
 };
 use serde_json::json;
 
+/// Formats the status bar FPS metric honestly without fabricating a fallback rate.
+#[must_use]
+pub fn format_fps_readout(frame_sum: &aurex_profiler::FrameMetricsSummary) -> String {
+    if frame_sum.sample_count > 0 {
+        format!(
+            "{:.0} FPS ({:.1} ms)",
+            frame_sum.fps_avg, frame_sum.frame_ms_avg
+        )
+    } else {
+        "-- FPS".to_string()
+    }
+}
+
+/// Returns the honest label, indicator color, and tooltip for the top-bar MCP IPC status pill.
+#[must_use]
+pub fn mcp_status_display(
+    ipc_active: bool,
+    pal: &crate::theme::AurexPalette,
+) -> (&'static str, Color32, &'static str) {
+    if ipc_active {
+        (
+            "MCP Ready",
+            pal.success,
+            "Live IPC server active - Open AI Control Center",
+        )
+    } else {
+        (
+            "MCP Offline",
+            pal.text_muted,
+            "Live IPC server inactive - Open AI Control Center",
+        )
+    }
+}
+
 /// Compact single-tier Top Bar: Project identity, Menus, Workspace Switcher, Search, Notifications, AI Status.
 #[allow(clippy::too_many_lines)]
 pub fn render_menu_bar(
@@ -67,6 +101,7 @@ pub fn render_menu_bar(
                 paint_dorex_mark(ui.painter(), mark_rect.center(), 20.0, &pal);
                 if mark_resp.on_hover_text("Back to Project Manager").clicked() {
                     state.show_project_manager = true;
+                    state.invalidate_project_registry_cache();
                 }
 
                 let proj_name = session
@@ -87,6 +122,7 @@ pub fn render_menu_bar(
                 ui.menu_button("File", |ui| {
                     if ui.button("Project Manager...").clicked() {
                         state.show_project_manager = true;
+                        state.invalidate_project_registry_cache();
                         ui.close();
                     }
                     if ui.button("Save World (Ctrl+S)").clicked() {
@@ -269,7 +305,9 @@ pub fn render_menu_bar(
                         state.notifications_open = !state.notifications_open;
                     }
 
-                    // Discreet AI / MCP Status Indicator (fixed compact pill, forced LTR)
+                    // Discreet AI / MCP Status Indicator reflecting actual live IPC server state
+                    let (mcp_label, mcp_dot_col, mcp_tooltip) =
+                        mcp_status_display(state.mcp_ipc_active, &pal);
                     let ai_resp = Frame::new()
                         .fill(pal.panel)
                         .corner_radius(radius::SM)
@@ -277,17 +315,21 @@ pub fn render_menu_bar(
                         .inner_margin(Margin::symmetric(8, 3))
                         .show(ui, |ui| {
                             ui.allocate_ui_with_layout(
-                                Vec2::new(78.0, 18.0),
+                                Vec2::new(88.0, 18.0),
                                 Layout::left_to_right(Align::Center),
                                 |ui| {
                                     ui.spacing_mut().item_spacing.x = 5.0;
                                     let (d, _) =
                                         ui.allocate_exact_size(Vec2::splat(7.0), Sense::hover());
-                                    ui.painter().circle_filled(d.center(), 3.2, pal.success);
+                                    ui.painter().circle_filled(d.center(), 3.2, mcp_dot_col);
                                     ui.label(
-                                        RichText::new("MCP Ready")
+                                        RichText::new(mcp_label)
                                             .font(type_scale::technical())
-                                            .color(pal.text_secondary),
+                                            .color(if state.mcp_ipc_active {
+                                                pal.text_secondary
+                                            } else {
+                                                pal.text_muted
+                                            }),
                                     );
                                 },
                             );
@@ -295,7 +337,7 @@ pub fn render_menu_bar(
                         .response;
                     if ai_resp
                         .interact(Sense::click())
-                        .on_hover_text("Open AI Control Center")
+                        .on_hover_text(mcp_tooltip)
                         .clicked()
                     {
                         state.active_workspace = WorkspaceKind::AiAgents;
@@ -691,14 +733,7 @@ pub fn render_status_bar(ui: &mut Ui, session: &mut EngineSession, state: &mut E
                 );
 
                 ui.label(RichText::new("|").color(pal.border));
-                let fps_txt = if frame_sum.sample_count > 0 {
-                    format!(
-                        "{:.0} FPS ({:.1} ms)",
-                        frame_sum.fps_avg, frame_sum.frame_ms_avg
-                    )
-                } else {
-                    "60 FPS".to_string()
-                };
+                let fps_txt = format_fps_readout(&frame_sum);
                 ui.label(
                     RichText::new(fps_txt)
                         .font(type_scale::technical())
@@ -757,7 +792,8 @@ fn spawn_primitive(
         && let Some(s) = resp.data.get("entity_uuid").and_then(|v| v.as_str())
         && let Ok(id) = EntityUuid::parse(s)
     {
-        state.outliner_selected = Some(id);
+        state.set_single_selection(Some(id));
+        crate::sync_selection_to_session(state, session);
         state.dirty = true;
     }
 }
@@ -1093,13 +1129,11 @@ pub fn render_world_outliner(ui: &mut Ui, session: &mut EngineSession, state: &m
 
                     if resp.clicked() {
                         if ui.ctx().input(|i| i.modifiers.ctrl) {
-                            if !state.outliner_multi_selected.insert(row.uuid) {
-                                state.outliner_multi_selected.remove(&row.uuid);
-                            }
+                            state.toggle_multi_selection(row.uuid);
                         } else {
-                            state.outliner_multi_selected.clear();
+                            state.set_single_selection(Some(row.uuid));
                         }
-                        state.outliner_selected = Some(row.uuid);
+                        crate::sync_selection_to_session(state, session);
                     }
 
                     resp.context_menu(|ui| {
@@ -1167,9 +1201,11 @@ pub fn render_world_outliner(ui: &mut Ui, session: &mut EngineSession, state: &m
                     agent_id: None,
                     transaction_id: None,
                 });
+                state.outliner_multi_selected.remove(&uid);
                 if state.outliner_selected == Some(uid) {
-                    state.outliner_selected = None;
+                    state.outliner_selected = state.outliner_multi_selected.iter().next().copied();
                 }
+                crate::sync_selection_to_session(state, session);
                 state.dirty = true;
             }
             _ => {}
@@ -1231,7 +1267,9 @@ pub fn render_inspector(ui: &mut Ui, session: &mut EngineSession, state: &mut Ed
     };
 
     let Some(entity) = session.context.ecs_world.identities.get_entity(selected) else {
-        state.outliner_selected = None;
+        state.outliner_multi_selected.remove(&selected);
+        state.outliner_selected = state.outliner_multi_selected.iter().next().copied();
+        crate::sync_selection_to_session(state, session);
         return;
     };
 
@@ -1622,7 +1660,9 @@ pub fn render_inspector(ui: &mut Ui, session: &mut EngineSession, state: &mut Ed
                     agent_id: None,
                     transaction_id: None,
                 });
-                state.outliner_selected = None;
+                state.outliner_multi_selected.remove(&selected);
+                state.outliner_selected = state.outliner_multi_selected.iter().next().copied();
+                crate::sync_selection_to_session(state, session);
                 state.dirty = true;
             }
         });

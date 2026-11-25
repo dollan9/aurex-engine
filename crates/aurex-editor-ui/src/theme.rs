@@ -141,6 +141,8 @@ pub struct AurexPalette {
 
     /// Single primary brand & interaction accent (`#648BF4`).
     pub accent: Color32,
+    /// Contrast-safe studio blue fill for primary CTA buttons (WCAG AA >= 4.5:1 with `on_accent`).
+    pub primary_fill: Color32,
     pub accent_hover: Color32,
     pub accent_pressed: Color32,
     pub accent_muted: Color32,
@@ -173,11 +175,12 @@ impl AurexPalette {
 
             text_primary: Color32::from_rgb(0xEE, 0xF0, 0xF5),
             text_secondary: Color32::from_rgb(0xA2, 0xA8, 0xB6),
-            text_muted: Color32::from_rgb(0x6E, 0x75, 0x84),
+            text_muted: Color32::from_rgb(0x8B, 0x93, 0xA3),
 
             accent: Color32::from_rgb(0x64, 0x8B, 0xF4),
-            accent_hover: Color32::from_rgb(0x78, 0x9C, 0xF7),
-            accent_pressed: Color32::from_rgb(0x4F, 0x76, 0xDF),
+            primary_fill: Color32::from_rgb(0x33, 0x5C, 0xD0),
+            accent_hover: Color32::from_rgb(0x3A, 0x64, 0xD8),
+            accent_pressed: Color32::from_rgb(0x29, 0x4E, 0xB8),
             accent_muted: Color32::from_rgba_premultiplied(0x19, 0x24, 0x3C, 0xFF),
             on_accent: Color32::from_rgb(0xFF, 0xFF, 0xFF),
 
@@ -206,11 +209,12 @@ impl AurexPalette {
 
             text_primary: Color32::from_rgb(0x14, 0x17, 0x1F),
             text_secondary: Color32::from_rgb(0x47, 0x54, 0x67),
-            text_muted: Color32::from_rgb(0x76, 0x82, 0x96),
+            text_muted: Color32::from_rgb(0x5B, 0x66, 0x78),
 
             accent: Color32::from_rgb(0x3B, 0x6A, 0xE4),
-            accent_hover: Color32::from_rgb(0x4E, 0x7B, 0xEE),
-            accent_pressed: Color32::from_rgb(0x2D, 0x56, 0xC4),
+            primary_fill: Color32::from_rgb(0x34, 0x60, 0xD4),
+            accent_hover: Color32::from_rgb(0x2D, 0x56, 0xC4),
+            accent_pressed: Color32::from_rgb(0x24, 0x47, 0xA8),
             accent_muted: Color32::from_rgb(0xE6, 0xEE, 0xFC),
             on_accent: Color32::from_rgb(0xFF, 0xFF, 0xFF),
 
@@ -286,11 +290,35 @@ impl AurexPalette {
     }
 
     pub fn apply_to_ctx(&self, ctx: &egui::Context, mode: EditorThemeMode, ui_scale: f32) {
+        let _ = self.apply_to_ctx_if_needed(ctx, mode, ui_scale);
+    }
+
+    /// Applies fonts, zoom factor, and `egui::Style` only when `(mode, quantized ui_scale)` changes.
+    /// Returns `true` if style was rebuilt and written to `ctx`, or `false` if the cached style was reused.
+    pub fn apply_to_ctx_if_needed(
+        &self,
+        ctx: &egui::Context,
+        mode: EditorThemeMode,
+        ui_scale: f32,
+    ) -> bool {
         Self::ensure_fonts_installed(ctx);
 
         let clamped_scale = ui_scale.clamp(0.85, 1.50);
+        let scale_key = (clamped_scale * 100.0).round() as u32;
+        let style_key = (mode, scale_key);
+        let marker = egui::Id::unique("dorex_applied_theme_key_v1");
+
         if (ctx.zoom_factor() - clamped_scale).abs() > 0.005 {
             ctx.set_zoom_factor(clamped_scale);
+        }
+
+        let already_applied = ctx.memory(|m| {
+            m.data
+                .get_temp::<(EditorThemeMode, u32)>(marker)
+                .is_some_and(|prev| prev == style_key)
+        });
+        if already_applied {
+            return false;
         }
 
         let mut style = (*ctx.global_style()).clone();
@@ -403,6 +431,8 @@ impl AurexPalette {
         };
         ctx.set_theme(egui_theme);
         ctx.set_style_of(egui_theme, style);
+        ctx.memory_mut(|m| m.data.insert_temp(marker, style_key));
+        true
     }
 
     #[must_use]
@@ -471,4 +501,30 @@ impl AurexPalette {
         dock.tab.spacing = 3.0;
         dock
     }
+}
+
+fn srgb_channel_to_linear(channel: u8) -> f64 {
+    let s = f64::from(channel) / 255.0;
+    if s <= 0.04045 {
+        s / 12.92
+    } else {
+        ((s + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+/// Computes WCAG 2.2 relative luminance for an opaque sRGB `Color32`.
+#[must_use]
+pub fn wcag_relative_luminance(color: Color32) -> f64 {
+    0.2126 * srgb_channel_to_linear(color.r())
+        + 0.7152 * srgb_channel_to_linear(color.g())
+        + 0.0722 * srgb_channel_to_linear(color.b())
+}
+
+/// Computes the WCAG 2.2 contrast ratio (`1.0..=21.0`) between two opaque sRGB colors.
+#[must_use]
+pub fn wcag_contrast_ratio(fg: Color32, bg: Color32) -> f64 {
+    let l1 = wcag_relative_luminance(fg);
+    let l2 = wcag_relative_luminance(bg);
+    let (lighter, darker) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
+    (lighter + 0.05) / (darker + 0.05)
 }

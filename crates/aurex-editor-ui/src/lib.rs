@@ -14,11 +14,12 @@ pub mod workspaces;
 pub mod workspaces_living;
 pub mod workspaces_media;
 
+pub use panels::{format_fps_readout, mcp_status_display};
 pub use state::{
     BottomTabKind, DockTab, EditorUiState, NewGameStep, ProjectManagerSection,
     SpecializedEditorKind, WorkspaceKind, default_dock_state,
 };
-pub use theme::{AurexPalette, EditorThemeMode};
+pub use theme::{AurexPalette, EditorThemeMode, wcag_contrast_ratio, wcag_relative_luminance};
 
 use aurex_commands::IpcServer;
 use aurex_core::{EntityUuid, FactionId, SpeciesId};
@@ -48,8 +49,26 @@ pub struct AurexEditorApp {
     pub viewport_texture: Option<TextureId>,
     pub ipc_server: Option<IpcServer>,
     last_workspace: WorkspaceKind,
+    last_synced_selection: Vec<EntityUuid>,
+    cached_dock_style: Option<(EditorThemeMode, u32, egui_dock::Style)>,
     syntax_set: SyntaxSet,
     theme_set: ThemeSet,
+}
+
+/// Mirrors UI Outliner/Viewport selection into `session.context.selected_entities`
+/// so the 3D renderer selection highlight and gizmo follow user selection.
+pub fn sync_selection_to_session(state: &EditorUiState, session: &mut EngineSession) {
+    let desired = state.selected_entity_list();
+    if session.context.selected_entities != desired {
+        session.context.selected_entities = desired;
+    }
+}
+
+/// Pulls external changes to `session.context.selected_entities` (such as IPC commands)
+/// into the Outliner selection state.
+pub fn sync_selection_from_session(session: &EngineSession, state: &mut EditorUiState) {
+    state.outliner_selected = session.context.selected_entities.first().copied();
+    state.outliner_multi_selected = session.context.selected_entities.iter().copied().collect();
 }
 
 impl AurexEditorApp {
@@ -60,15 +79,24 @@ impl AurexEditorApp {
         } else {
             None
         };
+        let state = EditorUiState {
+            mcp_ipc_active: ipc_server.is_some(),
+            ..EditorUiState::default()
+        };
+        let mut session = EngineSession::new(project_manager);
+        // Boot idle/paused so startup, Project Manager, and idle Edit mode do not spin at 60 FPS.
+        session.simulation.living_world.clock.paused = true;
         Self {
-            session: EngineSession::new(project_manager),
-            state: EditorUiState::default(),
+            session,
+            state,
             dock_state: default_dock_state(),
             exit_requested: false,
             viewport_size_px: [960, 540],
             viewport_texture: None,
             ipc_server,
             last_workspace: WorkspaceKind::World,
+            last_synced_selection: Vec::new(),
+            cached_dock_style: None,
             syntax_set: SyntaxSet::load_defaults_newlines(),
             theme_set: ThemeSet::load_defaults(),
         }
@@ -299,8 +327,9 @@ impl AurexEditorApp {
 
         self.state.viewport_camera.position = [2.6, 2.55, 6.4];
         self.state.viewport_camera.look_at([0.45, 0.55, -0.20]);
-        self.state.outliner_selected = Some(hero_id);
-        self.session.context.selected_entities = vec![hero_id];
+        self.state.set_single_selection(Some(hero_id));
+        sync_selection_to_session(&self.state, &mut self.session);
+        self.last_synced_selection = self.session.context.selected_entities.clone();
         self.session.context.sync_world_doc_from_ecs();
 
         // Seed showcase Blueprint 2.0 graph
@@ -422,12 +451,62 @@ impl AurexEditorApp {
     }
 
     pub fn poll_ipc(&mut self) {
+        let _ = self.poll_ipc_counted();
+    }
+
+    /// Drains all pending IPC commands non-blockingly and returns the number executed.
+    pub fn poll_ipc_counted(&mut self) -> usize {
+        let mut handled = 0usize;
         if let Some(server) = &self.ipc_server {
             while let Some(call) = server.try_recv() {
+                let is_project_cmd = call.request.command_id.starts_with("project.");
                 let resp = self.session.execute(call.request);
                 let _ = call.reply_tx.send(resp);
+                if is_project_cmd {
+                    self.state.invalidate_project_registry_cache();
+                }
+                handled = handled.saturating_add(1);
             }
         }
+        handled
+    }
+
+    /// Returns `true` when outside the Project Manager and either Play-In-Editor or an
+    /// unpaused Living World simulation requires continuous frame scheduling.
+    #[must_use]
+    pub fn needs_continuous_redraw(&self) -> bool {
+        !self.state.show_project_manager
+            && (self.session.context.pie_session.is_some()
+                || !self.session.simulation.living_world.clock.paused)
+    }
+
+    /// Records real measured frame timing and 3D `RenderStats` into the session profiler.
+    pub fn record_frame_timing(
+        &mut self,
+        frame_ms: f32,
+        render_ms: f32,
+        render_stats: Option<&aurex_rendering::RenderStats>,
+    ) {
+        let sample = aurex_profiler::FrameSample {
+            frame_ms: if frame_ms.is_finite() && frame_ms >= 0.0 {
+                frame_ms
+            } else {
+                0.0
+            },
+            render_ms: if render_ms.is_finite() && render_ms >= 0.0 {
+                render_ms
+            } else {
+                0.0
+            },
+            draw_calls: render_stats.map_or(0, |s| s.draw_calls),
+            triangles: render_stats.map_or(0, |s| u64::from(s.triangles)),
+            active_entities: self.session.context.ecs_world.entity_count(),
+            background_entities: self.session.simulation.living_world.npcs.len(),
+            loaded_chunks: self.session.simulation.terrain.chunks.len(),
+            event_queue_len: self.session.context.ecs_world.events.pending_count(),
+            ..Default::default()
+        };
+        self.session.context.profiler.record_frame(sample);
     }
 
     #[must_use]
@@ -438,6 +517,11 @@ impl AurexEditorApp {
 
     pub fn render_ui(&mut self, ui: &mut egui::Ui) {
         self.poll_ipc();
+        self.state.mcp_ipc_active = self.ipc_server.is_some();
+        if self.session.context.selected_entities != self.last_synced_selection {
+            sync_selection_from_session(&self.session, &mut self.state);
+        }
+
         let pal = self.state.palette();
         pal.apply_to_ctx(ui.ctx(), self.state.theme_mode, self.state.ui_scale);
 
@@ -455,6 +539,8 @@ impl AurexEditorApp {
                 &mut self.state,
                 &mut self.exit_requested,
             );
+            sync_selection_to_session(&self.state, &mut self.session);
+            self.last_synced_selection = self.session.context.selected_entities.clone();
             return;
         }
 
@@ -472,11 +558,21 @@ impl AurexEditorApp {
         panels::render_status_bar(ui, &mut self.session, &mut self.state);
         panels::render_command_palette(ui.ctx(), &mut self.session, &mut self.state);
 
-        let egui_theme = match self.state.theme_mode {
-            EditorThemeMode::IndustrialDark => egui::Theme::Dark,
-            EditorThemeMode::StudioLight => egui::Theme::Light,
+        let scale_key = (self.state.ui_scale.clamp(0.85, 1.50) * 100.0).round() as u32;
+        let dock_key = (self.state.theme_mode, scale_key);
+        let dock_style = match &self.cached_dock_style {
+            Some((mode, sk, style)) if (*mode, *sk) == dock_key => style.clone(),
+            _ => {
+                let egui_theme = match self.state.theme_mode {
+                    EditorThemeMode::IndustrialDark => egui::Theme::Dark,
+                    EditorThemeMode::StudioLight => egui::Theme::Light,
+                };
+                let style_arc = ui.ctx().style_of(egui_theme);
+                let built = pal.dock_style(style_arc.as_ref());
+                self.cached_dock_style = Some((self.state.theme_mode, scale_key, built.clone()));
+                built
+            }
         };
-        let style_arc = ui.ctx().style_of(egui_theme);
 
         egui::CentralPanel::default()
             .frame(Frame::new().fill(pal.bg).inner_margin(Margin::same(2)))
@@ -497,13 +593,16 @@ impl AurexEditorApp {
                         viewport_size_px: &mut self.viewport_size_px,
                     };
                     DockArea::new(&mut self.dock_state)
-                        .style(pal.dock_style(style_arc.as_ref()))
+                        .style(dock_style)
                         .show_leaf_collapse_buttons(false)
                         .show_leaf_close_all_buttons(false)
                         .show_close_buttons(false)
                         .show_inside(ui, &mut viewer);
                 }
             });
+
+        sync_selection_to_session(&self.state, &mut self.session);
+        self.last_synced_selection = self.session.context.selected_entities.clone();
     }
 }
 
@@ -744,7 +843,8 @@ fn render_viewport_panel(
             }
         }
         if let Some((_, picked)) = best {
-            state.outliner_selected = Some(picked);
+            state.set_single_selection(Some(picked));
+            sync_selection_to_session(state, session);
             state.status_banner = format!("Selected {picked}");
         }
     }
