@@ -1,5 +1,6 @@
 struct CameraUniform {
     view_proj: mat4x4<f32>,
+    light_view_proj: mat4x4<f32>,
     camera_pos: vec4<f32>,
     sun_dir: vec4<f32>,
     sun_color: vec4<f32>,
@@ -11,6 +12,10 @@ struct CameraUniform {
 
 @group(0) @binding(0)
 var<uniform> cam: CameraUniform;
+@group(0) @binding(1)
+var shadow_map: texture_depth_2d;
+@group(0) @binding(2)
+var shadow_sampler: sampler_comparison;
 
 struct VertexIn {
     @location(0) position: vec3<f32>,
@@ -35,6 +40,13 @@ struct VertexOut {
     @location(3) albedo: vec4<f32>,
     @location(4) pbr_params: vec4<f32>,
 };
+
+@vertex
+fn vs_shadow(in: VertexIn, inst: InstanceIn) -> @builtin(position) vec4<f32> {
+    let model = mat4x4<f32>(inst.model_c0, inst.model_c1, inst.model_c2, inst.model_c3);
+    let world_p = model * vec4<f32>(in.position, 1.0);
+    return cam.light_view_proj * world_p;
+}
 
 @vertex
 fn vs_main(in: VertexIn, inst: InstanceIn) -> VertexOut {
@@ -67,6 +79,37 @@ fn fresnel_schlick(cos_theta: f32, f0: vec3<f32>) -> vec3<f32> {
     return f0 + (vec3<f32>(1.0) - f0) * pow(clamp(1.0 - cos_theta, 0.0, 1.0), 5.0);
 }
 
+fn fresnel_schlick_roughness(cos_theta: f32, f0: vec3<f32>, roughness: f32) -> vec3<f32> {
+    let max_gloss = max(vec3<f32>(1.0 - roughness), f0);
+    return f0 + (max_gloss - f0) * pow(clamp(1.0 - cos_theta, 0.0, 1.0), 5.0);
+}
+
+fn sample_shadow_pcf(world_pos: vec3<f32>, normal: vec3<f32>, n_dot_l: f32) -> f32 {
+    let bias = max(0.0045 * (1.0 - n_dot_l), 0.0012);
+    let light_clip = cam.light_view_proj * vec4<f32>(world_pos + normal * 0.018, 1.0);
+    let proj = light_clip.xyz / max(light_clip.w, 0.0001);
+    let uv = vec2<f32>(proj.x * 0.5 + 0.5, -proj.y * 0.5 + 0.5);
+    let depth = proj.z - bias;
+
+    let texel = 1.0 / 2048.0;
+    var acc = 0.0;
+    for (var y: i32 = -1; y <= 1; y = y + 1) {
+        for (var x: i32 = -1; x <= 1; x = x + 1) {
+            let offset = vec2<f32>(f32(x), f32(y)) * texel * 1.35;
+            acc += textureSampleCompareLevel(
+                shadow_map,
+                shadow_sampler,
+                clamp(uv + offset, vec2<f32>(0.001), vec2<f32>(0.999)),
+                clamp(depth, 0.0, 1.0)
+            );
+        }
+    }
+    let pcf = acc / 9.0;
+    let edge_fade = smoothstep(0.0, 0.06, min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y)));
+    let valid_z = select(0.0, 1.0, proj.z >= 0.0 && proj.z <= 1.0);
+    return mix(1.0, pcf, edge_fade * valid_z);
+}
+
 @fragment
 fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let base_color = in.albedo.rgb;
@@ -93,10 +136,25 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
 
     let spec = (ndf * g * f) / (4.0 * n_dot_v * max(n_dot_l, 0.001) + 0.001);
     let kd = (vec3<f32>(1.0) - f) * (1.0 - metallic);
-    let direct = (kd * base_color / 3.14159265 + spec) * cam.sun_color.rgb * cam.sun_color.w * n_dot_l;
+    let shadow = sample_shadow_pcf(in.world_pos, n, n_dot_l);
+    let direct = (kd * base_color / 3.14159265 + spec) * cam.sun_color.rgb * cam.sun_color.w * n_dot_l * shadow;
+
+    // Motivated cool studio sky fill from opposite quadrant for sculptural 3-face separation
+    let l_fill = normalize(vec3<f32>(-l.x, 0.42, -l.z));
+    let fill_diff = max(dot(n, l_fill), 0.0) * (1.0 - metallic) * base_color * cam.ambient_sky.rgb * 0.28;
+
+    // Analytic UE5-style studio skylight specular IBL so metallic and satin props reflect sky & horizon
+    let r_vec = reflect(-v, n);
+    let sky_band = smoothstep(-0.15, 0.65, r_vec.y);
+    let hor_glow = exp(-pow(r_vec.y * 3.8, 2.0));
+    let env_col = mix(cam.ambient_ground.rgb * 0.45, cam.ambient_sky.rgb * 0.88, sky_band)
+        + cam.ambient_sky.rgb * hor_glow * 0.42;
+    let f_ibl = fresnel_schlick_roughness(n_dot_v, f0, roughness);
+    let env_spec = env_col * f_ibl * (1.0 - roughness * 0.62);
 
     let hemi = mix(cam.ambient_ground.rgb, cam.ambient_sky.rgb, n.y * 0.5 + 0.5);
-    var color = direct + hemi * base_color * 0.35 + base_color * in.pbr_params.z;
+    let kd_ibl = (vec3<f32>(1.0) - f_ibl) * (1.0 - metallic);
+    var color = direct + fill_diff + kd_ibl * hemi * base_color * 0.34 + env_spec + base_color * in.pbr_params.z;
 
     if in.pbr_params.w > 0.5 {
         let rim = pow(1.0 - n_dot_v, 2.2);

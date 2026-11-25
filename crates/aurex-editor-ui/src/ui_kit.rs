@@ -66,6 +66,259 @@ pub fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
     )
 }
 
+/// Hardware-interpolated smooth vertical gradient clipped cleanly to `rect`.
+pub fn paint_vertical_gradient(painter: &egui::Painter, rect: Rect, top: Color32, bottom: Color32) {
+    if rect.width() <= 0.5 || rect.height() <= 0.5 {
+        return;
+    }
+    let mut mesh = egui::Mesh::default();
+    let uv = egui::epaint::WHITE_UV;
+    mesh.colored_vertex(rect.left_top(), top);
+    mesh.colored_vertex(rect.right_top(), top);
+    mesh.colored_vertex(rect.right_bottom(), bottom);
+    mesh.colored_vertex(rect.left_bottom(), bottom);
+    for v in &mut mesh.vertices {
+        v.uv = uv;
+    }
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(0, 2, 3);
+    painter.with_clip_rect(rect).add(egui::Shape::mesh(mesh));
+}
+
+/// Builds a rounded-rectangle vertical gradient mesh bounded strictly to `rect` (never overflows corners or `max_rect`).
+pub fn rounded_gradient_shape(
+    rect: Rect,
+    corner_radius: f32,
+    top: Color32,
+    bottom: Color32,
+) -> egui::Shape {
+    if rect.width() <= 2.0 || rect.height() <= 2.0 {
+        return egui::Shape::Noop;
+    }
+    let r = corner_radius
+        .min(rect.width() * 0.5)
+        .min(rect.height() * 0.5)
+        .max(0.0);
+    let h = rect.height().max(1.0);
+    let color_at_y = |y: f32| -> Color32 {
+        let t = ((y - rect.top()) / h).clamp(0.0, 1.0);
+        lerp_color(top, bottom, t)
+    };
+
+    let mut mesh = egui::Mesh::default();
+    let uv = egui::epaint::WHITE_UV;
+    let center = rect.center();
+    mesh.vertices.push(egui::epaint::Vertex {
+        pos: center,
+        uv,
+        color: color_at_y(center.y),
+    });
+
+    let corners = [
+        (
+            Pos2::new(rect.left() + r, rect.top() + r),
+            std::f32::consts::PI,
+            1.5 * std::f32::consts::PI,
+        ),
+        (
+            Pos2::new(rect.right() - r, rect.top() + r),
+            1.5 * std::f32::consts::PI,
+            2.0 * std::f32::consts::PI,
+        ),
+        (
+            Pos2::new(rect.right() - r, rect.bottom() - r),
+            0.0,
+            0.5 * std::f32::consts::PI,
+        ),
+        (
+            Pos2::new(rect.left() + r, rect.bottom() - r),
+            0.5 * std::f32::consts::PI,
+            std::f32::consts::PI,
+        ),
+    ];
+
+    for (c, a0, a1) in corners {
+        for step in 0..=4 {
+            let frac = step as f32 / 4.0;
+            let ang = a0 + (a1 - a0) * frac;
+            let p = Pos2::new(c.x + ang.cos() * r, c.y + ang.sin() * r);
+            mesh.vertices.push(egui::epaint::Vertex {
+                pos: p,
+                uv,
+                color: color_at_y(p.y),
+            });
+        }
+    }
+
+    let perim_count = (mesh.vertices.len() - 1) as u32;
+    for i in 0..perim_count {
+        let v1 = 1 + i;
+        let v2 = 1 + ((i + 1) % perim_count);
+        mesh.add_triangle(0, v1, v2);
+    }
+    egui::Shape::mesh(mesh)
+}
+
+/// Fills a reserved background `ShapeIdx` with a rounded vertical gradient sized to the final `Frame` rect.
+pub fn paint_frame_gradient(
+    painter: &egui::Painter,
+    slot: egui::layers::ShapeIdx,
+    rect: Rect,
+    corner_radius: f32,
+    top: Color32,
+    bottom: Color32,
+) {
+    painter.set(
+        slot,
+        rounded_gradient_shape(rect, corner_radius, top, bottom),
+    );
+}
+
+/// Soft 2-layer elevation drop shadow under cards, buttons, and floating panels.
+pub fn paint_drop_shadow(painter: &egui::Painter, rect: Rect, cr: CornerRadius, lift: f32) {
+    painter.rect_filled(
+        rect.expand2(Vec2::new(1.0, 0.5))
+            .translate(Vec2::new(0.0, lift * 1.4)),
+        cr,
+        Color32::from_rgba_unmultiplied(0, 0, 0, 42),
+    );
+    painter.rect_filled(
+        rect.translate(Vec2::new(0.0, lift * 0.7)),
+        cr,
+        Color32::from_rgba_unmultiplied(0, 0, 0, 74),
+    );
+}
+
+/// Crisp 1px top specular catch-light simulating machined studio hardware depth.
+pub fn paint_top_bevel(painter: &egui::Painter, rect: Rect, inset: f32, alpha: u8) {
+    if rect.width() <= inset * 2.0 + 2.0 {
+        return;
+    }
+    painter.line_segment(
+        [
+            Pos2::new(rect.left() + inset, rect.top() + 1.0),
+            Pos2::new(rect.right() - inset, rect.top() + 1.0),
+        ],
+        Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, alpha)),
+    );
+}
+
+/// Recessed inset well shading (inner top cast shadow + faint bottom rim highlight).
+pub fn paint_recessed_well_overlay(painter: &egui::Painter, rect: Rect) {
+    if rect.width() <= 6.0 || rect.height() <= 6.0 {
+        return;
+    }
+    let shadow_rect = Rect::from_min_size(
+        Pos2::new(rect.left() + 1.0, rect.top() + 1.0),
+        Vec2::new((rect.width() - 2.0).max(1.0), 3.0),
+    );
+    paint_vertical_gradient(
+        painter,
+        shadow_rect,
+        Color32::from_rgba_unmultiplied(0, 0, 0, 96),
+        Color32::TRANSPARENT,
+    );
+    painter.line_segment(
+        [
+            Pos2::new(rect.left() + 3.0, rect.bottom() - 1.0),
+            Pos2::new(rect.right() - 3.0, rect.bottom() - 1.0),
+        ],
+        Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 14)),
+    );
+}
+
+/// Live procedural 3D-shaded PBR studio sphere preview driven by albedo, metallic, roughness, emissive.
+pub fn paint_pbr_sphere_preview(
+    painter: &egui::Painter,
+    center: Pos2,
+    radius: f32,
+    albedo: [f32; 4],
+    metallic: f32,
+    roughness: f32,
+    emissive: f32,
+) {
+    let base_r = (albedo[0].clamp(0.0, 1.0) * 255.0) as u8;
+    let base_g = (albedo[1].clamp(0.0, 1.0) * 255.0) as u8;
+    let base_b = (albedo[2].clamp(0.0, 1.0) * 255.0) as u8;
+    let base = Color32::from_rgb(base_r, base_g, base_b);
+    let m = metallic.clamp(0.0, 1.0);
+    let r = roughness.clamp(0.05, 1.0);
+
+    // Soft cast floor contact shadow (wide penumbra + tight umbra)
+    painter.circle_filled(
+        center + Vec2::new(radius * 0.08, radius * 0.68),
+        radius * 0.90,
+        Color32::from_rgba_unmultiplied(0, 0, 0, 58),
+    );
+    painter.circle_filled(
+        center + Vec2::new(radius * 0.04, radius * 0.62),
+        radius * 0.68,
+        Color32::from_rgba_unmultiplied(0, 0, 0, 110),
+    );
+
+    // Smooth 24-step directional shading rings from dark ambient terminator to lit studio hemisphere
+    let dark_side = lerp_color(Color32::from_rgb(9, 12, 18), base, 0.18 + (1.0 - m) * 0.14);
+    let mid_tone = lerp_color(base, Color32::from_rgb(206, 218, 240), m * 0.18);
+    let lit_side = lerp_color(mid_tone, Color32::WHITE, 0.28 + (1.0 - r) * 0.22);
+
+    let steps = 24;
+    for i in 0..steps {
+        let t = i as f32 / (steps - 1) as f32;
+        let ring_r = radius * (1.0 - t * 0.68);
+        let offset = Vec2::new(-radius * 0.28 * t, -radius * 0.32 * t);
+        let col = if t < 0.55 {
+            lerp_color(dark_side, mid_tone, t / 0.55)
+        } else {
+            lerp_color(mid_tone, lit_side, (t - 0.55) / 0.45)
+        };
+        painter.circle_filled(center + offset, ring_r, col);
+    }
+
+    // Specular GGX-style key light highlight tightens as roughness decreases
+    let spec_pos = center + Vec2::new(-radius * 0.33, -radius * 0.35);
+    let spec_rad = radius * (0.10 + r * 0.28);
+    let spec_tint = lerp_color(Color32::WHITE, base, m * 0.52);
+    let spec_alpha = ((1.0 - r * 0.70) * 215.0).clamp(36.0, 225.0) as u8;
+    painter.circle_filled(
+        spec_pos,
+        spec_rad,
+        Color32::from_rgba_unmultiplied(
+            spec_tint.r(),
+            spec_tint.g(),
+            spec_tint.b(),
+            spec_alpha / 3,
+        ),
+    );
+    painter.circle_filled(
+        spec_pos,
+        spec_rad * 0.46,
+        Color32::from_rgba_unmultiplied(spec_tint.r(), spec_tint.g(), spec_tint.b(), spec_alpha),
+    );
+
+    // Subtle cool sky Fresnel rim light
+    painter.circle_stroke(
+        center,
+        radius - 0.6,
+        Stroke::new(
+            1.3,
+            Color32::from_rgba_unmultiplied(154, 184, 244, 56 + (m * 48.0) as u8),
+        ),
+    );
+
+    // Optional emissive halo
+    if emissive > 0.02 {
+        let glow_a = (emissive.clamp(0.0, 1.0) * 85.0) as u8;
+        painter.circle_stroke(
+            center,
+            radius + 2.0,
+            Stroke::new(
+                2.5,
+                Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), glow_a),
+            ),
+        );
+    }
+}
+
 /// Primary action button (`#648BF4` accent fill, crisp white text). Use sparingly for the single primary CTA.
 pub fn primary_button(
     ui: &mut Ui,
@@ -179,16 +432,29 @@ fn styled_action_button(
     };
 
     let p = ui.painter();
-    p.rect_filled(rect, radius::MD, fill);
-    if matches!(variant, ButtonVariant::Primary) {
-        // Subtle 1px top specular lip (UE5 / studio tactile depth, zero loud gradients).
-        p.line_segment(
-            [
-                Pos2::new(rect.left() + 4.0, rect.top() + 1.0),
-                Pos2::new(rect.right() - 4.0, rect.top() + 1.0),
-            ],
-            Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 42)),
-        );
+    match variant {
+        ButtonVariant::Primary => {
+            paint_drop_shadow(p, rect, radius::MD, 1.6);
+            p.rect_filled(rect, radius::MD, fill);
+            let top_col = lerp_color(fill, Color32::WHITE, 0.14);
+            let bot_col = lerp_color(fill, Color32::BLACK, 0.18);
+            paint_vertical_gradient(p, rect.shrink(1.0), top_col, bot_col);
+            paint_top_bevel(p, rect, 4.0, 72);
+        }
+        ButtonVariant::Secondary => {
+            paint_drop_shadow(p, rect, radius::MD, 1.2);
+            p.rect_filled(rect, radius::MD, fill);
+            let top_col = lerp_color(fill, Color32::WHITE, 0.06);
+            let bot_col = lerp_color(fill, Color32::BLACK, 0.16);
+            paint_vertical_gradient(p, rect.shrink(1.0), top_col, bot_col);
+            paint_top_bevel(p, rect, 4.0, 26);
+        }
+        ButtonVariant::Ghost | ButtonVariant::Danger => {
+            p.rect_filled(rect, radius::MD, fill);
+            if matches!(variant, ButtonVariant::Danger) {
+                paint_top_bevel(p, rect, 4.0, 22);
+            }
+        }
     }
     if border != Color32::TRANSPARENT {
         p.rect_stroke(
@@ -262,6 +528,15 @@ pub fn icon_button_toned(
 
     let p = ui.painter();
     p.rect_filled(rect, radius::SM, bg);
+    if active {
+        paint_vertical_gradient(
+            p,
+            rect.shrink(1.0),
+            lerp_color(bg, Color32::WHITE, 0.08),
+            lerp_color(bg, Color32::BLACK, 0.12),
+        );
+        paint_top_bevel(p, rect, 3.0, 32);
+    }
     if stroke != Color32::TRANSPARENT {
         p.rect_stroke(
             rect,
@@ -316,7 +591,18 @@ pub fn toggle_switch(ui: &mut Ui, pal: &AurexPalette, on: &mut bool) -> Response
         egui::StrokeKind::Inside,
     );
     let thumb_x = egui::lerp((rect.left() + 9.0)..=(rect.right() - 9.0), t);
-    p.circle_filled(Pos2::new(thumb_x, rect.center().y), 6.0, Color32::WHITE);
+    let thumb_c = Pos2::new(thumb_x, rect.center().y);
+    p.circle_filled(
+        thumb_c + Vec2::new(0.0, 1.2),
+        6.2,
+        Color32::from_rgba_unmultiplied(0, 0, 0, 90),
+    );
+    p.circle_filled(thumb_c, 6.0, Color32::from_rgb(236, 240, 248));
+    p.circle_filled(
+        thumb_c + Vec2::new(-1.0, -1.5),
+        2.5,
+        Color32::from_rgba_unmultiplied(255, 255, 255, 175),
+    );
     resp
 }
 
@@ -331,10 +617,10 @@ pub fn search_field(
 ) -> Response {
     let inner_w = (width - 18.0).max(80.0);
     let mut changed_resp = None;
-    Frame::new()
+    let frame_resp = Frame::new()
         .fill(pal.input_bg)
         .corner_radius(radius::MD)
-        .stroke(Stroke::new(1.0, pal.border_subtle))
+        .stroke(Stroke::new(1.0, pal.border))
         .inner_margin(Margin::symmetric(8, 4))
         .show(ui, |ui| {
             ui.allocate_ui_with_layout(
@@ -372,6 +658,7 @@ pub fn search_field(
                 },
             );
         });
+    paint_recessed_well_overlay(ui.painter(), frame_resp.response.rect);
     changed_resp.unwrap_or_else(|| ui.allocate_response(Vec2::ZERO, Sense::hover()))
 }
 
@@ -381,8 +668,8 @@ pub fn toolbar_pill_group<R>(
     pal: &AurexPalette,
     body: impl FnOnce(&mut Ui) -> R,
 ) -> R {
-    Frame::new()
-        .fill(pal.bg)
+    let resp = Frame::new()
+        .fill(pal.input_bg)
         .corner_radius(radius::MD)
         .stroke(Stroke::new(1.0, pal.border_subtle))
         .inner_margin(Margin::symmetric(3, 2))
@@ -392,8 +679,9 @@ pub fn toolbar_pill_group<R>(
                 body(ui)
             })
             .inner
-        })
-        .inner
+        });
+    paint_recessed_well_overlay(ui.painter(), resp.response.rect);
+    resp.inner
 }
 
 /// Left sidebar navigation row (Linear / JetBrains style: subtle `#293748` active fill + 2px `#648BF4` rail).
@@ -418,11 +706,29 @@ pub fn sidebar_nav_item(
     p.rect_filled(rect, radius::MD, bg);
 
     if active {
+        paint_vertical_gradient(
+            p,
+            rect.shrink(1.0),
+            lerp_color(bg, Color32::WHITE, 0.08),
+            lerp_color(bg, Color32::BLACK, 0.14),
+        );
+        paint_top_bevel(p, rect, 4.0, 30);
+        p.rect_stroke(
+            rect,
+            radius::MD,
+            Stroke::new(
+                1.0,
+                Color32::from_rgba_unmultiplied(pal.accent.r(), pal.accent.g(), pal.accent.b(), 88),
+            ),
+            egui::StrokeKind::Inside,
+        );
         let bar = Rect::from_min_size(
-            Pos2::new(rect.left() + 1.0, rect.top() + 6.0),
-            Vec2::new(2.5, rect.height() - 12.0),
+            Pos2::new(rect.left() + 1.5, rect.top() + 5.0),
+            Vec2::new(3.0, rect.height() - 10.0),
         );
         p.rect_filled(bar, CornerRadius::same(2), pal.accent);
+    } else if resp.hovered() {
+        paint_top_bevel(p, rect, 4.0, 18);
     }
 
     let ic_col = if active {
@@ -553,19 +859,27 @@ pub fn semantic_badge(ui: &mut Ui, pal: &AurexPalette, label: &str, tone: Semant
     );
 }
 
-/// Subtle neutral surface container (`#191B20` / `#202228`, 1px `#2B2E35` hairline).
+/// Subtle neutral surface container with tactile elevation shadow and machined top bevel.
 pub fn surface_panel<R>(
     ui: &mut Ui,
     pal: &AurexPalette,
     title: Option<&str>,
     body: impl FnOnce(&mut Ui) -> R,
 ) -> R {
-    Frame::new()
+    let mut grad_slot = None;
+    let resp = Frame::new()
         .fill(pal.panel)
         .corner_radius(radius::MD)
         .stroke(Stroke::new(1.0, pal.border))
+        .shadow(egui::Shadow {
+            offset: [0, 4],
+            blur: 12,
+            spread: 0,
+            color: Color32::from_rgba_unmultiplied(0, 0, 0, 88),
+        })
         .inner_margin(Margin::same(12))
         .show(ui, |ui| {
+            grad_slot = Some(ui.painter().add(egui::Shape::Noop));
             ui.set_min_width(ui.available_width());
             if let Some(t) = title {
                 ui.label(
@@ -576,12 +890,23 @@ pub fn surface_panel<R>(
                 ui.add_space(space::SM);
             }
             body(ui)
-        })
-        .inner
+        });
+    if let Some(slot) = grad_slot {
+        paint_frame_gradient(
+            ui.painter(),
+            slot,
+            resp.response.rect.shrink(1.0),
+            5.0,
+            lerp_color(pal.surface_elevated, pal.panel, 0.45),
+            lerp_color(pal.panel, Color32::BLACK, 0.15),
+        );
+    }
+    paint_top_bevel(ui.painter(), resp.response.rect, 5.0, 26);
+    resp.inner
 }
 
 /// Clean collapsible Inspector / Workspace section with vector icon, chevron, optional enable toggle,
-/// and subtle hairline bottom border (Unreal / Unity / Blender standard).
+/// tactile brushed header bar, and soft elevation shadow.
 #[allow(clippy::too_many_arguments)]
 pub fn panel_section(
     ui: &mut Ui,
@@ -598,17 +923,23 @@ pub fn panel_section(
         .ctx()
         .memory(|m| m.data.get_temp::<bool>(state_id).unwrap_or(default_open));
 
+    let outer_w = ui.available_width().min(ui.max_rect().width()).max(160.0);
     Frame::new()
         .fill(pal.panel)
         .corner_radius(radius::MD)
         .stroke(Stroke::new(1.0, pal.border))
+        .shadow(egui::Shadow {
+            offset: [0, 3],
+            blur: 9,
+            spread: 0,
+            color: Color32::from_rgba_unmultiplied(0, 0, 0, 72),
+        })
         .inner_margin(Margin::same(0))
         .show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            // Header strip
-            let header_w = ui.available_width();
-            let (h_rect, h_resp) =
-                ui.allocate_exact_size(Vec2::new(header_w, 30.0), Sense::click());
+            ui.set_width(outer_w);
+            ui.set_max_width(outer_w);
+            // Header strip with smooth vertical studio bevel
+            let (h_rect, h_resp) = ui.allocate_exact_size(Vec2::new(outer_w, 30.0), Sense::click());
             let p = ui.painter();
             let h_bg = if h_resp.hovered() {
                 pal.hover_bg
@@ -629,6 +960,13 @@ pub fn panel_section(
                 },
                 h_bg,
             );
+            paint_vertical_gradient(
+                p,
+                h_rect.shrink(1.0),
+                lerp_color(h_bg, Color32::WHITE, 0.05),
+                lerp_color(h_bg, Color32::BLACK, 0.14),
+            );
+            paint_top_bevel(p, h_rect, 4.0, 24);
             paint_icon(
                 p,
                 Pos2::new(h_rect.left() + 14.0, h_rect.center().y),
@@ -662,7 +1000,7 @@ pub fn panel_section(
 
             if let Some(en) = enabled {
                 let sw_rect = Rect::from_min_size(
-                    Pos2::new(h_rect.right() - 40.0, h_rect.center().y - 9.0),
+                    Pos2::new(h_rect.right() - 42.0, h_rect.center().y - 9.0),
                     Vec2::new(32.0, 18.0),
                 );
                 let mut child = ui.new_child(egui::UiBuilder::new().max_rect(sw_rect));
@@ -677,6 +1015,16 @@ pub fn panel_section(
                         Pos2::new(h_rect.right(), sep_y),
                     ],
                     Stroke::new(1.0, pal.border_subtle),
+                );
+                // Soft cast shadow from header strip onto card body
+                paint_vertical_gradient(
+                    ui.painter(),
+                    Rect::from_min_size(
+                        Pos2::new(h_rect.left() + 1.0, sep_y + 1.0),
+                        Vec2::new((h_rect.width() - 2.0).max(1.0), 4.0),
+                    ),
+                    Color32::from_rgba_unmultiplied(0, 0, 0, 56),
+                    Color32::TRANSPARENT,
                 );
                 Frame::new()
                     .inner_margin(Margin::symmetric(10, 10))
@@ -728,10 +1076,10 @@ pub fn vec3_input(
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
         ui.allocate_ui_with_layout(
-            Vec2::new(56.0, 24.0),
+            Vec2::new(48.0, 24.0),
             Layout::left_to_right(Align::Center),
             |ui| {
-                ui.set_min_width(56.0);
+                ui.set_min_width(48.0);
                 ui.label(
                     RichText::new(label)
                         .font(type_scale::secondary())
@@ -740,22 +1088,28 @@ pub fn vec3_input(
             },
         );
 
-        let avail = (ui.available_width() - 24.0).max(126.0);
-        let field_w = ((avail - 8.0) / 3.0).floor().max(44.0);
+        let avail = (ui.available_width() - 24.0).max(96.0);
+        let field_w = ((avail - 8.0) / 3.0).floor().max(34.0);
 
-        for (idx, axis_col) in [pal.axis_x, pal.axis_y, pal.axis_z].iter().enumerate() {
+        for (idx, (axis_lbl, axis_col)) in [("X", pal.axis_x), ("Y", pal.axis_y), ("Z", pal.axis_z)]
+            .iter()
+            .enumerate()
+        {
             let resp = Frame::new()
                 .fill(pal.input_bg)
                 .corner_radius(radius::SM)
                 .stroke(Stroke::new(1.0, pal.border_subtle))
                 .inner_margin(Margin {
-                    left: 7,
-                    right: 4,
+                    left: 17,
+                    right: 3,
                     top: 2,
                     bottom: 2,
                 })
                 .show(ui, |ui| {
-                    ui.set_width((field_w - 13.0).max(30.0));
+                    let inner_dw = (field_w - 22.0).max(18.0);
+                    ui.set_width(inner_dw);
+                    ui.set_max_width(inner_dw);
+                    ui.spacing_mut().interact_size.x = 16.0;
                     // Suppress inner egui DragValue box so there is only ONE clean UE5 numeric well.
                     let w_vis = &mut ui.visuals_mut().widgets;
                     w_vis.inactive.bg_fill = Color32::TRANSPARENT;
@@ -777,21 +1131,32 @@ pub fn vec3_input(
             if resp.inner {
                 changed = true;
             }
-            // Crisp flush 3px left axis indicator bar inside the input well (UE5 signature).
+            // Recessed inner shadow + UE5 solid colored X/Y/Z axis cap badge.
             let r = resp.response.rect;
-            let stripe = Rect::from_min_size(
-                Pos2::new(r.left() + 1.0, r.top() + 2.0),
-                Vec2::new(3.0, (r.height() - 4.0).max(4.0)),
+            paint_recessed_well_overlay(ui.painter(), r);
+            let cap = Rect::from_min_size(
+                Pos2::new(r.left() + 1.0, r.top() + 1.0),
+                Vec2::new(14.0, (r.height() - 2.0).max(12.0)),
             );
-            ui.painter().rect_filled(
-                stripe,
-                CornerRadius {
-                    nw: 3,
-                    sw: 3,
-                    ne: 0,
-                    se: 0,
-                },
-                *axis_col,
+            let cap_cr = CornerRadius {
+                nw: 3,
+                sw: 3,
+                ne: 0,
+                se: 0,
+            };
+            ui.painter().rect_filled(cap, cap_cr, *axis_col);
+            paint_vertical_gradient(
+                ui.painter(),
+                cap,
+                lerp_color(*axis_col, Color32::WHITE, 0.14),
+                lerp_color(*axis_col, Color32::BLACK, 0.18),
+            );
+            ui.painter().text(
+                cap.center(),
+                Align2::CENTER_CENTER,
+                *axis_lbl,
+                egui::FontId::new(10.0, type_scale::semibold_family()),
+                Color32::WHITE,
             );
         }
 
@@ -805,7 +1170,7 @@ pub fn vec3_input(
 
 /// Clean single-border recessed numeric input pill for Inspector scalar properties.
 pub fn scalar_drag_f64(ui: &mut Ui, pal: &AurexPalette, val: &mut f64, speed: f64) -> bool {
-    Frame::new()
+    let resp = Frame::new()
         .fill(pal.input_bg)
         .corner_radius(radius::SM)
         .stroke(Stroke::new(1.0, pal.border_subtle))
@@ -824,13 +1189,14 @@ pub fn scalar_drag_f64(ui: &mut Ui, pal: &AurexPalette, val: &mut f64, speed: f6
             w_vis.active.bg_stroke = Stroke::NONE;
             ui.add(egui::DragValue::new(val).speed(speed).fixed_decimals(2))
                 .changed()
-        })
-        .inner
+        });
+    paint_recessed_well_overlay(ui.painter(), resp.response.rect);
+    resp.inner
 }
 
 /// Clean single-border recessed integer input pill for Inspector properties.
 pub fn scalar_drag_i64(ui: &mut Ui, pal: &AurexPalette, val: &mut i64) -> bool {
-    Frame::new()
+    let resp = Frame::new()
         .fill(pal.input_bg)
         .corner_radius(radius::SM)
         .stroke(Stroke::new(1.0, pal.border_subtle))
@@ -848,8 +1214,9 @@ pub fn scalar_drag_i64(ui: &mut Ui, pal: &AurexPalette, val: &mut i64) -> bool {
             w_vis.active.weak_bg_fill = Color32::TRANSPARENT;
             w_vis.active.bg_stroke = Stroke::NONE;
             ui.add(egui::DragValue::new(val)).changed()
-        })
-        .inner
+        });
+    paint_recessed_well_overlay(ui.painter(), resp.response.rect);
+    resp.inner
 }
 
 /// Slim 4px progress / utilization bar.
@@ -979,7 +1346,15 @@ pub fn paint_bezier_wire(
             + to.to_vec2() * (t * t * t);
         pts.push(p.to_pos2());
     }
-    let width = if selected { 2.4 } else { 1.8 };
+    let shadow_pts: Vec<Pos2> = pts.iter().map(|p| *p + Vec2::new(0.0, 2.2)).collect();
+    painter.add(egui::Shape::line(
+        shadow_pts,
+        Stroke::new(
+            if selected { 4.2 } else { 3.2 },
+            Color32::from_rgba_unmultiplied(0, 0, 0, 120),
+        ),
+    ));
+    let width = if selected { 2.5 } else { 1.9 };
     painter.add(egui::Shape::line(pts, Stroke::new(width, color)));
 }
 
@@ -993,9 +1368,19 @@ pub fn paint_orientation_gizmo(
     pal: &AurexPalette,
 ) {
     painter.circle_filled(
+        center + Vec2::new(0.0, 2.5),
+        radius_px + 4.0,
+        Color32::from_rgba_unmultiplied(0, 0, 0, 96),
+    );
+    painter.circle_filled(
         center,
         radius_px + 3.0,
-        Color32::from_rgba_unmultiplied(pal.sidebar.r(), pal.sidebar.g(), pal.sidebar.b(), 215),
+        Color32::from_rgba_unmultiplied(pal.sidebar.r(), pal.sidebar.g(), pal.sidebar.b(), 230),
+    );
+    painter.circle_filled(
+        center - Vec2::new(radius_px * 0.18, radius_px * 0.22),
+        radius_px * 0.78,
+        Color32::from_rgba_unmultiplied(255, 255, 255, 10),
     );
     painter.circle_stroke(center, radius_px + 3.0, Stroke::new(1.0, pal.border));
 

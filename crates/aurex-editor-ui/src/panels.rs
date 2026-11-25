@@ -15,9 +15,11 @@ use crate::state::{
 };
 use crate::theme::{EditorThemeMode, radius, space, type_scale};
 use crate::ui_kit::{
-    SemanticTone, danger_button, icon_button, icon_button_toned, mini_icon_button, panel_section,
-    primary_button, property_row, scalar_drag_f64, scalar_drag_i64, search_field, secondary_button,
-    semantic_badge, tab_button, toggle_switch, toolbar_divider, toolbar_pill_group, vec3_input,
+    SemanticTone, danger_button, icon_button, icon_button_toned, lerp_color, mini_icon_button,
+    paint_frame_gradient, paint_recessed_well_overlay, paint_top_bevel, paint_vertical_gradient,
+    panel_section, primary_button, property_row, scalar_drag_f64, scalar_drag_i64, search_field,
+    secondary_button, semantic_badge, tab_button, toggle_switch, toolbar_divider,
+    toolbar_pill_group, vec3_input,
 };
 use aurex_commands::CommandRequest;
 use aurex_core::{AssetId, EntityUuid};
@@ -48,6 +50,14 @@ pub fn render_menu_bar(
                 .stroke(Stroke::new(1.0, pal.border)),
         )
         .show(ui, |ui| {
+            let bar_r = ui.max_rect().expand2(Vec2::new(10.0, 4.0));
+            paint_vertical_gradient(
+                ui.painter(),
+                bar_r,
+                lerp_color(pal.surface_elevated, pal.sidebar, 0.35),
+                pal.sidebar,
+            );
+            paint_top_bevel(ui.painter(), bar_r, 0.0, 18);
             egui::MenuBar::new().ui(ui, |ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
 
@@ -291,6 +301,7 @@ pub fn render_menu_bar(
                         state.active_workspace = WorkspaceKind::AiAgents;
                         state.active_workspace_category = WorkspaceKind::AiAgents.category();
                     }
+                    paint_top_bevel(ui.painter(), ai_resp.rect, 3.0, 22);
 
                     // Global Search / Command Palette Trigger (fixed compact pill, forced LTR)
                     let search_btn = Frame::new()
@@ -329,6 +340,7 @@ pub fn render_menu_bar(
                             );
                         })
                         .response;
+                    paint_recessed_well_overlay(ui.painter(), search_btn.rect);
                     if search_btn.interact(Sense::click()).clicked() {
                         state.command_palette_open = !state.command_palette_open;
                     }
@@ -373,6 +385,14 @@ pub fn render_toolbar(ui: &mut Ui, session: &mut EngineSession, state: &mut Edit
                 .stroke(Stroke::new(1.0, pal.border_subtle)),
         )
         .show(ui, |ui| {
+            let tb_r = ui.max_rect().expand2(Vec2::new(10.0, 5.0));
+            paint_vertical_gradient(
+                ui.painter(),
+                tb_r,
+                lerp_color(pal.surface_elevated, pal.sidebar, 0.55),
+                lerp_color(pal.sidebar, Color32::BLACK, 0.14),
+            );
+            paint_top_bevel(ui.painter(), tb_r, 0.0, 18);
             ui.horizontal_centered(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
 
@@ -576,6 +596,7 @@ pub fn render_toolbar(ui: &mut Ui, session: &mut EngineSession, state: &mut Edit
                 for (ws, ic, lbl) in [
                     (WorkspaceKind::World, Icon::Cube, "World"),
                     (WorkspaceKind::Assets, Icon::Package, "Assets"),
+                    (WorkspaceKind::Materials, Icon::Palette, "Materials"),
                     (
                         WorkspaceKind::VisualScripting,
                         Icon::GitBranch,
@@ -619,6 +640,14 @@ pub fn render_status_bar(ui: &mut Ui, session: &mut EngineSession, state: &mut E
                 .stroke(Stroke::new(1.0, pal.border)),
         )
         .show(ui, |ui| {
+            let sb_r = ui.max_rect().expand2(Vec2::new(12.0, 4.0));
+            paint_vertical_gradient(
+                ui.painter(),
+                sb_r,
+                lerp_color(pal.surface_elevated, pal.sidebar, 0.55),
+                lerp_color(pal.sidebar, Color32::BLACK, 0.20),
+            );
+            paint_top_bevel(ui.painter(), sb_r, 0.0, 16);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 10.0;
 
@@ -799,18 +828,24 @@ pub fn render_world_outliner(ui: &mut Ui, session: &mut EngineSession, state: &m
 
     ui.add_space(6.0);
 
-    // UE5-style Outliner Column Header Strip
-    Frame::new()
-        .fill(pal.sidebar)
-        .corner_radius(radius::SM)
-        .inner_margin(Margin::symmetric(8, 4))
+    // UE5-style Outliner Column Header Strip + Sunken Tree Well
+    let hdr_strip = Frame::new()
+        .fill(pal.surface_elevated)
+        .corner_radius(CornerRadius {
+            nw: 5,
+            ne: 5,
+            sw: 0,
+            se: 0,
+        })
+        .stroke(Stroke::new(1.0, pal.border))
+        .inner_margin(Margin::symmetric(8, 5))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.horizontal(|ui| {
                 ui.label(
                     RichText::new("ITEM LABEL")
                         .font(type_scale::technical())
-                        .color(pal.text_muted),
+                        .color(pal.text_secondary),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.label(
@@ -824,7 +859,8 @@ pub fn render_world_outliner(ui: &mut Ui, session: &mut EngineSession, state: &m
                 });
             });
         });
-    ui.add_space(3.0);
+    paint_top_bevel(ui.painter(), hdr_strip.response.rect, 4.0, 22);
+    ui.add_space(1.0);
 
     struct OutlinerRow {
         uuid: EntityUuid,
@@ -892,175 +928,206 @@ pub fn render_world_outliner(ui: &mut Ui, session: &mut EngineSession, state: &m
     }
 
     let mut ctx_action: Option<(EntityUuid, &'static str)> = None;
+    let tree_h = ui.available_height().max(120.0);
+    let tree_well = Frame::new()
+        .fill(pal.input_bg)
+        .corner_radius(CornerRadius {
+            nw: 0,
+            ne: 0,
+            sw: 6,
+            se: 6,
+        })
+        .stroke(Stroke::new(1.0, pal.border))
+        .inner_margin(Margin::symmetric(4, 4))
+        .show(ui, |ui| {
+            ui.set_min_height((tree_h - 10.0).max(80.0));
+            ui.set_min_width(ui.available_width());
+            ScrollArea::vertical().show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 1.0;
+                for (row_idx, row) in rows.iter().enumerate() {
+                    let selected = state.outliner_selected == Some(row.uuid)
+                        || state.outliner_multi_selected.contains(&row.uuid);
+                    let hidden = state.outliner_hidden.contains(&row.uuid);
+                    let locked = state.outliner_locked.contains(&row.uuid);
 
-    ScrollArea::vertical().show(ui, |ui| {
-        ui.spacing_mut().item_spacing.y = 1.0;
-        for (row_idx, row) in rows.iter().enumerate() {
-            let selected = state.outliner_selected == Some(row.uuid)
-                || state.outliner_multi_selected.contains(&row.uuid);
-            let hidden = state.outliner_hidden.contains(&row.uuid);
-            let locked = state.outliner_locked.contains(&row.uuid);
+                    let row_w = ui.available_width();
+                    let (rect, resp) =
+                        ui.allocate_exact_size(Vec2::new(row_w, 26.0), Sense::click());
+                    let p = ui.painter();
 
-            let row_w = ui.available_width();
-            let (rect, resp) = ui.allocate_exact_size(Vec2::new(row_w, 26.0), Sense::click());
-            let p = ui.painter();
-
-            let bg = if selected {
-                pal.selected_bg
-            } else if resp.hovered() {
-                pal.hover_bg
-            } else if row_idx % 2 == 1 {
-                pal.sidebar
-            } else {
-                Color32::TRANSPARENT
-            };
-            p.rect_filled(rect, radius::SM, bg);
-
-            if selected {
-                p.rect_filled(
-                    Rect::from_min_size(
-                        Pos2::new(rect.left(), rect.top() + 3.0),
-                        Vec2::new(2.5, rect.height() - 6.0),
-                    ),
-                    CornerRadius::same(1),
-                    pal.accent,
-                );
-            }
-
-            let (entity_icon, type_tag) = if row.is_npc {
-                (Icon::User, "NPC")
-            } else if row.has_light {
-                (Icon::Lightbulb, "Light")
-            } else if row.has_mesh {
-                (Icon::Cube, "StaticMesh")
-            } else {
-                (Icon::Layers, "Actor")
-            };
-            paint_icon(
-                p,
-                Pos2::new(rect.left() + 14.0, rect.center().y),
-                14.0,
-                entity_icon,
-                if selected {
-                    pal.accent
-                } else {
-                    pal.text_secondary
-                },
-            );
-
-            p.text(
-                Pos2::new(rect.left() + 28.0, rect.center().y),
-                Align2::LEFT_CENTER,
-                &row.name,
-                if selected {
-                    type_scale::body_medium()
-                } else {
-                    type_scale::body()
-                },
-                if hidden || !row.enabled {
-                    pal.text_muted
-                } else {
-                    pal.text_primary
-                },
-            );
-
-            // Quiet UE5 Type column when not hovered; reveal Eye & Lock controls on hover/select.
-            let show_controls = resp.hovered() || hidden || locked || selected;
-            if !show_controls {
-                p.text(
-                    Pos2::new(rect.right() - 8.0, rect.center().y),
-                    Align2::RIGHT_CENTER,
-                    type_tag,
-                    type_scale::technical(),
-                    pal.text_muted,
-                );
-            }
-
-            // Right-side Visibility (Eye) & Lock icon toggles
-            let eye_rect = Rect::from_min_size(
-                Pos2::new(rect.right() - 44.0, rect.center().y - 10.0),
-                Vec2::splat(20.0),
-            );
-            let lock_rect = Rect::from_min_size(
-                Pos2::new(rect.right() - 22.0, rect.center().y - 10.0),
-                Vec2::splat(20.0),
-            );
-            if resp.hovered() || hidden || selected {
-                let mut child = ui.new_child(egui::UiBuilder::new().max_rect(eye_rect));
-                if mini_icon_button(
-                    &mut child,
-                    &pal,
-                    if hidden { Icon::EyeOff } else { Icon::Eye },
-                    hidden,
-                    if hidden { "Show Entity" } else { "Hide Entity" },
-                )
-                .clicked()
-                {
-                    if hidden {
-                        state.outliner_hidden.remove(&row.uuid);
+                    let bg = if selected {
+                        pal.selected_bg
+                    } else if resp.hovered() {
+                        pal.hover_bg
+                    } else if row_idx % 2 == 1 {
+                        lerp_color(pal.input_bg, pal.sidebar, 0.72)
                     } else {
-                        state.outliner_hidden.insert(row.uuid);
-                    }
-                }
-            }
-            if resp.hovered() || locked {
-                let mut child = ui.new_child(egui::UiBuilder::new().max_rect(lock_rect));
-                if mini_icon_button(
-                    &mut child,
-                    &pal,
-                    if locked { Icon::Lock } else { Icon::Unlock },
-                    locked,
-                    if locked {
-                        "Unlock Entity"
-                    } else {
-                        "Lock Entity"
-                    },
-                )
-                .clicked()
-                {
-                    if locked {
-                        state.outliner_locked.remove(&row.uuid);
-                    } else {
-                        state.outliner_locked.insert(row.uuid);
-                    }
-                }
-            }
+                        Color32::TRANSPARENT
+                    };
+                    p.rect_filled(rect, radius::SM, bg);
+                    p.line_segment(
+                        [
+                            Pos2::new(rect.left() + 4.0, rect.bottom()),
+                            Pos2::new(rect.right() - 4.0, rect.bottom()),
+                        ],
+                        Stroke::new(
+                            1.0,
+                            Color32::from_rgba_unmultiplied(
+                                pal.border_subtle.r(),
+                                pal.border_subtle.g(),
+                                pal.border_subtle.b(),
+                                120,
+                            ),
+                        ),
+                    );
 
-            if resp.clicked() {
-                if ui.ctx().input(|i| i.modifiers.ctrl) {
-                    if !state.outliner_multi_selected.insert(row.uuid) {
-                        state.outliner_multi_selected.remove(&row.uuid);
+                    if selected {
+                        p.rect_filled(
+                            Rect::from_min_size(
+                                Pos2::new(rect.left(), rect.top() + 3.0),
+                                Vec2::new(2.5, rect.height() - 6.0),
+                            ),
+                            CornerRadius::same(1),
+                            pal.accent,
+                        );
                     }
-                } else {
-                    state.outliner_multi_selected.clear();
-                }
-                state.outliner_selected = Some(row.uuid);
-            }
 
-            resp.context_menu(|ui| {
-                if ui.button("Duplicate").clicked() {
-                    ctx_action = Some((row.uuid, "duplicate"));
-                    ui.close();
-                }
-                if ui.button("Make NPC").clicked() {
-                    ctx_action = Some((row.uuid, "make_npc"));
-                    ui.close();
-                }
-                if ui.button("Create Prefab").clicked() {
-                    ctx_action = Some((row.uuid, "prefab"));
-                    ui.close();
-                }
-                ui.separator();
-                if ui
-                    .button(RichText::new("Delete").color(pal.error))
-                    .clicked()
-                {
-                    ctx_action = Some((row.uuid, "delete"));
-                    ui.close();
+                    let (entity_icon, type_tag) = if row.is_npc {
+                        (Icon::User, "NPC")
+                    } else if row.has_light {
+                        (Icon::Lightbulb, "Light")
+                    } else if row.has_mesh {
+                        (Icon::Cube, "StaticMesh")
+                    } else {
+                        (Icon::Layers, "Actor")
+                    };
+                    paint_icon(
+                        p,
+                        Pos2::new(rect.left() + 14.0, rect.center().y),
+                        14.0,
+                        entity_icon,
+                        if selected {
+                            pal.accent
+                        } else {
+                            pal.text_secondary
+                        },
+                    );
+
+                    p.text(
+                        Pos2::new(rect.left() + 28.0, rect.center().y),
+                        Align2::LEFT_CENTER,
+                        &row.name,
+                        if selected {
+                            type_scale::body_medium()
+                        } else {
+                            type_scale::body()
+                        },
+                        if hidden || !row.enabled {
+                            pal.text_muted
+                        } else {
+                            pal.text_primary
+                        },
+                    );
+
+                    // Quiet UE5 Type column when not hovered; reveal Eye & Lock controls on hover/select.
+                    let show_controls = resp.hovered() || hidden || locked || selected;
+                    if !show_controls {
+                        p.text(
+                            Pos2::new(rect.right() - 8.0, rect.center().y),
+                            Align2::RIGHT_CENTER,
+                            type_tag,
+                            type_scale::technical(),
+                            pal.text_muted,
+                        );
+                    }
+
+                    // Right-side Visibility (Eye) & Lock icon toggles
+                    let eye_rect = Rect::from_min_size(
+                        Pos2::new(rect.right() - 44.0, rect.center().y - 10.0),
+                        Vec2::splat(20.0),
+                    );
+                    let lock_rect = Rect::from_min_size(
+                        Pos2::new(rect.right() - 22.0, rect.center().y - 10.0),
+                        Vec2::splat(20.0),
+                    );
+                    if resp.hovered() || hidden || selected {
+                        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(eye_rect));
+                        if mini_icon_button(
+                            &mut child,
+                            &pal,
+                            if hidden { Icon::EyeOff } else { Icon::Eye },
+                            hidden,
+                            if hidden { "Show Entity" } else { "Hide Entity" },
+                        )
+                        .clicked()
+                        {
+                            if hidden {
+                                state.outliner_hidden.remove(&row.uuid);
+                            } else {
+                                state.outliner_hidden.insert(row.uuid);
+                            }
+                        }
+                    }
+                    if resp.hovered() || locked {
+                        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(lock_rect));
+                        if mini_icon_button(
+                            &mut child,
+                            &pal,
+                            if locked { Icon::Lock } else { Icon::Unlock },
+                            locked,
+                            if locked {
+                                "Unlock Entity"
+                            } else {
+                                "Lock Entity"
+                            },
+                        )
+                        .clicked()
+                        {
+                            if locked {
+                                state.outliner_locked.remove(&row.uuid);
+                            } else {
+                                state.outliner_locked.insert(row.uuid);
+                            }
+                        }
+                    }
+
+                    if resp.clicked() {
+                        if ui.ctx().input(|i| i.modifiers.ctrl) {
+                            if !state.outliner_multi_selected.insert(row.uuid) {
+                                state.outliner_multi_selected.remove(&row.uuid);
+                            }
+                        } else {
+                            state.outliner_multi_selected.clear();
+                        }
+                        state.outliner_selected = Some(row.uuid);
+                    }
+
+                    resp.context_menu(|ui| {
+                        if ui.button("Duplicate").clicked() {
+                            ctx_action = Some((row.uuid, "duplicate"));
+                            ui.close();
+                        }
+                        if ui.button("Make NPC").clicked() {
+                            ctx_action = Some((row.uuid, "make_npc"));
+                            ui.close();
+                        }
+                        if ui.button("Create Prefab").clicked() {
+                            ctx_action = Some((row.uuid, "prefab"));
+                            ui.close();
+                        }
+                        ui.separator();
+                        if ui
+                            .button(RichText::new("Delete").color(pal.error))
+                            .clicked()
+                        {
+                            ctx_action = Some((row.uuid, "delete"));
+                            ui.close();
+                        }
+                    });
                 }
             });
-        }
-    });
+        });
+    paint_recessed_well_overlay(ui.painter(), tree_well.response.rect);
 
     if let Some((uid, act)) = ctx_action {
         match act {
@@ -1182,19 +1249,31 @@ pub fn render_inspector(ui: &mut Ui, session: &mut EngineSession, state: &mut Ed
         }
 
         let mut meta_changed = false;
-        Frame::new()
-            .fill(pal.sidebar)
+        let card_w = ui.available_width().min(ui.max_rect().width()).max(160.0);
+        let mut id_grad = None;
+        let id_card = Frame::new()
+            .fill(pal.panel)
             .corner_radius(radius::MD)
             .stroke(Stroke::new(1.0, pal.border))
+            .shadow(egui::Shadow {
+                offset: [0, 3],
+                blur: 9,
+                spread: 0,
+                color: Color32::from_rgba_unmultiplied(0, 0, 0, 72),
+            })
             .inner_margin(Margin::same(10))
             .show(ui, |ui| {
-                ui.set_min_width(ui.available_width());
+                id_grad = Some(ui.painter().add(egui::Shape::Noop));
+                let inner_w = (card_w - 22.0).max(136.0);
+                ui.set_width(inner_w);
+                ui.set_max_width(inner_w);
                 ui.horizontal(|ui| {
                     let (ic_r, _) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::hover());
                     ui.painter()
                         .rect_filled(ic_r, radius::SM, pal.surface_elevated);
+                    paint_top_bevel(ui.painter(), ic_r, 2.0, 26);
                     paint_icon(ui.painter(), ic_r.center(), 14.0, Icon::Cube, pal.accent);
-                    let w = (ui.available_width() - 42.0).max(100.0);
+                    let w = (ui.available_width() - 42.0).max(68.0);
                     if ui
                         .add(egui::TextEdit::singleline(&mut name).desired_width(w))
                         .changed()
@@ -1225,6 +1304,17 @@ pub fn render_inspector(ui: &mut Ui, session: &mut EngineSession, state: &mut Ed
                     }
                 });
             });
+        if let Some(slot) = id_grad {
+            paint_frame_gradient(
+                ui.painter(),
+                slot,
+                id_card.response.rect.shrink(1.0),
+                5.0,
+                lerp_color(pal.surface_elevated, pal.panel, 0.45),
+                lerp_color(pal.panel, Color32::BLACK, 0.14),
+            );
+        }
+        paint_top_bevel(ui.painter(), id_card.response.rect, 4.0, 24);
 
         if meta_changed
             && let Some(mut meta) = session
@@ -1689,12 +1779,20 @@ fn icon_for_bottom_tab(tab: BottomTabKind) -> Icon {
 pub fn render_bottom_deck(ui: &mut Ui, session: &mut EngineSession, state: &mut EditorUiState) {
     let pal = state.palette();
 
-    Frame::new()
-        .fill(pal.sidebar)
+    let mut strip_grad = None;
+    let tab_strip = Frame::new()
+        .fill(pal.surface_elevated)
         .corner_radius(radius::SM)
-        .stroke(Stroke::new(1.0, pal.border_subtle))
+        .stroke(Stroke::new(1.0, pal.border))
+        .shadow(egui::Shadow {
+            offset: [0, 2],
+            blur: 8,
+            spread: 0,
+            color: Color32::from_rgba_unmultiplied(0, 0, 0, 68),
+        })
         .inner_margin(Margin::symmetric(6, 2))
         .show(ui, |ui| {
+            strip_grad = Some(ui.painter().add(egui::Shape::Noop));
             ui.set_min_width(ui.available_width());
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
@@ -1743,6 +1841,17 @@ pub fn render_bottom_deck(ui: &mut Ui, session: &mut EngineSession, state: &mut 
                 });
             });
         });
+    if let Some(slot) = strip_grad {
+        paint_frame_gradient(
+            ui.painter(),
+            slot,
+            tab_strip.response.rect.shrink(1.0),
+            3.0,
+            lerp_color(pal.surface_elevated, Color32::WHITE, 0.05),
+            lerp_color(pal.sidebar, Color32::BLACK, 0.12),
+        );
+    }
+    paint_top_bevel(ui.painter(), tab_strip.response.rect, 4.0, 24);
 
     if state.bottom_panel_collapsed {
         return;

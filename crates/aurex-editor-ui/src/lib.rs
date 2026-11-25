@@ -119,7 +119,7 @@ impl AurexEditorApp {
                 .world
                 .get_mut::<Transform3D>(ent)
         {
-            tr.scale = [20.0, 1.0, 20.0];
+            tr.scale = [24.0, 1.0, 24.0];
         }
         let _ = self
             .session
@@ -139,26 +139,94 @@ impl AurexEditorApp {
             ground_id,
             "aurex.mesh_renderer",
             "albedo",
-            PropertyValue::ColorRgba([0.13, 0.145, 0.175, 1.0]),
+            PropertyValue::ColorRgba([0.024, 0.028, 0.038, 1.0]),
         );
         let _ = self.session.context.ecs_world.set_property(
             ground_id,
             "aurex.mesh_renderer",
             "roughness",
-            PropertyValue::Float(0.82),
+            PropertyValue::Float(0.52),
         );
         let _ = self.session.context.ecs_world.set_property(
             ground_id,
             "aurex.mesh_renderer",
             "metallic",
-            PropertyValue::Float(0.05),
+            PropertyValue::Float(0.16),
+        );
+
+        // Studio showcase plinth for grounded 3D contact depth
+        let plinth_id = self.session.context.ecs_world.spawn_named(
+            "StudioPlinth",
+            Transform3D::from_translation(0.55, 0.07, -0.25),
+        );
+        if let Some(ent) = self
+            .session
+            .context
+            .ecs_world
+            .identities
+            .get_entity(plinth_id)
+            && let Some(mut tr) = self
+                .session
+                .context
+                .ecs_world
+                .world
+                .get_mut::<Transform3D>(ent)
+        {
+            tr.scale = [4.4, 0.14, 3.6];
+        }
+        let _ = self
+            .session
+            .context
+            .ecs_world
+            .add_component(plinth_id, "aurex.mesh_renderer");
+        let _ = self.session.context.ecs_world.set_property(
+            plinth_id,
+            "aurex.mesh_renderer",
+            "primitive",
+            PropertyValue::Enum {
+                selected: "cube".into(),
+                variants: prim_variants.clone(),
+            },
+        );
+        let _ = self.session.context.ecs_world.set_property(
+            plinth_id,
+            "aurex.mesh_renderer",
+            "albedo",
+            PropertyValue::ColorRgba([0.055, 0.064, 0.084, 1.0]),
+        );
+        let _ = self.session.context.ecs_world.set_property(
+            plinth_id,
+            "aurex.mesh_renderer",
+            "roughness",
+            PropertyValue::Float(0.36),
+        );
+        let _ = self.session.context.ecs_world.set_property(
+            plinth_id,
+            "aurex.mesh_renderer",
+            "metallic",
+            PropertyValue::Float(0.28),
         );
 
         let hero_id = self
             .session
             .context
             .ecs_world
-            .spawn_named("HeroCube", Transform3D::from_translation(0.0, 1.0, 0.0));
+            .spawn_named("HeroCube", Transform3D::from_translation(-0.25, 0.64, 0.0));
+        if let Some(ent) = self
+            .session
+            .context
+            .ecs_world
+            .identities
+            .get_entity(hero_id)
+            && let Some(mut tr) = self
+                .session
+                .context
+                .ecs_world
+                .world
+                .get_mut::<Transform3D>(ent)
+        {
+            tr.rotation_deg = [0.0, 32.0, 0.0];
+        }
         let _ = self
             .session
             .context
@@ -177,26 +245,25 @@ impl AurexEditorApp {
             hero_id,
             "aurex.mesh_renderer",
             "albedo",
-            PropertyValue::ColorRgba([0.56, 0.60, 0.68, 1.0]),
+            PropertyValue::ColorRgba([0.44, 0.50, 0.62, 1.0]),
         );
         let _ = self.session.context.ecs_world.set_property(
             hero_id,
             "aurex.mesh_renderer",
             "roughness",
-            PropertyValue::Float(0.32),
+            PropertyValue::Float(0.28),
         );
         let _ = self.session.context.ecs_world.set_property(
             hero_id,
             "aurex.mesh_renderer",
             "metallic",
-            PropertyValue::Float(0.35),
+            PropertyValue::Float(0.38),
         );
 
-        let orb_id = self
-            .session
-            .context
-            .ecs_world
-            .spawn_named("OrbSphere", Transform3D::from_translation(2.6, 1.2, -1.2));
+        let orb_id = self.session.context.ecs_world.spawn_named(
+            "OrbSphere",
+            Transform3D::from_translation(1.55, 0.64, -0.45),
+        );
         let _ = self
             .session
             .context
@@ -215,20 +282,23 @@ impl AurexEditorApp {
             orb_id,
             "aurex.mesh_renderer",
             "albedo",
-            PropertyValue::ColorRgba([0.39, 0.55, 0.96, 1.0]),
+            PropertyValue::ColorRgba([0.28, 0.48, 0.94, 1.0]),
         );
         let _ = self.session.context.ecs_world.set_property(
             orb_id,
             "aurex.mesh_renderer",
             "roughness",
-            PropertyValue::Float(0.20),
+            PropertyValue::Float(0.16),
         );
         let _ = self.session.context.ecs_world.set_property(
             orb_id,
             "aurex.mesh_renderer",
             "metallic",
-            PropertyValue::Float(0.60),
+            PropertyValue::Float(0.72),
         );
+
+        self.state.viewport_camera.position = [2.6, 2.55, 6.4];
+        self.state.viewport_camera.look_at([0.45, 0.55, -0.20]);
         self.state.outliner_selected = Some(hero_id);
         self.session.context.selected_entities = vec![hero_id];
         self.session.context.sync_world_doc_from_ecs();
@@ -511,23 +581,38 @@ fn render_viewport_panel(
         );
     }
 
+    // Subtle cinema monitor inner frame & top shadow bezel around 3D Viewport
+    ui.painter().rect_stroke(
+        rect,
+        radius::SM,
+        Stroke::new(1.0, Color32::from_rgba_unmultiplied(0, 0, 0, 140)),
+        egui::StrokeKind::Inside,
+    );
+
     // Sleek UE5 matte-dark Viewport Toolbar + Camera Telemetry + Orientation Gizmo
     if state.viewport_show_hud && rect.width() > 240.0 && rect.height() > 140.0 {
-        let hud_bg = Color32::from_rgba_unmultiplied(14, 15, 19, 232);
-        let hud_stroke = Stroke::new(1.0, Color32::from_rgba_unmultiplied(54, 58, 70, 180));
+        let hud_bg = Color32::from_rgba_unmultiplied(18, 21, 28, 232);
+        let hud_stroke = Stroke::new(1.0, Color32::from_rgba_unmultiplied(64, 72, 88, 190));
         let top_left = Rect::from_min_size(
             Pos2::new(rect.left() + 10.0, rect.top() + 10.0),
             Vec2::new((rect.width() - 180.0).max(200.0), 34.0),
         );
         let mut child_tl = ui.new_child(egui::UiBuilder::new().max_rect(top_left));
-        Frame::new()
+        let hud_resp = Frame::new()
             .fill(hud_bg)
             .corner_radius(radius::MD)
             .stroke(hud_stroke)
+            .shadow(egui::Shadow {
+                offset: [0, 4],
+                blur: 12,
+                spread: 0,
+                color: Color32::from_rgba_unmultiplied(0, 0, 0, 115),
+            })
             .inner_margin(Margin::symmetric(6, 3))
             .show(&mut child_tl, |ui| {
                 panels::render_viewport_header(ui, state);
             });
+        crate::ui_kit::paint_top_bevel(ui.painter(), hud_resp.response.rect, 4.0, 28);
 
         let cam = state.viewport_camera.position;
         let cam_txt = format!("XYZ  {:.1}, {:.1}, {:.1}", cam[0], cam[1], cam[2]);
@@ -535,7 +620,9 @@ fn render_viewport_panel(
             Pos2::new(rect.right() - 156.0, rect.top() + 12.0),
             Vec2::new(146.0, 26.0),
         );
+        crate::ui_kit::paint_drop_shadow(ui.painter(), badge_rect, radius::MD, 2.0);
         ui.painter().rect_filled(badge_rect, radius::MD, hud_bg);
+        crate::ui_kit::paint_top_bevel(ui.painter(), badge_rect, 4.0, 28);
         ui.painter()
             .rect_stroke(badge_rect, radius::MD, hud_stroke, egui::StrokeKind::Inside);
         ui.painter().text(

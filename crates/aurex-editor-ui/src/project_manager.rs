@@ -11,9 +11,10 @@ use crate::state::{
 };
 use crate::theme::{AurexPalette, EditorThemeMode, radius, space, type_scale};
 use crate::ui_kit::{
-    SemanticTone, danger_button, empty_state, ghost_button, icon_button, primary_button,
-    property_row, search_field, secondary_button, semantic_badge, sidebar_nav_item, surface_panel,
-    toggle_switch,
+    SemanticTone, danger_button, empty_state, ghost_button, icon_button, lerp_color,
+    paint_drop_shadow, paint_frame_gradient, paint_top_bevel, paint_vertical_gradient,
+    primary_button, property_row, search_field, secondary_button, semantic_badge, sidebar_nav_item,
+    surface_panel, toggle_switch,
 };
 use aurex_commands::CommandRequest;
 use aurex_core::RenderingProfile;
@@ -71,15 +72,18 @@ fn format_unix_relative(unix_secs: u64) -> String {
     }
 }
 
-/// Paints a sleek UE5-style studio viewport preview banner (receding perspective floor grid,
-/// atmospheric horizon shading, subtle studio spotlight, and framed vector emblem).
+/// Paints a rich, dimensional UE5-style miniature 3D shaded studio stage preview tailored
+/// to each template archetype (smooth dusk sky gradient, volumetric studio light, shaded 3D
+/// silhouette geometry, fading perspective floor grid, and crisp elevated icon badge).
+#[allow(clippy::too_many_lines)]
 fn paint_template_preview(
     painter: &egui::Painter,
     rect: Rect,
-    icon: Icon,
+    tmpl: ProjectTemplateKind,
     selected: bool,
     pal: &AurexPalette,
 ) {
+    let icon = icon_for_template(tmpl);
     let painter = &painter.with_clip_rect(rect);
     let top_cr = CornerRadius {
         nw: 6,
@@ -87,40 +91,78 @@ fn paint_template_preview(
         sw: 0,
         se: 0,
     };
-    // Deep studio stage backdrop
-    painter.rect_filled(rect, top_cr, pal.input_bg);
 
-    // Subtle atmospheric horizon band in upper half
-    let horizon_y = rect.top() + rect.height() * 0.56;
-    let upper_rect = Rect::from_min_max(rect.min, Pos2::new(rect.right(), horizon_y));
-    painter.rect_filled(
-        upper_rect,
-        top_cr,
-        Color32::from_rgba_unmultiplied(pal.sidebar.r(), pal.sidebar.g(), pal.sidebar.b(), 175),
-    );
-
-    // Subtle radial studio light pool behind the emblem (neutral slate or quiet accent)
-    let glow_col = if selected {
-        Color32::from_rgba_unmultiplied(pal.accent.r(), pal.accent.g(), pal.accent.b(), 26)
-    } else {
-        Color32::from_rgba_unmultiplied(160, 174, 205, 14)
+    // Restrained studio lighting mood per template (dark cinematic slate tones, never garish neon)
+    let (sky_top, sky_hor, floor_top, floor_bot, rim_tint) = match tmpl {
+        ProjectTemplateKind::OpenWorld | ProjectTemplateKind::Survival => (
+            Color32::from_rgb(16, 21, 31),
+            Color32::from_rgb(44, 52, 68),
+            Color32::from_rgb(20, 24, 32),
+            Color32::from_rgb(11, 13, 18),
+            Color32::from_rgb(184, 152, 114),
+        ),
+        ProjectTemplateKind::LivingWorld | ProjectTemplateKind::Simulation => (
+            Color32::from_rgb(14, 22, 34),
+            Color32::from_rgb(34, 56, 78),
+            Color32::from_rgb(16, 22, 31),
+            Color32::from_rgb(10, 12, 17),
+            Color32::from_rgb(112, 176, 214),
+        ),
+        ProjectTemplateKind::Rpg | ProjectTemplateKind::ThirdPerson => (
+            Color32::from_rgb(20, 19, 32),
+            Color32::from_rgb(48, 46, 72),
+            Color32::from_rgb(20, 20, 30),
+            Color32::from_rgb(11, 12, 17),
+            Color32::from_rgb(154, 150, 226),
+        ),
+        ProjectTemplateKind::Multiplayer | ProjectTemplateKind::TopDown => (
+            Color32::from_rgb(14, 21, 32),
+            Color32::from_rgb(35, 50, 74),
+            Color32::from_rgb(16, 20, 29),
+            Color32::from_rgb(10, 12, 17),
+            Color32::from_rgb(100, 148, 244),
+        ),
+        _ => (
+            Color32::from_rgb(16, 20, 28),
+            Color32::from_rgb(38, 46, 62),
+            Color32::from_rgb(19, 22, 29),
+            Color32::from_rgb(11, 13, 18),
+            Color32::from_rgb(122, 156, 232),
+        ),
     };
-    let emblem_center = Pos2::new(rect.center().x, rect.top() + rect.height() * 0.48);
-    painter.circle_filled(emblem_center, rect.height() * 0.54, glow_col);
-    painter.circle_filled(emblem_center, rect.height() * 0.34, glow_col);
 
-    // Receding 3D perspective studio floor grid below the horizon
-    let floor_line = Color32::from_rgba_unmultiplied(150, 162, 188, 22);
-    painter.line_segment(
-        [
-            Pos2::new(rect.left(), horizon_y),
-            Pos2::new(rect.right(), horizon_y),
-        ],
-        Stroke::new(1.0, Color32::from_rgba_unmultiplied(150, 162, 188, 32)),
+    // Rounded backdrop clip base
+    painter.rect_filled(rect, top_cr, floor_bot);
+
+    let horizon_y = rect.top() + rect.height() * 0.60;
+    let sky_rect = Rect::from_min_max(rect.min, Pos2::new(rect.right(), horizon_y));
+    let floor_rect = Rect::from_min_max(Pos2::new(rect.left(), horizon_y), rect.max);
+
+    paint_vertical_gradient(painter, sky_rect, sky_top, sky_hor);
+    paint_vertical_gradient(painter, floor_rect, floor_top, floor_bot);
+
+    // Volumetric studio rim spotlight behind focal silhouette
+    let focus = Pos2::new(
+        rect.center().x + rect.width() * 0.04,
+        horizon_y - rect.height() * 0.06,
     );
-    let vanish = Pos2::new(rect.center().x, horizon_y - rect.height() * 0.14);
-    for step_idx in -4..=4 {
-        let bx = rect.center().x + (step_idx as f32) * (rect.width() * 0.14);
+    let glow_a = if selected { 44 } else { 26 };
+    painter.circle_filled(
+        focus,
+        rect.height() * 0.72,
+        Color32::from_rgba_unmultiplied(rim_tint.r(), rim_tint.g(), rim_tint.b(), glow_a / 2),
+    );
+    painter.circle_filled(
+        focus,
+        rect.height() * 0.42,
+        Color32::from_rgba_unmultiplied(rim_tint.r(), rim_tint.g(), rim_tint.b(), glow_a),
+    );
+
+    // Receding 3D perspective studio floor grid fading into horizon haze
+    let grid_col = Color32::from_rgba_unmultiplied(rim_tint.r(), rim_tint.g(), rim_tint.b(), 28);
+    let vanish = Pos2::new(rect.center().x, horizon_y - rect.height() * 0.12);
+    for step_idx in -5..=5 {
+        let bx = rect.center().x + (step_idx as f32) * (rect.width() * 0.13);
         let t_hor = (horizon_y - vanish.y) / (rect.bottom() - vanish.y).max(1.0);
         let hx = vanish.x + (bx - vanish.x) * t_hor;
         painter.line_segment(
@@ -128,42 +170,346 @@ fn paint_template_preview(
                 Pos2::new(hx.clamp(rect.left(), rect.right()), horizon_y),
                 Pos2::new(bx.clamp(rect.left(), rect.right()), rect.bottom()),
             ],
-            Stroke::new(1.0, floor_line),
+            Stroke::new(1.0, grid_col),
         );
     }
-    for frac in [0.22_f32, 0.52, 0.84] {
-        let ly = horizon_y + (rect.bottom() - horizon_y) * frac;
+    for (idx, frac) in [0.16_f32, 0.40, 0.70].iter().enumerate() {
+        let ly = horizon_y + (rect.bottom() - horizon_y) * *frac;
+        let a = 18 + (idx as u8) * 8;
         painter.line_segment(
             [Pos2::new(rect.left(), ly), Pos2::new(rect.right(), ly)],
-            Stroke::new(1.0, floor_line),
+            Stroke::new(1.0, Color32::from_rgba_unmultiplied(180, 196, 224, a)),
         );
     }
 
-    // Crisp elevated emblem disc
-    let circle_r = 21.0;
-    painter.circle_filled(
-        emblem_center + Vec2::new(0.0, 2.0),
-        circle_r,
-        Color32::from_rgba_unmultiplied(0, 0, 0, 85),
+    // Horizon atmospheric mist band
+    paint_vertical_gradient(
+        painter,
+        Rect::from_min_max(
+            Pos2::new(rect.left(), horizon_y - 10.0),
+            Pos2::new(rect.right(), horizon_y + 8.0),
+        ),
+        Color32::TRANSPARENT,
+        Color32::from_rgba_unmultiplied(rim_tint.r(), rim_tint.g(), rim_tint.b(), 24),
     );
-    painter.circle_filled(
-        emblem_center,
-        circle_r,
+
+    // Template-specific dimensional 3D shaded diorama silhouettes
+    let cx = rect.center().x + rect.width() * 0.06;
+    let base_y = horizon_y + rect.height() * 0.16;
+    let face_top = lerp_color(pal.surface_elevated, rim_tint, 0.42);
+    let face_left = lerp_color(pal.panel, rim_tint, 0.22);
+    let face_right = lerp_color(pal.sidebar, Color32::BLACK, 0.28);
+    let rim_stroke = Stroke::new(
+        1.0,
+        Color32::from_rgba_unmultiplied(rim_tint.r(), rim_tint.g(), rim_tint.b(), 125),
+    );
+
+    let paint_iso_box = |c: Pos2, w: f32, h: f32, d: f32| {
+        // Soft ground contact shadow
+        painter.circle_filled(
+            Pos2::new(c.x, c.y + d * 0.45),
+            w * 0.95,
+            Color32::from_rgba_unmultiplied(0, 0, 0, 82),
+        );
+        let top_pts = vec![
+            Pos2::new(c.x, c.y - h - d),
+            Pos2::new(c.x + w, c.y - h),
+            Pos2::new(c.x, c.y - h + d),
+            Pos2::new(c.x - w, c.y - h),
+        ];
+        let left_pts = vec![
+            Pos2::new(c.x - w, c.y - h),
+            Pos2::new(c.x, c.y - h + d),
+            Pos2::new(c.x, c.y + d),
+            Pos2::new(c.x - w, c.y),
+        ];
+        let right_pts = vec![
+            Pos2::new(c.x + w, c.y - h),
+            Pos2::new(c.x, c.y - h + d),
+            Pos2::new(c.x, c.y + d),
+            Pos2::new(c.x + w, c.y),
+        ];
+        painter.add(egui::Shape::convex_polygon(
+            left_pts,
+            face_left,
+            Stroke::NONE,
+        ));
+        painter.add(egui::Shape::convex_polygon(
+            right_pts,
+            face_right,
+            Stroke::NONE,
+        ));
+        painter.add(egui::Shape::convex_polygon(top_pts, face_top, rim_stroke));
+    };
+
+    match tmpl {
+        ProjectTemplateKind::OpenWorld => {
+            // 3D faceted isometric terrain relief on geological plinth + warm atmospheric sun halo
+            let sun_pos = Pos2::new(cx + 22.0, horizon_y - rect.height() * 0.24);
+            painter.circle_filled(
+                sun_pos,
+                rect.height() * 0.22,
+                Color32::from_rgba_unmultiplied(232, 188, 128, 34),
+            );
+            painter.circle_filled(
+                sun_pos,
+                rect.height() * 0.11,
+                Color32::from_rgba_unmultiplied(245, 206, 148, 86),
+            );
+            // Isometric terrain slab base
+            paint_iso_box(Pos2::new(cx, base_y + 7.0), 34.0, 4.0, 13.0);
+
+            // Secondary left peak (lit left slope + shaded right slope)
+            let p2_apex = Pos2::new(cx - 17.0, base_y - 19.0);
+            let p2_left = Pos2::new(cx - 32.0, base_y + 1.0);
+            let p2_mid = Pos2::new(cx - 14.0, base_y + 5.0);
+            let p2_right = Pos2::new(cx - 1.0, base_y + 1.0);
+            painter.add(egui::Shape::convex_polygon(
+                vec![p2_apex, p2_mid, p2_left],
+                face_left,
+                Stroke::NONE,
+            ));
+            painter.add(egui::Shape::convex_polygon(
+                vec![p2_apex, p2_right, p2_mid],
+                face_right,
+                Stroke::NONE,
+            ));
+
+            // Primary hero mountain peak (sunlit crest + deep valley shadow)
+            let p1_apex = Pos2::new(cx + 6.0, base_y - 29.0);
+            let p1_left = Pos2::new(cx - 14.0, base_y + 3.0);
+            let p1_mid = Pos2::new(cx + 5.0, base_y + 9.0);
+            let p1_right = Pos2::new(cx + 28.0, base_y + 2.0);
+            painter.add(egui::Shape::convex_polygon(
+                vec![p1_apex, p1_mid, p1_left],
+                face_top,
+                Stroke::NONE,
+            ));
+            painter.add(egui::Shape::convex_polygon(
+                vec![p1_apex, p1_right, p1_mid],
+                face_right,
+                Stroke::NONE,
+            ));
+            painter.line_segment([p1_left, p1_apex], rim_stroke);
+            painter.line_segment([p1_apex, p1_mid], rim_stroke);
+        }
+        ProjectTemplateKind::Survival => {
+            // Fortified outpost watchtower + warm campfire light pool
+            paint_iso_box(Pos2::new(cx - 22.0, base_y + 2.0), 13.0, 26.0, 6.0);
+            paint_iso_box(Pos2::new(cx - 22.0, base_y - 24.0), 16.0, 5.0, 7.0);
+            let fire_pos = Pos2::new(cx + 14.0, base_y + 3.0);
+            painter.circle_filled(
+                fire_pos,
+                16.0,
+                Color32::from_rgba_unmultiplied(238, 148, 72, 42),
+            );
+            painter.circle_filled(
+                fire_pos,
+                7.5,
+                Color32::from_rgba_unmultiplied(246, 176, 88, 96),
+            );
+            painter.circle_filled(
+                fire_pos - Vec2::new(0.0, 2.0),
+                3.4,
+                Color32::from_rgb(255, 224, 150),
+            );
+        }
+        ProjectTemplateKind::LivingWorld | ProjectTemplateKind::Simulation => {
+            // Shaded 3D orbital globe + tilted meridian ring
+            let orb_c = Pos2::new(cx, horizon_y - 4.0);
+            let orb_r = (rect.height() * 0.26).clamp(14.0, 24.0);
+            crate::ui_kit::paint_pbr_sphere_preview(
+                painter,
+                orb_c,
+                orb_r,
+                [
+                    f32::from(rim_tint.r()) / 255.0,
+                    f32::from(rim_tint.g()) / 255.0,
+                    f32::from(rim_tint.b()) / 255.0,
+                    1.0,
+                ],
+                if tmpl == ProjectTemplateKind::Simulation {
+                    0.68
+                } else {
+                    0.38
+                },
+                0.24,
+                0.08,
+            );
+            painter.circle_stroke(
+                orb_c,
+                orb_r * 1.45,
+                Stroke::new(
+                    1.0,
+                    Color32::from_rgba_unmultiplied(rim_tint.r(), rim_tint.g(), rim_tint.b(), 78),
+                ),
+            );
+            if tmpl == ProjectTemplateKind::Simulation {
+                painter.circle_stroke(
+                    orb_c,
+                    orb_r * 1.82,
+                    Stroke::new(
+                        1.0,
+                        Color32::from_rgba_unmultiplied(
+                            rim_tint.r(),
+                            rim_tint.g(),
+                            rim_tint.b(),
+                            36,
+                        ),
+                    ),
+                );
+            }
+            painter.circle_filled(
+                orb_c + Vec2::new(orb_r * 1.25, -orb_r * 0.72),
+                3.2,
+                rim_tint,
+            );
+        }
+        ProjectTemplateKind::Sandbox => {
+            paint_iso_box(Pos2::new(cx - 22.0, base_y + 2.0), 14.0, 16.0, 7.0);
+            paint_iso_box(Pos2::new(cx + 16.0, base_y + 4.0), 13.0, 12.0, 6.0);
+            paint_iso_box(Pos2::new(cx - 2.0, base_y - 12.0), 12.0, 14.0, 6.0);
+        }
+        ProjectTemplateKind::FirstPerson => {
+            // Framing architectural corridor columns leading toward lit horizon portal
+            paint_iso_box(Pos2::new(cx - 34.0, base_y + 4.0), 10.0, 34.0, 5.0);
+            paint_iso_box(Pos2::new(cx + 30.0, base_y + 4.0), 10.0, 34.0, 5.0);
+            paint_iso_box(Pos2::new(cx - 2.0, base_y - 2.0), 14.0, 14.0, 6.0);
+        }
+        ProjectTemplateKind::ThirdPerson => {
+            // Central hero monolith + camera orbit ring + low cover block
+            painter.circle_stroke(
+                Pos2::new(cx - 2.0, base_y + 2.0),
+                26.0,
+                Stroke::new(
+                    1.2,
+                    Color32::from_rgba_unmultiplied(rim_tint.r(), rim_tint.g(), rim_tint.b(), 70),
+                ),
+            );
+            paint_iso_box(Pos2::new(cx - 4.0, base_y + 2.0), 11.0, 28.0, 6.0);
+            crate::ui_kit::paint_pbr_sphere_preview(
+                painter,
+                Pos2::new(cx - 4.0, base_y - 31.0),
+                5.5,
+                [0.65, 0.68, 0.88, 1.0],
+                0.35,
+                0.28,
+                0.0,
+            );
+            paint_iso_box(Pos2::new(cx + 24.0, base_y + 5.0), 12.0, 10.0, 6.0);
+        }
+        ProjectTemplateKind::Rpg => {
+            // Twin obelisks flanking an elevated luminous crystal orb
+            paint_iso_box(Pos2::new(cx - 28.0, base_y + 2.0), 9.0, 28.0, 5.0);
+            paint_iso_box(Pos2::new(cx + 24.0, base_y + 2.0), 9.0, 28.0, 5.0);
+            crate::ui_kit::paint_pbr_sphere_preview(
+                painter,
+                Pos2::new(cx - 2.0, base_y - 12.0),
+                10.5,
+                [0.64, 0.58, 0.96, 1.0],
+                0.45,
+                0.18,
+                0.35,
+            );
+        }
+        ProjectTemplateKind::TopDown => {
+            // Elevated tactical board plinth + glowing command beacon
+            paint_iso_box(Pos2::new(cx - 2.0, base_y + 5.0), 30.0, 5.0, 13.0);
+            paint_iso_box(Pos2::new(cx - 12.0, base_y - 2.0), 8.0, 14.0, 4.0);
+            crate::ui_kit::paint_pbr_sphere_preview(
+                painter,
+                Pos2::new(cx + 10.0, base_y - 8.0),
+                7.5,
+                [0.39, 0.62, 0.98, 1.0],
+                0.55,
+                0.20,
+                0.25,
+            );
+        }
+        ProjectTemplateKind::Multiplayer => {
+            let p1 = Pos2::new(cx - 34.0, base_y);
+            let p2 = Pos2::new(cx, base_y - 8.0);
+            let p3 = Pos2::new(cx + 34.0, base_y + 2.0);
+            painter.line_segment(
+                [p1 - Vec2::new(0.0, 10.0), p2 - Vec2::new(0.0, 12.0)],
+                rim_stroke,
+            );
+            painter.line_segment(
+                [p2 - Vec2::new(0.0, 12.0), p3 - Vec2::new(0.0, 10.0)],
+                rim_stroke,
+            );
+            paint_iso_box(p1, 9.0, 14.0, 5.0);
+            paint_iso_box(p2, 11.0, 20.0, 6.0);
+            paint_iso_box(p3, 9.0, 14.0, 5.0);
+        }
+        ProjectTemplateKind::CustomTemplate => {
+            // Precision modular assembly plinth + twin metallic nodes
+            paint_iso_box(Pos2::new(cx - 16.0, base_y + 3.0), 15.0, 12.0, 7.0);
+            paint_iso_box(Pos2::new(cx + 8.0, base_y - 3.0), 13.0, 22.0, 6.0);
+            crate::ui_kit::paint_pbr_sphere_preview(
+                painter,
+                Pos2::new(cx - 16.0, base_y - 16.0),
+                7.5,
+                [0.72, 0.78, 0.90, 1.0],
+                0.82,
+                0.16,
+                0.0,
+            );
+        }
+        ProjectTemplateKind::EmptyProject => {
+            // Hero shaded studio cube + satin PBR orb on studio plinth (iconic UE5 Blank/Studio look)
+            paint_iso_box(Pos2::new(cx + 4.0, base_y + 6.0), 32.0, 4.0, 12.0);
+            paint_iso_box(Pos2::new(cx - 8.0, base_y + 1.0), 15.0, 20.0, 7.5);
+            crate::ui_kit::paint_pbr_sphere_preview(
+                painter,
+                Pos2::new(cx + 22.0, base_y - 7.0),
+                9.5,
+                [0.42, 0.58, 0.96, 1.0],
+                0.55,
+                0.22,
+                0.0,
+            );
+        }
+    }
+
+    // Soft bottom vignette scrim into card footer
+    paint_vertical_gradient(
+        painter,
+        Rect::from_min_max(Pos2::new(rect.left(), rect.bottom() - 20.0), rect.max),
+        Color32::TRANSPARENT,
+        Color32::from_rgba_unmultiplied(12, 14, 19, 175),
+    );
+
+    // Crisp elevated template icon badge in top-left corner (keeps focal diorama unobstructed)
+    let chip_rect = Rect::from_min_size(
+        Pos2::new(rect.left() + 10.0, rect.top() + 10.0),
+        Vec2::splat(28.0),
+    );
+    painter.rect_filled(
+        chip_rect.translate(Vec2::new(0.0, 1.5)),
+        radius::SM,
+        Color32::from_rgba_unmultiplied(0, 0, 0, 95),
+    );
+    painter.rect_filled(
+        chip_rect,
+        radius::SM,
         if selected {
             pal.selected_bg
         } else {
-            pal.surface_elevated
+            Color32::from_rgba_unmultiplied(24, 28, 36, 224)
         },
     );
-    painter.circle_stroke(
-        emblem_center,
-        circle_r,
-        Stroke::new(1.2, if selected { pal.accent } else { pal.border }),
+    paint_top_bevel(painter, chip_rect, 2.0, 32);
+    painter.rect_stroke(
+        chip_rect,
+        radius::SM,
+        Stroke::new(1.0, if selected { pal.accent } else { pal.border }),
+        egui::StrokeKind::Inside,
     );
     paint_icon(
         painter,
-        emblem_center,
-        18.0,
+        chip_rect.center(),
+        14.0,
         icon,
         if selected {
             pal.accent
@@ -172,7 +518,8 @@ fn paint_template_preview(
         },
     );
 
-    // Subtle bottom hairline separator between preview stage and metadata footer
+    // Subtle top bevel & bottom hairline separator
+    paint_top_bevel(painter, rect, 5.0, 26);
     painter.line_segment(
         [
             Pos2::new(rect.left(), rect.bottom()),
@@ -207,6 +554,13 @@ pub fn render_project_manager(
                 .stroke(Stroke::new(1.0, pal.border)),
         )
         .show(ui, |ui| {
+            let sb_bg = ui.max_rect().expand2(Vec2::new(12.0, 16.0));
+            paint_vertical_gradient(
+                ui.painter(),
+                sb_bg,
+                lerp_color(pal.surface_elevated, pal.sidebar, 0.58),
+                lerp_color(pal.sidebar, Color32::BLACK, 0.24),
+            );
             // Studio Brand Lockup
             ui.horizontal(|ui| {
                 let (mark_rect, _) = ui.allocate_exact_size(Vec2::splat(32.0), Sense::hover());
@@ -311,7 +665,7 @@ pub fn render_project_manager(
             });
         });
 
-    // Main Content Canvas (`#101114`)
+    // Main Content Canvas with subtle overhead studio depth vignette
     egui::CentralPanel::default()
         .frame(
             Frame::new()
@@ -319,6 +673,28 @@ pub fn render_project_manager(
                 .inner_margin(Margin::symmetric(28, 24)),
         )
         .show(ui, |ui| {
+            let full_r = ui.max_rect().expand2(Vec2::new(28.0, 24.0));
+            paint_vertical_gradient(
+                ui.painter(),
+                Rect::from_min_size(full_r.min, Vec2::new(full_r.width(), 220.0)),
+                Color32::from_rgba_unmultiplied(36, 48, 76, 38),
+                Color32::TRANSPARENT,
+            );
+            // Soft drop shadow cast along the left sidebar edge for physical layering
+            let mut sb_mesh = egui::Mesh::default();
+            let uv = egui::epaint::WHITE_UV;
+            let sh_r = Rect::from_min_size(full_r.min, Vec2::new(14.0, full_r.height()));
+            let dark = Color32::from_rgba_unmultiplied(0, 0, 0, 88);
+            sb_mesh.colored_vertex(sh_r.left_top(), dark);
+            sb_mesh.colored_vertex(sh_r.right_top(), Color32::TRANSPARENT);
+            sb_mesh.colored_vertex(sh_r.right_bottom(), Color32::TRANSPARENT);
+            sb_mesh.colored_vertex(sh_r.left_bottom(), dark);
+            for v in &mut sb_mesh.vertices {
+                v.uv = uv;
+            }
+            sb_mesh.add_triangle(0, 1, 2);
+            sb_mesh.add_triangle(0, 2, 3);
+            ui.painter().add(egui::Shape::mesh(sb_mesh));
             // Top Page Header (except inside New Game wizard which renders its own stepper header)
             if state.pm_section != ProjectManagerSection::NewGame {
                 ui.horizontal(|ui| {
@@ -601,10 +977,20 @@ fn render_wizard_step_template(ui: &mut Ui, state: &mut EditorUiState, pal: &Aur
                 } else {
                     pal.panel
                 };
+                paint_drop_shadow(p, rect, radius::MD, if selected { 3.0 } else { 2.0 });
                 p.rect_filled(rect, radius::MD, fill);
-
-                let prev_rect = Rect::from_min_size(rect.min, Vec2::new(rect.width(), 68.0));
-                paint_template_preview(p, prev_rect, icon_for_template(*tmpl), selected, pal);
+                let prev_rect = Rect::from_min_size(rect.min, Vec2::new(rect.width(), 74.0));
+                let body_rect = Rect::from_min_max(
+                    Pos2::new(rect.left() + 1.0, prev_rect.bottom()),
+                    Pos2::new(rect.right() - 1.0, rect.bottom() - 1.0),
+                );
+                paint_vertical_gradient(
+                    p,
+                    body_rect,
+                    lerp_color(fill, Color32::WHITE, 0.03),
+                    lerp_color(fill, Color32::BLACK, 0.14),
+                );
+                paint_template_preview(p, prev_rect, *tmpl, selected, pal);
 
                 p.rect_stroke(
                     rect,
@@ -1358,21 +1744,27 @@ fn render_projects_view(ui: &mut Ui, session: &mut EngineSession, state: &mut Ed
                             .fill(pal.panel)
                             .corner_radius(radius::MD)
                             .stroke(Stroke::new(1.0, pal.border))
+                            .shadow(egui::Shadow {
+                                offset: [0, 5],
+                                blur: 14,
+                                spread: 0,
+                                color: Color32::from_rgba_unmultiplied(0, 0, 0, 96),
+                            })
                             .inner_margin(Margin::same(0))
                             .show(ui, |ui| {
                                 ui.vertical(|ui| {
                                     ui.set_width(inner_w);
                                     ui.set_max_width(inner_w);
 
-                                    // Clean dark vector preview banner (zero neon or loud color bars)
+                                    // Rich dimensional 3D studio diorama preview banner
                                     let (prev_rect, prev_resp) = ui.allocate_exact_size(
-                                        Vec2::new(inner_w, 92.0),
+                                        Vec2::new(inner_w, 108.0),
                                         Sense::click(),
                                     );
                                     paint_template_preview(
                                         ui.painter(),
                                         prev_rect,
-                                        icon_for_template(entry.template),
+                                        entry.template,
                                         prev_resp.hovered(),
                                         &pal,
                                     );
@@ -1388,10 +1780,13 @@ fn render_projects_view(ui: &mut Ui, session: &mut EngineSession, state: &mut Ed
                                         open_project_entry(session, state, &entry.path, &entry.name);
                                     }
 
-                                    // Metadata & Action Footer
-                                    Frame::new()
+                                    // Metadata & Action Footer with brushed vertical shading
+                                    let mut footer_grad = None;
+                                    let footer_resp = Frame::new()
                                         .inner_margin(Margin::symmetric(14, 12))
                                         .show(ui, |ui| {
+                                            footer_grad =
+                                                Some(ui.painter().add(egui::Shape::Noop));
                                             ui.set_width((inner_w - 28.0).max(180.0));
                                             ui.horizontal(|ui| {
                                                 ui.label(
@@ -1432,6 +1827,8 @@ fn render_projects_view(ui: &mut Ui, session: &mut EngineSession, state: &mut Ed
                                                 ui.with_layout(
                                                     Layout::right_to_left(Align::Center),
                                                     |ui| {
+                                                        ui.spacing_mut().button_padding =
+                                                            Vec2::new(8.0, 5.0);
                                                         ui.menu_button("...", |ui| {
                                                             if ui.button("Open in Editor").clicked()
                                                             {
@@ -1537,6 +1934,16 @@ fn render_projects_view(ui: &mut Ui, session: &mut EngineSession, state: &mut Ed
                                                 });
                                             }
                                         });
+                                    if let Some(slot) = footer_grad {
+                                        paint_frame_gradient(
+                                            ui.painter(),
+                                            slot,
+                                            footer_resp.response.rect.shrink(1.0),
+                                            5.0,
+                                            lerp_color(pal.surface_elevated, pal.panel, 0.42),
+                                            lerp_color(pal.panel, Color32::BLACK, 0.16),
+                                        );
+                                    }
                                 });
                             });
                         if resp.response.hovered() {

@@ -349,49 +349,149 @@ pub fn render_material_graph_actions(ui: &mut Ui, state: &mut EditorUiState) {
     let pal = state.palette();
     let eval = state.material_graph.evaluate_pbr_params();
 
-    // Compact live evaluated PBR surface preview strip
-    egui::Frame::new()
+    // Dimensional live 3D-shaded PBR material preview studio strip
+    let mut strip_grad = None;
+    let strip_resp = egui::Frame::new()
         .fill(pal.panel)
         .corner_radius(crate::theme::radius::MD)
         .stroke(egui::Stroke::new(1.0, pal.border))
-        .inner_margin(egui::Margin::symmetric(10, 6))
+        .shadow(egui::Shadow {
+            offset: [0, 4],
+            blur: 12,
+            spread: 0,
+            color: egui::Color32::from_rgba_unmultiplied(0, 0, 0, 86),
+        })
+        .inner_margin(egui::Margin::symmetric(12, 10))
         .show(ui, |ui| {
+            strip_grad = Some(ui.painter().add(egui::Shape::Noop));
             ui.set_min_width(ui.available_width());
             ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 12.0;
-                let swatch_col = egui::Color32::from_rgb(
-                    (eval.albedo[0].clamp(0.0, 1.0) * 255.0) as u8,
-                    (eval.albedo[1].clamp(0.0, 1.0) * 255.0) as u8,
-                    (eval.albedo[2].clamp(0.0, 1.0) * 255.0) as u8,
+                ui.spacing_mut().item_spacing.x = 16.0;
+                let (stage_rect, _) =
+                    ui.allocate_exact_size(egui::Vec2::new(86.0, 68.0), egui::Sense::hover());
+                ui.painter()
+                    .rect_filled(stage_rect, crate::theme::radius::SM, pal.input_bg);
+                let floor_y = stage_rect.top() + stage_rect.height() * 0.66;
+                crate::ui_kit::paint_vertical_gradient(
+                    ui.painter(),
+                    egui::Rect::from_min_max(
+                        stage_rect.min + egui::Vec2::splat(1.0),
+                        egui::Pos2::new(stage_rect.right() - 1.0, floor_y),
+                    ),
+                    egui::Color32::from_rgb(20, 26, 40),
+                    egui::Color32::from_rgb(44, 56, 82),
                 );
-                let (sw_rect, _) =
-                    ui.allocate_exact_size(egui::Vec2::splat(20.0), egui::Sense::hover());
-                ui.painter().circle_filled(sw_rect.center(), 9.0, swatch_col);
-                ui.painter().circle_stroke(
-                    sw_rect.center(),
-                    9.0,
+                crate::ui_kit::paint_vertical_gradient(
+                    ui.painter(),
+                    egui::Rect::from_min_max(
+                        egui::Pos2::new(stage_rect.left() + 1.0, floor_y),
+                        stage_rect.max - egui::Vec2::splat(1.0),
+                    ),
+                    egui::Color32::from_rgb(22, 27, 38),
+                    egui::Color32::from_rgb(10, 12, 18),
+                );
+                for gx in [-2_i32, -1, 0, 1, 2] {
+                    let top_x = stage_rect.center().x + (gx as f32) * 8.0;
+                    let bot_x = stage_rect.center().x + (gx as f32) * 18.0;
+                    ui.painter().line_segment(
+                        [
+                            egui::Pos2::new(top_x, floor_y),
+                            egui::Pos2::new(
+                                bot_x.clamp(stage_rect.left() + 2.0, stage_rect.right() - 2.0),
+                                stage_rect.bottom() - 1.0,
+                            ),
+                        ],
+                        egui::Stroke::new(
+                            1.0,
+                            egui::Color32::from_rgba_unmultiplied(128, 156, 224, 30),
+                        ),
+                    );
+                }
+                ui.painter().line_segment(
+                    [
+                        egui::Pos2::new(stage_rect.left() + 2.0, floor_y),
+                        egui::Pos2::new(stage_rect.right() - 2.0, floor_y),
+                    ],
+                    egui::Stroke::new(
+                        1.0,
+                        egui::Color32::from_rgba_unmultiplied(140, 168, 232, 52),
+                    ),
+                );
+                crate::ui_kit::paint_recessed_well_overlay(ui.painter(), stage_rect);
+                ui.painter().rect_stroke(
+                    stage_rect,
+                    crate::theme::radius::SM,
                     egui::Stroke::new(1.0, pal.border),
+                    egui::StrokeKind::Inside,
                 );
-                ui.label(
-                    RichText::new("Evaluated PBR Surface")
-                        .font(type_scale::body_medium())
-                        .color(pal.text_primary),
+                crate::ui_kit::paint_pbr_sphere_preview(
+                    ui.painter(),
+                    stage_rect.center() - egui::Vec2::new(0.0, 3.0),
+                    23.5,
+                    eval.albedo,
+                    eval.metallic,
+                    eval.roughness,
+                    eval.emissive,
                 );
-                ui.label(
-                    RichText::new(format!(
-                        "Base #{:02X}{:02X}{:02X}   Metallic {:.2}   Roughness {:.2}   Emissive {:.2}",
-                        swatch_col.r(),
-                        swatch_col.g(),
-                        swatch_col.b(),
-                        eval.metallic,
-                        eval.roughness,
-                        eval.emissive
-                    ))
-                    .font(type_scale::technical())
-                    .color(pal.text_secondary),
-                );
+                let r8 = (eval.albedo[0].clamp(0.0, 1.0) * 255.0) as u8;
+                let g8 = (eval.albedo[1].clamp(0.0, 1.0) * 255.0) as u8;
+                let b8 = (eval.albedo[2].clamp(0.0, 1.0) * 255.0) as u8;
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 5.0;
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("Evaluated PBR Surface")
+                                .font(type_scale::panel_title())
+                                .color(pal.text_primary),
+                        );
+                        semantic_badge(ui, &pal, "Live Shader Preview", SemanticTone::Accent);
+                    });
+                    ui.label(
+                        RichText::new("GGX studio material preview driven directly by the active node graph below.")
+                            .font(type_scale::secondary())
+                            .color(pal.text_muted),
+                    );
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        semantic_badge(
+                            ui,
+                            &pal,
+                            &format!("Base #{r8:02X}{g8:02X}{b8:02X}"),
+                            SemanticTone::Neutral,
+                        );
+                        semantic_badge(
+                            ui,
+                            &pal,
+                            &format!("Metallic {:.2}", eval.metallic),
+                            SemanticTone::Neutral,
+                        );
+                        semantic_badge(
+                            ui,
+                            &pal,
+                            &format!("Roughness {:.2}", eval.roughness),
+                            SemanticTone::Neutral,
+                        );
+                        semantic_badge(
+                            ui,
+                            &pal,
+                            &format!("Emissive {:.2}", eval.emissive),
+                            SemanticTone::Neutral,
+                        );
+                    });
+                });
             });
         });
+    if let Some(slot) = strip_grad {
+        crate::ui_kit::paint_frame_gradient(
+            ui.painter(),
+            slot,
+            strip_resp.response.rect.shrink(1.0),
+            5.0,
+            crate::ui_kit::lerp_color(pal.surface_elevated, pal.panel, 0.48),
+            crate::ui_kit::lerp_color(pal.panel, egui::Color32::BLACK, 0.16),
+        );
+    }
+    crate::ui_kit::paint_top_bevel(ui.painter(), strip_resp.response.rect, 5.0, 26);
     ui.add_space(space::SM);
 
     let mut input_row = 0usize;

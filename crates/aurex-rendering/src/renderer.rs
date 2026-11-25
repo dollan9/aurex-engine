@@ -23,6 +23,7 @@ const DEFAULT_FRAME_UPLOAD_BUDGET: usize = 64 * 1024 * 1024;
 #[derive(Debug, Copy, Clone, Pod, Zeroable)]
 struct CameraUniform {
     view_proj: [[f32; 4]; 4],
+    light_view_proj: [[f32; 4]; 4],
     camera_pos: [f32; 4],
     sun_dir: [f32; 4],
     sun_color: [f32; 4],
@@ -148,11 +149,14 @@ pub struct AurexGpuRenderer {
     pub rendering_profile: RenderingProfile,
 
     pbr_pipeline: wgpu::RenderPipeline,
+    shadow_pipeline: wgpu::RenderPipeline,
     sky_pipeline: wgpu::RenderPipeline,
     lines_pipeline: wgpu::RenderPipeline,
 
     camera_uniform_buffer: wgpu::Buffer,
     camera_bind_group: wgpu::BindGroup,
+    shadow_bind_group: wgpu::BindGroup,
+    shadow_view: wgpu::TextureView,
 
     instance_buffer: wgpu::Buffer,
     instance_capacity: usize,
@@ -231,9 +235,43 @@ impl AurexGpuRenderer {
 
         let camera_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("aurex_camera_bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: NonZeroU64::new(
+                            std::mem::size_of::<CameraUniform>() as u64
+                        ),
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
+                    count: None,
+                },
+            ],
+        });
+
+        let shadow_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("aurex_shadow_bgl"),
             entries: &[wgpu::BindGroupLayoutEntry {
                 binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
+                visibility: wgpu::ShaderStages::VERTEX,
                 ty: wgpu::BindingType::Buffer {
                     ty: wgpu::BufferBindingType::Uniform,
                     has_dynamic_offset: false,
@@ -276,6 +314,12 @@ impl AurexGpuRenderer {
         let pbr_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("aurex_pbr_pipeline_layout"),
             bind_group_layouts: &[Some(&camera_bgl)],
+            immediate_size: 0,
+        });
+
+        let shadow_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("aurex_shadow_pipeline_layout"),
+            bind_group_layouts: &[Some(&shadow_bgl)],
             immediate_size: 0,
         });
 
@@ -329,6 +373,41 @@ impl AurexGpuRenderer {
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
                 targets: &color_target,
             }),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let shadow_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("aurex_shadow_pipeline"),
+            layout: Some(&shadow_layout),
+            vertex: wgpu::VertexState {
+                module: &pbr_shader,
+                entry_point: Some("vs_shadow"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[Some(GpuVertex::layout()), Some(ObjectInstance::layout())],
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                strip_index_format: None,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: Some(wgpu::Face::Back),
+                unclipped_depth: false,
+                polygon_mode: wgpu::PolygonMode::Fill,
+                conservative: false,
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState {
+                    constant: 2,
+                    slope_scale: 2.2,
+                    clamp: 0.0,
+                },
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            fragment: None,
             multiview_mask: None,
             cache: None,
         });
@@ -405,6 +484,32 @@ impl AurexGpuRenderer {
             cache: None,
         });
 
+        let shadow_texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("aurex_shadow_map"),
+            size: wgpu::Extent3d {
+                width: 2048,
+                height: 2048,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Depth32Float,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let shadow_view = shadow_texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let shadow_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("aurex_shadow_sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            compare: Some(wgpu::CompareFunction::LessEqual),
+            ..Default::default()
+        });
+
         let camera_uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("aurex_camera_uniform"),
             size: std::mem::size_of::<CameraUniform>() as u64,
@@ -414,6 +519,24 @@ impl AurexGpuRenderer {
         let camera_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("aurex_camera_bg"),
             layout: &camera_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: camera_uniform_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&shadow_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(&shadow_sampler),
+                },
+            ],
+        });
+        let shadow_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("aurex_shadow_bg"),
+            layout: &shadow_bgl,
             entries: &[wgpu::BindGroupEntry {
                 binding: 0,
                 resource: camera_uniform_buffer.as_entire_binding(),
@@ -464,10 +587,13 @@ impl AurexGpuRenderer {
             target_format,
             rendering_profile: RenderingProfile::Balanced,
             pbr_pipeline,
+            shadow_pipeline,
             sky_pipeline,
             lines_pipeline,
             camera_uniform_buffer,
             camera_bind_group,
+            shadow_bind_group,
+            shadow_view,
             instance_buffer,
             instance_capacity,
             instance_staging: Vec::with_capacity(instance_capacity),
@@ -603,15 +729,29 @@ impl AurexGpuRenderer {
         };
 
         let cam_pos = camera.effective_position();
+        let light_dir = sun_dir.normalize_or_zero();
+        let focus = Vec3::new(cam_pos.x * 0.20, 0.0, cam_pos.z * 0.20);
+        let light_up = if light_dir.y.abs() > 0.98 {
+            Vec3::Z
+        } else {
+            Vec3::Y
+        };
+        let light_view =
+            glam::camera::rh::view::look_at_mat4(focus - light_dir * 26.0, focus, light_up);
+        let light_proj =
+            glam::camera::rh::proj::directx::orthographic(-14.0, 14.0, -14.0, 14.0, 0.5, 64.0);
+        let light_view_proj = light_proj * light_view;
+
         let cam_uniform = CameraUniform {
             view_proj: view_proj.to_cols_array_2d(),
+            light_view_proj: light_view_proj.to_cols_array_2d(),
             camera_pos: [cam_pos.x, cam_pos.y, cam_pos.z, 1.0],
             sun_dir: [sun_dir.x, sun_dir.y, sun_dir.z, 0.0],
             sun_color,
-            ambient_sky: [0.36, 0.44, 0.62, 1.0],
-            ambient_ground: [0.14, 0.15, 0.18, 1.0],
-            fog_color: [0.10, 0.125, 0.175, 1.0],
-            fog_params: [0.032, 12.0, unlit_flag, wireframe_flag],
+            ambient_sky: [0.42, 0.52, 0.74, 1.0],
+            ambient_ground: [0.15, 0.16, 0.20, 1.0],
+            fog_color: [0.105, 0.132, 0.185, 1.0],
+            fog_params: [0.030, 13.0, unlit_flag, wireframe_flag],
         };
         self.queue.write_buffer(
             &self.camera_uniform_buffer,
@@ -860,6 +1000,36 @@ impl AurexGpuRenderer {
             instanced_batches: 0,
             instances_drawn: 0,
         };
+
+        // 0. Hardware 2048x2048 Directional Shadow Map Pass
+        if !self.draw_batches.is_empty() && render_mode == RenderMode::Lit {
+            let mut spass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("aurex_shadow_pass"),
+                color_attachments: &[],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &self.shadow_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            spass.set_pipeline(&self.shadow_pipeline);
+            spass.set_bind_group(0, &self.shadow_bind_group, &[]);
+            spass.set_vertex_buffer(1, self.instance_buffer.slice(..));
+            for (mesh_key, start, end) in &self.draw_batches {
+                let Some(entry) = self.mesh_cache.get(mesh_key) else {
+                    continue;
+                };
+                spass.set_vertex_buffer(0, entry.vertex_buffer.slice(..));
+                spass.set_index_buffer(entry.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+                spass.draw_indexed(0..entry.index_count, 0, *start..*end);
+            }
+        }
 
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -1330,7 +1500,7 @@ fn extract_directional_light(world: &AurexWorld) -> (Vec3, [f32; 4]) {
     }
 
     (
-        Vec3::new(-0.4, -0.8, -0.35).normalize(),
-        [1.0, 0.96, 0.88, 3.2],
+        Vec3::new(-0.58, -0.72, -0.38).normalize(),
+        [1.0, 0.96, 0.90, 3.6],
     )
 }

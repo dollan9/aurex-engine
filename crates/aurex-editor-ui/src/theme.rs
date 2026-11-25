@@ -161,33 +161,33 @@ impl AurexPalette {
     #[must_use]
     pub const fn industrial_dark() -> Self {
         Self {
-            bg: Color32::from_rgb(0x0E, 0x0F, 0x12),
-            sidebar: Color32::from_rgb(0x14, 0x15, 0x19),
-            panel: Color32::from_rgb(0x19, 0x1B, 0x20),
-            surface_elevated: Color32::from_rgb(0x21, 0x24, 0x2B),
-            input_bg: Color32::from_rgb(0x0C, 0x0D, 0x10),
-            hover_bg: Color32::from_rgb(0x28, 0x2C, 0x35),
-            selected_bg: Color32::from_rgb(0x24, 0x33, 0x4A),
-            border: Color32::from_rgb(0x28, 0x2C, 0x35),
-            border_subtle: Color32::from_rgb(0x1E, 0x20, 0x27),
+            bg: Color32::from_rgb(0x0B, 0x0D, 0x12),
+            sidebar: Color32::from_rgb(0x13, 0x16, 0x1D),
+            panel: Color32::from_rgb(0x19, 0x1C, 0x24),
+            surface_elevated: Color32::from_rgb(0x23, 0x28, 0x34),
+            input_bg: Color32::from_rgb(0x0F, 0x11, 0x17),
+            hover_bg: Color32::from_rgb(0x2C, 0x32, 0x41),
+            selected_bg: Color32::from_rgb(0x22, 0x35, 0x54),
+            border: Color32::from_rgb(0x31, 0x38, 0x47),
+            border_subtle: Color32::from_rgb(0x22, 0x27, 0x33),
 
-            text_primary: Color32::from_rgb(0xEC, 0xEE, 0xF2),
-            text_secondary: Color32::from_rgb(0x9E, 0xA4, 0xB0),
-            text_muted: Color32::from_rgb(0x6C, 0x72, 0x7E),
+            text_primary: Color32::from_rgb(0xEE, 0xF0, 0xF5),
+            text_secondary: Color32::from_rgb(0xA2, 0xA8, 0xB6),
+            text_muted: Color32::from_rgb(0x6E, 0x75, 0x84),
 
             accent: Color32::from_rgb(0x64, 0x8B, 0xF4),
             accent_hover: Color32::from_rgb(0x78, 0x9C, 0xF7),
             accent_pressed: Color32::from_rgb(0x4F, 0x76, 0xDF),
-            accent_muted: Color32::from_rgba_premultiplied(0x19, 0x22, 0x36, 0xFF),
+            accent_muted: Color32::from_rgba_premultiplied(0x19, 0x24, 0x3C, 0xFF),
             on_accent: Color32::from_rgb(0xFF, 0xFF, 0xFF),
 
             success: Color32::from_rgb(0x57, 0xB8, 0x94),
             warning: Color32::from_rgb(0xD3, 0xA6, 0x5A),
             error: Color32::from_rgb(0xD9, 0x6B, 0x73),
 
-            axis_x: Color32::from_rgb(0xD1, 0x56, 0x5E),
-            axis_y: Color32::from_rgb(0x56, 0xB0, 0x7A),
-            axis_z: Color32::from_rgb(0x58, 0x8B, 0xEC),
+            axis_x: Color32::from_rgb(0xD4, 0x53, 0x5C),
+            axis_y: Color32::from_rgb(0x4F, 0xB2, 0x76),
+            axis_z: Color32::from_rgb(0x53, 0x88, 0xEC),
         }
     }
 
@@ -326,6 +326,7 @@ impl AurexPalette {
         visuals.panel_fill = self.panel;
         visuals.window_fill = self.surface_elevated;
         visuals.extreme_bg_color = self.input_bg;
+        visuals.text_edit_bg_color = Some(self.input_bg);
         visuals.faint_bg_color = self.sidebar;
         visuals.code_bg_color = self.input_bg;
 
@@ -346,7 +347,7 @@ impl AurexPalette {
 
         visuals.widgets.inactive.bg_fill = self.surface_elevated;
         visuals.widgets.inactive.weak_bg_fill = self.surface_elevated;
-        visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, self.border_subtle);
+        visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, self.border);
         visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, self.text_primary);
         visuals.widgets.inactive.corner_radius = cr;
 
@@ -407,12 +408,12 @@ impl AurexPalette {
     #[must_use]
     pub fn dock_style(&self, base: &egui::Style) -> egui_dock::Style {
         let mut dock = egui_dock::Style::from_egui(base);
-        dock.dock_area_padding = Some(Margin::same(4));
+        dock.dock_area_padding = Some(Margin::same(5));
         dock.main_surface_border_stroke = Stroke::NONE;
         dock.main_surface_border_rounding = radius::MD;
 
         // Deep obsidian recessed gutters between docked panels (UE5 Slate feel).
-        dock.separator.width = 5.0;
+        dock.separator.width = 6.0;
         dock.separator.color_idle = self.bg;
         dock.separator.color_hovered = self.accent;
         dock.separator.color_dragged = self.accent;
@@ -432,32 +433,32 @@ impl AurexPalette {
             top: 3,
             bottom: 0,
         };
-        dock.tab_bar.hline_color = self.border_subtle;
+        dock.tab_bar.hline_color = self.border;
         dock.tab_bar.corner_radius = CornerRadius::ZERO;
 
         dock.tab.tab_body.bg_fill = self.panel;
-        dock.tab.tab_body.stroke = Stroke::new(1.0, self.border_subtle);
+        dock.tab.tab_body.stroke = Stroke::new(1.0, self.border);
         dock.tab.tab_body.inner_margin = Margin::same(8);
         dock.tab.tab_body.corner_radius = CornerRadius {
             nw: 0,
-            ne: 4,
-            sw: 4,
-            se: 4,
+            ne: 5,
+            sw: 5,
+            se: 5,
         };
 
         dock.tab.active.bg_fill = self.panel;
         dock.tab.active.text_color = self.text_primary;
-        dock.tab.active.outline_color = self.border_subtle;
+        dock.tab.active.outline_color = self.border;
         dock.tab.active.corner_radius = tab_cr;
 
-        dock.tab.focused.bg_fill = self.panel;
+        dock.tab.focused.bg_fill = self.surface_elevated;
         dock.tab.focused.text_color = self.text_primary;
-        dock.tab.focused.outline_color = self.border;
+        dock.tab.focused.outline_color = self.accent;
         dock.tab.focused.corner_radius = tab_cr;
 
-        dock.tab.inactive.bg_fill = Color32::TRANSPARENT;
+        dock.tab.inactive.bg_fill = self.sidebar;
         dock.tab.inactive.text_color = self.text_muted;
-        dock.tab.inactive.outline_color = Color32::TRANSPARENT;
+        dock.tab.inactive.outline_color = self.border_subtle;
         dock.tab.inactive.corner_radius = tab_cr;
 
         dock.tab.hovered.bg_fill = self.sidebar;

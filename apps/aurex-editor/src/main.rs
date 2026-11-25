@@ -114,9 +114,28 @@ fn render_headless_editor_screenshot(args: &EditorArgs, out_path: &Path) -> Engi
         app.focus_workspace(ws);
     }
 
-    // Create offscreen 3D viewport texture and render the 3D scene into it.
-    let vp_w = 640u32;
-    let vp_h = 360u32;
+    let egui_ctx = egui::Context::default();
+    let screen_rect =
+        egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width as f32, height as f32));
+    // Warm-up layout pass so dock pane sizes, fonts, and viewport_size_px settle accurately.
+    let warmup_out = egui_ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(screen_rect),
+            ..Default::default()
+        },
+        |ui| {
+            app.render_ui(ui);
+        },
+    );
+    for (id, deltas) in &warmup_out.textures_delta.set {
+        for delta in deltas {
+            egui_renderer.update_texture(&device, &queue, *id, delta);
+        }
+    }
+
+    // Create 2x supersampled offscreen 3D viewport texture matching the exact dock viewport aspect.
+    let vp_w = (app.viewport_size_px[0].max(480) * 2).min(2560);
+    let vp_h = (app.viewport_size_px[1].max(270) * 2).min(1440);
     let vp_tex = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("aurex_headless_vp"),
         size: wgpu::Extent3d {
@@ -146,12 +165,8 @@ fn render_headless_editor_screenshot(args: &EditorArgs, out_path: &Path) -> Engi
     let vp_id = egui_renderer.register_native_texture(&device, &vp_view, wgpu::FilterMode::Linear);
     app.viewport_texture = Some(vp_id);
 
-    let egui_ctx = egui::Context::default();
     let mut raw_input = egui::RawInput {
-        screen_rect: Some(egui::Rect::from_min_size(
-            egui::Pos2::ZERO,
-            egui::vec2(width as f32, height as f32),
-        )),
+        screen_rect: Some(screen_rect),
         ..Default::default()
     };
     let mut full_output = egui_ctx.run_ui(raw_input.take(), |ui| {

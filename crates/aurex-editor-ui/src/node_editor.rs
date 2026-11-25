@@ -10,8 +10,9 @@ use crate::icons::Icon;
 use crate::state::NodeCanvasState;
 use crate::theme::{AurexPalette, radius, space, type_scale};
 use crate::ui_kit::{
-    SemanticTone, icon_button, lerp_color, paint_bezier_wire, search_field, secondary_button,
-    semantic_badge, toolbar_divider,
+    SemanticTone, icon_button, lerp_color, paint_bezier_wire, paint_drop_shadow,
+    paint_frame_gradient, paint_recessed_well_overlay, paint_top_bevel, paint_vertical_gradient,
+    search_field, secondary_button, semantic_badge, toolbar_divider,
 };
 use egui::{
     Align2, Color32, CornerRadius, Frame, Margin, Pos2, Rect, RichText, ScrollArea, Sense, Stroke,
@@ -100,12 +101,14 @@ pub fn render_node_editor(
     let mut action = NodeEditorAction::default();
 
     // Compact Graph Toolbar
-    Frame::new()
-        .fill(pal.sidebar)
+    let mut gbar_grad = None;
+    let gbar = Frame::new()
+        .fill(pal.surface_elevated)
         .corner_radius(radius::MD)
         .stroke(Stroke::new(1.0, pal.border))
         .inner_margin(Margin::symmetric(8, 4))
         .show(ui, |ui| {
+            gbar_grad = Some(ui.painter().add(egui::Shape::Noop));
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
                 if icon_button(
@@ -175,6 +178,17 @@ pub fn render_node_editor(
                 });
             });
         });
+    if let Some(slot) = gbar_grad {
+        paint_frame_gradient(
+            ui.painter(),
+            slot,
+            gbar.response.rect.shrink(1.0),
+            5.0,
+            lerp_color(pal.surface_elevated, Color32::WHITE, 0.05),
+            lerp_color(pal.sidebar, Color32::BLACK, 0.12),
+        );
+    }
+    paint_top_bevel(ui.painter(), gbar.response.rect, 4.0, 24);
 
     ui.add_space(space::SM);
 
@@ -197,12 +211,14 @@ pub fn render_node_editor(
 
         // 1. Searchable Node Library Sidebar
         if lib_w > 0.0 {
-            Frame::new()
-                .fill(pal.sidebar)
+            let mut lib_grad = None;
+            let lib_frame = Frame::new()
+                .fill(pal.panel)
                 .corner_radius(radius::MD)
                 .stroke(Stroke::new(1.0, pal.border))
                 .inner_margin(Margin::same(8))
                 .show(ui, |ui| {
+                    lib_grad = Some(ui.painter().add(egui::Shape::Noop));
                     ui.set_width(lib_w - 18.0);
                     ui.set_min_height(canvas_h - 18.0);
                     ui.vertical(|ui| {
@@ -263,6 +279,17 @@ pub fn render_node_editor(
                             });
                     });
                 });
+            if let Some(slot) = lib_grad {
+                paint_frame_gradient(
+                    ui.painter(),
+                    slot,
+                    lib_frame.response.rect.shrink(1.0),
+                    5.0,
+                    lerp_color(pal.surface_elevated, pal.panel, 0.55),
+                    lerp_color(pal.sidebar, Color32::BLACK, 0.14),
+                );
+            }
+            paint_top_bevel(ui.painter(), lib_frame.response.rect, 4.0, 22);
         }
 
         // 2. Main Interactive Node Graph Canvas
@@ -285,6 +312,13 @@ pub fn render_node_editor(
 
         let painter = ui.painter_at(canvas_rect);
         painter.rect_filled(canvas_rect, radius::MD, pal.bg);
+        paint_vertical_gradient(
+            &painter,
+            Rect::from_min_size(canvas_rect.min, Vec2::new(canvas_rect.width(), 44.0)),
+            Color32::from_rgba_unmultiplied(0, 0, 0, 110),
+            Color32::TRANSPARENT,
+        );
+        paint_recessed_well_overlay(&painter, canvas_rect);
         painter.rect_stroke(
             canvas_rect,
             radius::MD,
@@ -398,7 +432,10 @@ pub fn render_node_editor(
         let mut node_rects: Vec<(&GraphNodeView, Rect)> = Vec::with_capacity(nodes.len());
         for node in nodes {
             let pin_rows = node.inputs.len().max(node.outputs.len()).max(1) as f32;
-            let node_h = header_h + (pin_rows * 20.0 + 12.0) * zoom;
+            let has_inline_preview = node.inputs.is_empty()
+                && (node.subtitle.starts_with("RGB (") || node.subtitle.starts_with("Scalar = "));
+            let extra_h = if has_inline_preview { 18.0 } else { 0.0 };
+            let node_h = header_h + (pin_rows * 20.0 + 12.0 + extra_h) * zoom;
             let rect = Rect::from_min_size(
                 to_screen(node.position[0], node.position[1]),
                 Vec2::new(node_w, node_h),
@@ -453,19 +490,21 @@ pub fn render_node_editor(
                 ));
             }
 
-            // Layered drop shadow
-            painter.rect_filled(
-                rect.translate(Vec2::new(0.0, 4.0)),
-                radius::MD,
-                Color32::from_rgba_unmultiplied(0, 0, 0, 95),
+            // Layered 2-stage drop shadow
+            paint_drop_shadow(&painter, *rect, radius::MD, 3.2);
+
+            // Body with subtle machined vertical shading
+            painter.rect_filled(*rect, radius::MD, pal.panel);
+            paint_vertical_gradient(
+                &painter,
+                rect.shrink(1.0),
+                lerp_color(pal.panel, Color32::WHITE, 0.04),
+                lerp_color(pal.panel, Color32::BLACK, 0.16),
             );
 
-            // Body
-            painter.rect_filled(*rect, radius::MD, pal.panel);
-
-            // UE5-style subtly tinted glossy-matte node header
+            // UE5-style glossy-matte tinted node header with specular top edge
             let strip_col = node.category.strip_color(pal);
-            let hdr_fill = lerp_color(pal.surface_elevated, strip_col, 0.16);
+            let hdr_fill = lerp_color(pal.surface_elevated, strip_col, 0.22);
             let hdr_rect = Rect::from_min_size(rect.min, Vec2::new(rect.width(), header_h));
             painter.rect_filled(
                 hdr_rect,
@@ -477,13 +516,20 @@ pub fn render_node_editor(
                 },
                 hdr_fill,
             );
+            paint_vertical_gradient(
+                &painter,
+                hdr_rect.shrink(1.0),
+                lerp_color(hdr_fill, Color32::WHITE, 0.10),
+                lerp_color(hdr_fill, Color32::BLACK, 0.16),
+            );
 
-            // Crisp 2.5px category indicator strip at top of node
+            // Crisp 2.5px category indicator strip + specular catch-light at top of node
             let strip = Rect::from_min_size(
                 Pos2::new(rect.left() + 1.0, rect.top() + 1.0),
                 Vec2::new(rect.width() - 2.0, 2.5),
             );
             painter.rect_filled(strip, CornerRadius::same(1), strip_col);
+            paint_top_bevel(&painter, hdr_rect, 4.0, 44);
 
             // Header divider
             painter.line_segment(
@@ -588,6 +634,77 @@ pub fn render_node_editor(
                     pal.text_secondary,
                 );
             }
+
+            // Inline material swatch / scalar meter inside data parameter nodes
+            if node.inputs.is_empty() {
+                if let Some(rgb_str) = node
+                    .subtitle
+                    .strip_prefix("RGB (")
+                    .and_then(|s| s.strip_suffix(')'))
+                {
+                    let mut comps = rgb_str.split(',').filter_map(|p| p.trim().parse::<f32>().ok());
+                    if let (Some(r), Some(g), Some(b)) = (comps.next(), comps.next(), comps.next())
+                    {
+                        let sw_col = Color32::from_rgb(
+                            (r.clamp(0.0, 1.0) * 255.0) as u8,
+                            (g.clamp(0.0, 1.0) * 255.0) as u8,
+                            (b.clamp(0.0, 1.0) * 255.0) as u8,
+                        );
+                        let sw_rect = Rect::from_min_max(
+                            Pos2::new(rect.left() + 8.0 * zoom, rect.bottom() - 20.0 * zoom),
+                            Pos2::new(rect.right() - 8.0 * zoom, rect.bottom() - 6.0 * zoom),
+                        );
+                        painter.rect_filled(sw_rect, radius::SM, sw_col);
+                        paint_top_bevel(&painter, sw_rect, 2.0, 48);
+                        painter.rect_stroke(
+                            sw_rect,
+                            radius::SM,
+                            Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 42)),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
+                } else if let Some(val_str) = node.subtitle.strip_prefix("Scalar = ")
+                    && let Ok(val) = val_str.trim().parse::<f32>()
+                {
+                    let bar_rect = Rect::from_min_max(
+                        Pos2::new(rect.left() + 8.0 * zoom, rect.bottom() - 18.0 * zoom),
+                        Pos2::new(rect.right() - 8.0 * zoom, rect.bottom() - 6.0 * zoom),
+                    );
+                    painter.rect_filled(bar_rect, radius::SM, pal.input_bg);
+                    let fill_w = (bar_rect.width() - 2.0) * val.clamp(0.0, 1.0);
+                    if fill_w > 1.0 {
+                        painter.rect_filled(
+                            Rect::from_min_size(
+                                Pos2::new(bar_rect.left() + 1.0, bar_rect.top() + 1.0),
+                                Vec2::new(fill_w, (bar_rect.height() - 2.0).max(2.0)),
+                            ),
+                            CornerRadius::same(2),
+                            Color32::from_rgba_unmultiplied(
+                                pal.accent.r(),
+                                pal.accent.g(),
+                                pal.accent.b(),
+                                120,
+                            ),
+                        );
+                    }
+                    painter.rect_stroke(
+                        bar_rect,
+                        radius::SM,
+                        Stroke::new(1.0, pal.border_subtle),
+                        egui::StrokeKind::Inside,
+                    );
+                    painter.text(
+                        bar_rect.center(),
+                        Align2::CENTER_CENTER,
+                        format!("{val:.2}"),
+                        egui::FontId::new(
+                            (9.5 * zoom).clamp(8.0, 12.0),
+                            egui::FontFamily::Monospace,
+                        ),
+                        pal.text_primary,
+                    );
+                }
+            }
         }
 
         // Bottom-right Minimap overlay
@@ -600,7 +717,13 @@ pub fn render_node_editor(
                 ),
                 mm_size,
             );
-            painter.rect_filled(mm_rect, radius::SM, pal.sidebar);
+            paint_drop_shadow(&painter, mm_rect, radius::SM, 2.4);
+            painter.rect_filled(
+                mm_rect,
+                radius::SM,
+                Color32::from_rgba_unmultiplied(22, 26, 35, 232),
+            );
+            paint_top_bevel(&painter, mm_rect, 3.0, 26);
             painter.rect_stroke(
                 mm_rect,
                 radius::SM,
@@ -629,12 +752,14 @@ pub fn render_node_editor(
 
         // 3. Node Inspector Sidebar
         if insp_w > 0.0 {
-            Frame::new()
-                .fill(pal.sidebar)
+            let mut insp_grad = None;
+            let insp_frame = Frame::new()
+                .fill(pal.panel)
                 .corner_radius(radius::MD)
                 .stroke(Stroke::new(1.0, pal.border))
                 .inner_margin(Margin::same(10))
                 .show(ui, |ui| {
+                    insp_grad = Some(ui.painter().add(egui::Shape::Noop));
                     ui.set_width(insp_w - 22.0);
                     ui.set_min_height(canvas_h - 22.0);
                     ui.vertical(|ui| {
@@ -703,6 +828,17 @@ pub fn render_node_editor(
                         }
                     });
                 });
+            if let Some(slot) = insp_grad {
+                paint_frame_gradient(
+                    ui.painter(),
+                    slot,
+                    insp_frame.response.rect.shrink(1.0),
+                    5.0,
+                    lerp_color(pal.surface_elevated, pal.panel, 0.55),
+                    lerp_color(pal.sidebar, Color32::BLACK, 0.14),
+                );
+            }
+            paint_top_bevel(ui.painter(), insp_frame.response.rect, 4.0, 22);
         }
     });
 

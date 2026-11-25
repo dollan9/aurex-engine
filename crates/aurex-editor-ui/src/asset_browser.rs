@@ -9,8 +9,9 @@ use crate::icons::{Icon, paint_icon};
 use crate::state::{EditorUiState, ViewDisplayMode};
 use crate::theme::{radius, space, type_scale};
 use crate::ui_kit::{
-    SemanticTone, breadcrumb_bar, empty_state, icon_button, primary_button, search_field,
-    secondary_button, semantic_badge, sidebar_nav_item, toolbar_divider,
+    SemanticTone, breadcrumb_bar, empty_state, icon_button, lerp_color, paint_frame_gradient,
+    paint_recessed_well_overlay, paint_top_bevel, primary_button, search_field, secondary_button,
+    semantic_badge, sidebar_nav_item, toolbar_divider,
 };
 use aurex_assets::AssetKind;
 use aurex_commands::CommandRequest;
@@ -231,12 +232,14 @@ pub fn render_asset_browser(
 
         // 1. Left Folder Tree (explicit vertical layout inside horizontal_top)
         if tree_w > 0.0 {
-            Frame::new()
+            let mut tree_grad = None;
+            let tree_resp = Frame::new()
                 .fill(pal.sidebar)
                 .corner_radius(radius::MD)
                 .stroke(Stroke::new(1.0, pal.border))
                 .inner_margin(Margin::same(6))
                 .show(ui, |ui| {
+                    tree_grad = Some(ui.painter().add(egui::Shape::Noop));
                     ui.vertical(|ui| {
                         ui.set_width(tree_w - 14.0);
                         ui.set_min_height(pane_h - 14.0);
@@ -260,11 +263,22 @@ pub fn render_asset_browser(
                             });
                     });
                 });
+            if let Some(slot) = tree_grad {
+                paint_frame_gradient(
+                    ui.painter(),
+                    slot,
+                    tree_resp.response.rect.shrink(1.0),
+                    5.0,
+                    lerp_color(pal.surface_elevated, pal.sidebar, 0.65),
+                    lerp_color(pal.sidebar, Color32::BLACK, 0.16),
+                );
+            }
+            paint_top_bevel(ui.painter(), tree_resp.response.rect, 4.0, 20);
         }
 
         // 2. Center Asset Grid / List (explicit vertical layout inside horizontal_top)
-        Frame::new()
-            .fill(pal.bg)
+        let grid_resp = Frame::new()
+            .fill(pal.input_bg)
             .corner_radius(radius::MD)
             .stroke(Stroke::new(1.0, pal.border))
             .inner_margin(Margin::same(8))
@@ -437,6 +451,7 @@ pub fn render_asset_browser(
                         });
                 });
             });
+        paint_recessed_well_overlay(ui.painter(), grid_resp.response.rect);
 
         // 3. Right Asset Details Panel
         if detail_w > 0.0 {
