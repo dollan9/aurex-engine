@@ -1,15 +1,24 @@
 #![forbid(unsafe_code)]
 
-//! Native Desktop UI for Aurex Engine: Project Manager, Dockable Main Editor,
-//! 3D PBR Viewport host, 26 Workspaces, Node Graphs, Script Editor, and World Observer.
+//! Native Dorex Engine Editor UI built on `egui` + `egui_dock` + real `wgpu` 3D viewport rendering.
 
+pub mod asset_browser;
+pub mod icons;
+pub mod node_editor;
 pub mod panels;
 pub mod project_manager;
 pub mod state;
 pub mod theme;
 pub mod ui_kit;
 pub mod workspaces;
+pub mod workspaces_living;
 pub mod workspaces_media;
+
+pub use state::{
+    BottomTabKind, DockTab, EditorUiState, NewGameStep, ProjectManagerSection,
+    SpecializedEditorKind, WorkspaceKind, default_dock_state,
+};
+pub use theme::{AurexPalette, EditorThemeMode};
 
 use aurex_commands::IpcServer;
 use aurex_core::{EntityUuid, FactionId, SpeciesId};
@@ -20,16 +29,16 @@ use aurex_scripting::{
     BlueprintGraph, BlueprintNode, BlueprintNodeKind, BlueprintPin, PinDirection, PinType,
 };
 use aurex_session::EngineSession;
-use egui::{TextureId, Ui};
+use egui::{Align2, Color32, Frame, Margin, Pos2, Rect, Sense, Stroke, TextureId, Ui, Vec2};
 use egui_dock::{DockArea, DockState, TabViewer};
-use state::{DockTab, EditorUiState, default_dock_state};
 use syntect::highlighting::ThemeSet;
 use syntect::parsing::SyntaxSet;
 
-pub use state::{BottomTabKind, ProjectManagerSection, SpecializedEditorKind, WorkspaceKind};
-pub use theme::{AurexPalette, EditorThemeMode};
+use crate::theme::{radius, type_scale};
+use crate::ui_kit::paint_orientation_gizmo;
 
-/// Top-level native Editor Application state shared between live windowed execution and offscreen headless verification.
+/// Top-level native Editor Application state binding EngineSession, docking layout,
+/// IPC server (for live AI/MCP control), syntax highlighting, and the 3D viewport texture.
 pub struct AurexEditorApp {
     pub session: EngineSession,
     pub state: EditorUiState,
@@ -151,7 +160,7 @@ impl AurexEditorApp {
             .session
             .context
             .ecs_world
-            .spawn_named("OrbSphere", Transform3D::from_translation(2.2, 1.2, -1.0));
+            .spawn_named("OrbSphere", Transform3D::from_translation(2.6, 1.2, -1.2));
         let _ = self
             .session
             .context
@@ -166,17 +175,17 @@ impl AurexEditorApp {
                 variants: prim_variants,
             },
         );
-
         self.state.outliner_selected = Some(hero_id);
         self.session.context.selected_entities = vec![hero_id];
         self.session.context.sync_world_doc_from_ecs();
 
+        // Seed showcase Blueprint 2.0 graph
         let mut bp = BlueprintGraph::new("DemoFlow");
         bp.add_node(BlueprintNode {
             id: "begin_play".into(),
             title: "Event BeginPlay".into(),
             kind: BlueprintNodeKind::EventBeginPlay,
-            position: [80.0, 120.0],
+            position: [48.0, 96.0],
             pins: vec![BlueprintPin {
                 name: "exec_out".into(),
                 direction: PinDirection::Output,
@@ -186,10 +195,10 @@ impl AurexEditorApp {
             config: std::collections::BTreeMap::new(),
         });
         bp.add_node(BlueprintNode {
-            id: "set_tf".into(),
-            title: "Set Transform".into(),
-            kind: BlueprintNodeKind::SetTransform,
-            position: [340.0, 120.0],
+            id: "branch_check".into(),
+            title: "Branch (Is Active)".into(),
+            kind: BlueprintNodeKind::Branch,
+            position: [264.0, 96.0],
             pins: vec![
                 BlueprintPin {
                     name: "exec_in".into(),
@@ -206,14 +215,38 @@ impl AurexEditorApp {
             ],
             config: std::collections::BTreeMap::new(),
         });
-        let _ = bp.connect("begin_play", "exec_out", "set_tf", "exec_in");
+        bp.add_node(BlueprintNode {
+            id: "set_tf".into(),
+            title: "Set Transform".into(),
+            kind: BlueprintNodeKind::SetTransform,
+            position: [480.0, 96.0],
+            pins: vec![
+                BlueprintPin {
+                    name: "exec_in".into(),
+                    direction: PinDirection::Input,
+                    pin_type: PinType::Exec,
+                    default_value: None,
+                },
+                BlueprintPin {
+                    name: "exec_out".into(),
+                    direction: PinDirection::Output,
+                    pin_type: PinType::Exec,
+                    default_value: None,
+                },
+            ],
+            config: std::collections::BTreeMap::new(),
+        });
+        let _ = bp.connect("begin_play", "exec_out", "branch_check", "exec_in");
+        let _ = bp.connect("branch_check", "exec_out", "set_tf", "exec_in");
         let bp_key = "blueprints/demo_flow.aurex_bp.json".to_string();
         self.session
             .simulation
             .blueprints
             .insert(bp_key.clone(), bp);
         self.state.node_canvas.active_blueprint = bp_key;
+        self.state.node_canvas.selected_node_id = Some("branch_check".into());
 
+        // Seed showcase Living World Factions, Settlements & Autonomous NPCs
         let f1 = FactionId(EntityUuid::from_seed_and_index(42, 1).0);
         let mut faction = FactionRecord::new(f1, "Survey Guild", "Pragmatic");
         faction.territories.push(aurex_core::ChunkCoord::new(0, 0));
@@ -225,18 +258,41 @@ impl AurexEditorApp {
                 EntityUuid::from_seed_and_index(42, 2),
                 "Outpost Alpha",
                 Some(f1),
-                [24.0, 0.0, -18.0],
+                [18.0, 0.0, -14.0],
             ));
-        for i in 0..3u64 {
+        self.session
+            .simulation
+            .living_world
+            .add_settlement(SettlementRecord::new(
+                EntityUuid::from_seed_and_index(42, 3),
+                "Harbor Watch",
+                Some(f1),
+                [-26.0, 0.0, 16.0],
+            ));
+        for (i, (name, occ, pos)) in [
+            ("Elena Vance", "Scout", [14.0, 0.0, -10.0]),
+            ("Marcus Cole", "Guard", [22.0, 0.0, -18.0]),
+            ("Soren Lind", "Trader", [-20.0, 0.0, 12.0]),
+            ("Kira Novak", "Engineer", [-4.0, 0.0, 4.0]),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let id = EntityUuid::from_seed_and_index(42, 10 + i as u64);
             let mut npc = make_npc_from_entity(
-                EntityUuid::from_seed_and_index(42, 10 + i),
-                format!("Ranger_{i}"),
+                id,
+                name,
                 SpeciesId::new("human"),
-                [(i as f32) * 18.0 - 15.0, 0.0, (i as f32) * 12.0],
+                pos,
                 &NpcTemplate::default(),
             );
+            npc.occupation = occ.to_string();
             npc.faction = Some(f1);
             self.session.simulation.living_world.add_npc(npc);
+            if i == 0 {
+                self.state.selected_npc_inspect = Some(id);
+                self.state.observer.selected_npc = Some(id);
+            }
         }
         self.session.simulation.living_world.step(0.1);
     }
@@ -259,7 +315,7 @@ impl AurexEditorApp {
     pub fn render_ui(&mut self, ui: &mut egui::Ui) {
         self.poll_ipc();
         let pal = self.state.palette();
-        pal.apply_to_ctx(ui.ctx(), self.state.theme_mode);
+        pal.apply_to_ctx(ui.ctx(), self.state.theme_mode, self.state.ui_scale);
 
         if ui
             .ctx()
@@ -299,11 +355,7 @@ impl AurexEditorApp {
         let style_arc = ui.ctx().style_of(egui_theme);
 
         egui::CentralPanel::default()
-            .frame(
-                egui::Frame::new()
-                    .fill(pal.bg)
-                    .inner_margin(egui::Margin::same(2)),
-            )
+            .frame(Frame::new().fill(pal.bg).inner_margin(Margin::same(2)))
             .show(ui, |ui| {
                 if self.state.viewport_maximized {
                     render_viewport_panel(
@@ -360,7 +412,7 @@ impl TabViewer for AurexDockViewer<'_> {
                 self.viewport_size_px,
             ),
             DockTab::WorkspaceCanvas => {
-                workspaces::render_active_workspace(ui, self.session, self.state);
+                workspaces::render_active_workspace(ui, self.session, self.state)
             }
             DockTab::Inspector => panels::render_inspector(ui, self.session, self.state),
             DockTab::BottomDeck => panels::render_bottom_deck(ui, self.session, self.state),
@@ -377,98 +429,88 @@ fn render_viewport_panel(
 ) {
     let pal = state.palette();
     let avail = ui.available_size();
-    let w = (avail.x.max(128.0) as u32).clamp(128, 2560);
-    let h = (avail.y.max(96.0) as u32).clamp(96, 1440);
-    *viewport_size_px = [w, h];
+    let w = avail.x.max(200.0);
+    let h = avail.y.max(160.0);
+    *viewport_size_px = [w as u32, h as u32];
 
-    let resp = if let Some(tex_id) = viewport_texture {
-        let img = egui::Image::new(egui::load::SizedTexture::new(
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::click_and_drag());
+
+    // Draw GPU-rendered 3D scene edge-to-edge
+    if let Some(tex_id) = viewport_texture {
+        ui.painter().image(
             tex_id,
-            egui::vec2(avail.x.max(64.0), avail.y.max(64.0)),
-        ));
-        ui.add(img.sense(egui::Sense::click_and_drag()))
-    } else {
-        let (rect, resp) = ui.allocate_exact_size(
-            egui::vec2(avail.x.max(120.0), avail.y.max(120.0)),
-            egui::Sense::click_and_drag(),
+            rect,
+            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+            Color32::WHITE,
         );
-        ui.painter()
-            .rect_filled(rect, 6.0, egui::Color32::from_rgb(13, 17, 24));
+    } else {
+        ui.painter().rect_filled(rect, radius::SM, pal.bg);
         ui.painter().text(
             rect.center(),
-            egui::Align2::CENTER_CENTER,
-            "Dorex 3D PBR Viewport (Headless Preview)",
-            egui::FontId::proportional(14.0),
-            pal.text_secondary,
+            Align2::CENTER_CENTER,
+            "3D Viewport Ready",
+            type_scale::panel_title(),
+            pal.text_muted,
         );
-        resp
-    };
+    }
 
-    let vp_rect = resp.rect;
+    ui.painter().rect_stroke(
+        rect,
+        radius::SM,
+        Stroke::new(1.0, pal.border),
+        egui::StrokeKind::Inside,
+    );
 
-    // Floating translucent HUD overlays inside the 3D viewport (top-left controls, top-right telemetry, bottom hints + 3D compass)
-    if state.viewport_show_hud && vp_rect.width() > 260.0 && vp_rect.height() > 150.0 {
-        let top_left_rect = egui::Rect::from_min_size(
-            vp_rect.left_top() + egui::vec2(10.0, 10.0),
-            egui::vec2((vp_rect.width() - 220.0).max(200.0), 34.0),
+    // Discreet solid-dark Viewport Toolbar + Orientation Gizmo (no glassmorphism)
+    if state.viewport_show_hud && rect.width() > 240.0 && rect.height() > 140.0 {
+        let top_left = Rect::from_min_size(
+            Pos2::new(rect.left() + 8.0, rect.top() + 8.0),
+            Vec2::new((rect.width() - 160.0).max(200.0), 34.0),
         );
-        ui.scope_builder(egui::UiBuilder::new().max_rect(top_left_rect), |ui| {
-            ui_kit::viewport_hud_frame(&pal).show(ui, |ui| {
+        let mut child_tl = ui.new_child(egui::UiBuilder::new().max_rect(top_left));
+        Frame::new()
+            .fill(pal.sidebar)
+            .corner_radius(radius::MD)
+            .stroke(Stroke::new(1.0, pal.border))
+            .inner_margin(Margin::symmetric(6, 3))
+            .show(&mut child_tl, |ui| {
                 panels::render_viewport_header(ui, state);
             });
-        });
 
-        let top_right_w = 198.0_f32.min((vp_rect.width() * 0.4).max(120.0));
-        let top_right_rect = egui::Rect::from_min_size(
-            egui::pos2(vp_rect.right() - top_right_w - 10.0, vp_rect.top() + 10.0),
-            egui::vec2(top_right_w, 34.0),
+        let cam = state.viewport_camera.position;
+        let cam_txt = format!("{:.1}, {:.1}, {:.1}", cam[0], cam[1], cam[2]);
+        let badge_rect = Rect::from_min_size(
+            Pos2::new(rect.right() - 134.0, rect.top() + 10.0),
+            Vec2::new(124.0, 24.0),
         );
-        ui.scope_builder(egui::UiBuilder::new().max_rect(top_right_rect), |ui| {
-            ui_kit::viewport_hud_frame(&pal).show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    let cam = state.viewport_camera.position;
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "XYZ {:.1}, {:.1}, {:.1}",
-                            cam[0], cam[1], cam[2]
-                        ))
-                        .size(10.5)
-                        .monospace()
-                        .color(pal.text_secondary),
-                    );
-                });
-            });
-        });
-
-        // Bottom-left camera navigation hints pill
-        let hint_rect = egui::Rect::from_min_size(
-            egui::pos2(vp_rect.left() + 10.0, vp_rect.bottom() - 32.0),
-            egui::vec2((vp_rect.width() - 96.0).max(120.0), 24.0),
+        ui.painter()
+            .rect_filled(badge_rect, radius::SM, pal.sidebar);
+        ui.painter().rect_stroke(
+            badge_rect,
+            radius::SM,
+            Stroke::new(1.0, pal.border),
+            egui::StrokeKind::Inside,
         );
-        ui.scope_builder(egui::UiBuilder::new().max_rect(hint_rect), |ui| {
-            ui_kit::viewport_hud_frame(&pal).show(ui, |ui| {
-                ui.label(
-                    egui::RichText::new(
-                        "RMB Look  |  WASD Fly  |  MMB Pan  |  Scroll Zoom  |  LMB Pick",
-                    )
-                    .size(10.5)
-                    .color(pal.text_secondary),
-                );
-            });
-        });
+        ui.painter().text(
+            badge_rect.center(),
+            Align2::CENTER_CENTER,
+            cam_txt,
+            type_scale::technical(),
+            pal.text_secondary,
+        );
 
-        // Bottom-right live 3D orientation compass
-        let compass_center = egui::pos2(vp_rect.right() - 36.0, vp_rect.bottom() - 36.0);
-        ui_kit::paint_viewport_compass(
+        let compass_center = Pos2::new(rect.right() - 34.0, rect.bottom() - 34.0);
+        paint_orientation_gizmo(
             ui.painter(),
             compass_center,
-            26.0,
-            state.viewport_camera.yaw_deg,
-            state.viewport_camera.pitch_deg,
+            22.0,
+            state.viewport_camera.yaw_deg.to_radians(),
+            state.viewport_camera.pitch_deg.to_radians(),
             &pal,
         );
     }
 
+    // Real 3D camera navigation (scroll zoom, RMB look + WASD fly, MMB pan)
     if resp.hovered() {
         let scroll_y = ui.ctx().input(|i| i.smooth_scroll_delta.y);
         if scroll_y.abs() > 0.01 {
@@ -515,8 +557,7 @@ fn render_viewport_panel(
                 move_dir -= right;
             }
             if move_dir.length_squared() > 1e-5 {
-                let speed = 0.35;
-                let step = move_dir.normalize() * speed;
+                let step = move_dir.normalize() * 0.35;
                 state.viewport_camera.position[0] += step.x;
                 state.viewport_camera.position[1] += step.y;
                 state.viewport_camera.position[2] += step.z;
@@ -524,53 +565,53 @@ fn render_viewport_panel(
         });
     }
 
+    // LMB raycast entity picking
     if resp.clicked_by(egui::PointerButton::Primary)
         && let Some(pointer) = resp.interact_pointer_pos()
+        && rect.width() > 1.0
+        && rect.height() > 1.0
     {
-        let rect = resp.rect;
-        if rect.width() > 1.0 && rect.height() > 1.0 {
-            let nx = ((pointer.x - rect.left()) / rect.width()) * 2.0 - 1.0;
-            let ny = 1.0 - ((pointer.y - rect.top()) / rect.height()) * 2.0;
-            let aspect = rect.width() / rect.height();
-            let (ray_o, ray_d) = state.viewport_camera.screen_ray(nx, ny, aspect);
-            let entities: Vec<(EntityUuid, String, Transform3D)> = session
-                .context
-                .ecs_world
-                .world
-                .iter_entities()
-                .filter_map(|e| {
-                    let meta = e.get::<aurex_ecs::EntityMeta>()?;
-                    let tr = e.get::<Transform3D>()?;
-                    Some((meta.uuid, meta.name.clone(), *tr))
-                })
-                .collect();
-            let mut best: Option<(f32, EntityUuid)> = None;
-            for (uuid, _name, tr) in entities {
-                let half = [
-                    (tr.scale[0].abs() * 0.5).max(0.4),
-                    (tr.scale[1].abs() * 0.5).max(0.4),
-                    (tr.scale[2].abs() * 0.5).max(0.4),
-                ];
-                let min = [
-                    tr.position[0] - half[0],
-                    tr.position[1] - half[1],
-                    tr.position[2] - half[2],
-                ];
-                let max = [
-                    tr.position[0] + half[0],
-                    tr.position[1] + half[1],
-                    tr.position[2] + half[2],
-                ];
-                if let Some(t) = aurex_rendering::ray_aabb_intersect(ray_o, ray_d, min, max)
-                    && best.is_none_or(|(best_t, _)| t < best_t)
-                {
-                    best = Some((t, uuid));
-                }
+        let nx = ((pointer.x - rect.left()) / rect.width()) * 2.0 - 1.0;
+        let ny = 1.0 - ((pointer.y - rect.top()) / rect.height()) * 2.0;
+        let aspect = rect.width() / rect.height();
+        let (ray_o, ray_d) = state.viewport_camera.screen_ray(nx, ny, aspect);
+        let entities: Vec<(EntityUuid, Transform3D)> = session
+            .context
+            .ecs_world
+            .world
+            .iter_entities()
+            .filter_map(|e| {
+                let meta = e.get::<aurex_ecs::EntityMeta>()?;
+                let tr = e.get::<Transform3D>()?;
+                Some((meta.uuid, *tr))
+            })
+            .collect();
+        let mut best: Option<(f32, EntityUuid)> = None;
+        for (uuid, tr) in entities {
+            let half = [
+                (tr.scale[0].abs() * 0.5).max(0.4),
+                (tr.scale[1].abs() * 0.5).max(0.4),
+                (tr.scale[2].abs() * 0.5).max(0.4),
+            ];
+            let min = [
+                tr.position[0] - half[0],
+                tr.position[1] - half[1],
+                tr.position[2] - half[2],
+            ];
+            let max = [
+                tr.position[0] + half[0],
+                tr.position[1] + half[1],
+                tr.position[2] + half[2],
+            ];
+            if let Some(t) = aurex_rendering::ray_aabb_intersect(ray_o, ray_d, min, max)
+                && best.is_none_or(|(best_t, _)| t < best_t)
+            {
+                best = Some((t, uuid));
             }
-            if let Some((_, picked)) = best {
-                state.outliner_selected = Some(picked);
-                state.status_banner = format!("Picked entity {picked}");
-            }
+        }
+        if let Some((_, picked)) = best {
+            state.outliner_selected = Some(picked);
+            state.status_banner = format!("Selected {picked}");
         }
     }
 }

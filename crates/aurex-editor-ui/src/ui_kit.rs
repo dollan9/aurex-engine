@@ -1,346 +1,686 @@
 #![forbid(unsafe_code)]
 
-//! Custom tactile studio widgets, motion easing curves, vector emblems,
-//! floating HUD overlays, and structured cards for Dorex Engine.
+//! Reusable Dorex Engine professional UI component library.
+//! Built strictly on the neutral studio palette (`#101114`..`#202228`),
+//! ONE primary accent (`#648BF4`), Inter + JetBrains Mono typography,
+//! and cohesive 1.5px vector icons.
 
-use crate::theme::AurexPalette;
+use crate::icons::{Icon, paint_icon};
+use crate::theme::{AurexPalette, radius, space, type_scale};
 use egui::{
-    Align2, Color32, CornerRadius, FontId, Frame, Margin, Pos2, Rect, Response, RichText, Sense,
-    Shape, Stroke, Ui, Vec2,
+    Align, Align2, Color32, CornerRadius, Frame, Id, Layout, Margin, Pos2, Rect, Response,
+    RichText, Sense, Stroke, Ui, Vec2,
 };
 
-/// Smooth ease-out cubic curve (`1 - (1 - t)^3`) matching tactile desktop studio motion.
-#[must_use]
-pub fn ease_out_cubic(t: f32) -> f32 {
-    let clamped = t.clamp(0.0, 1.0);
-    let inv = 1.0 - clamped;
-    1.0 - inv * inv * inv
+/// Semantic tone for status indicators and subtle badges (never decorative).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SemanticTone {
+    Neutral,
+    Accent,
+    Success,
+    Warning,
+    Error,
 }
 
-/// Linearly interpolates two `Color32` colors in sRGB space.
+impl SemanticTone {
+    #[must_use]
+    pub fn fg(self, pal: &AurexPalette) -> Color32 {
+        match self {
+            Self::Neutral => pal.text_secondary,
+            Self::Accent => pal.accent,
+            Self::Success => pal.success,
+            Self::Warning => pal.warning,
+            Self::Error => pal.error,
+        }
+    }
+
+    #[must_use]
+    pub fn bg(self, pal: &AurexPalette) -> Color32 {
+        let c = self.fg(pal);
+        match self {
+            Self::Neutral => pal.surface_elevated,
+            _ => Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), 26),
+        }
+    }
+
+    #[must_use]
+    pub fn border(self, pal: &AurexPalette) -> Color32 {
+        let c = self.fg(pal);
+        match self {
+            Self::Neutral => pal.border,
+            _ => Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), 72),
+        }
+    }
+}
+
+/// Linear RGB interpolation between two colors.
 #[must_use]
 pub fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
-    let u = ease_out_cubic(t);
-    let blend = |x: u8, y: u8| -> u8 { (f32::from(x) + (f32::from(y) - f32::from(x)) * u) as u8 };
+    let t = t.clamp(0.0, 1.0);
+    let mix = |x: u8, y: u8| ((f32::from(x) + (f32::from(y) - f32::from(x)) * t).round()) as u8;
     Color32::from_rgba_unmultiplied(
-        blend(a.r(), b.r()),
-        blend(a.g(), b.g()),
-        blend(a.b(), b.b()),
-        blend(a.a(), b.a()),
+        mix(a.r(), b.r()),
+        mix(a.g(), b.g()),
+        mix(a.b(), b.b()),
+        mix(a.a(), b.a()),
     )
 }
 
-/// Animates a smooth 140ms hover/active transition value in `[0.0, 1.0]`.
-#[must_use]
-pub fn animate_hover(ui: &Ui, id: egui::Id, active: bool) -> f32 {
-    ui.ctx().animate_bool_with_time(id, active, 0.14)
-}
-
-/// Paints the custom geometric Dorex Engine isometric hexagon + `D` emblem cleanly via vector paths.
-pub fn paint_dorex_emblem(painter: &egui::Painter, center: Pos2, radius: f32, pal: &AurexPalette) {
-    let r = radius.max(8.0);
-    let hex_pts: Vec<Pos2> = (0..6)
-        .map(|i| {
-            let angle = (i as f32) * std::f32::consts::FRAC_PI_3 - std::f32::consts::FRAC_PI_2;
-            Pos2::new(center.x + r * angle.cos(), center.y + r * angle.sin())
-        })
-        .collect();
-
-    painter.add(Shape::convex_polygon(
-        hex_pts.clone(),
-        pal.surface_card,
-        Stroke::new((r * 0.11).max(1.5), pal.accent_primary),
-    ));
-
-    // Isometric inner depth ribs
-    let cyan_rib = Color32::from_rgba_unmultiplied(
-        pal.accent_selection.r(),
-        pal.accent_selection.g(),
-        pal.accent_selection.b(),
-        130,
-    );
-    painter.line_segment([hex_pts[5], center], Stroke::new(1.3, cyan_rib));
-    painter.line_segment([hex_pts[1], center], Stroke::new(1.3, cyan_rib));
-    painter.line_segment([center, hex_pts[3]], Stroke::new(1.3, cyan_rib));
-
-    // Bold geometric "D" glyph centered inside hexagon
-    painter.text(
-        Pos2::new(center.x + r * 0.03, center.y + r * 0.02),
-        Align2::CENTER_CENTER,
-        "D",
-        FontId::proportional(r * 1.15),
-        pal.accent_primary,
-    );
-}
-
-/// Structured elevated studio card with crisp border and top highlight hairline.
-pub fn section_card<R>(
+/// Primary action button (`#648BF4` accent fill, crisp white text). Use sparingly for the single primary CTA.
+pub fn primary_button(
     ui: &mut Ui,
     pal: &AurexPalette,
-    title: Option<&str>,
-    accent: Option<Color32>,
-    add_contents: impl FnOnce(&mut Ui) -> R,
-) -> R {
-    let inner = Frame::new()
-        .fill(pal.surface_card)
-        .corner_radius(CornerRadius::same(8))
-        .stroke(Stroke::new(1.0, pal.border_subtle))
-        .inner_margin(Margin::same(10))
-        .show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            if let Some(heading) = title {
-                ui.horizontal(|ui| {
-                    if let Some(col) = accent {
-                        let (dot_rect, _) =
-                            ui.allocate_exact_size(Vec2::new(3.0, 13.0), Sense::hover());
-                        ui.painter().rect_filled(dot_rect, 1.5, col);
-                    }
-                    ui.label(
-                        RichText::new(heading.to_uppercase())
-                            .size(10.5)
-                            .strong()
-                            .color(pal.text_secondary),
-                    );
-                });
-                ui.add_space(6.0);
-            }
-            add_contents(ui)
-        });
-
-    // Subtle 1px specular hairline along the top edge for crisp tactile elevation
-    let rect = inner.response.rect;
-    ui.painter().line_segment(
-        [
-            Pos2::new(rect.left() + 8.0, rect.top() + 0.5),
-            Pos2::new(rect.right() - 8.0, rect.top() + 0.5),
-        ],
-        Stroke::new(1.0, pal.highlight_hairline),
-    );
-    inner.inner
-}
-
-/// Compact rounded pill badge for statuses, counts, and categories.
-pub fn status_pill(ui: &mut Ui, text: &str, color: Color32, fill_alpha: u8) {
-    let fill = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), fill_alpha);
-    let stroke = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 110);
-    Frame::new()
-        .fill(fill)
-        .corner_radius(CornerRadius::same(99))
-        .stroke(Stroke::new(1.0, stroke))
-        .inner_margin(Margin::symmetric(8, 2))
-        .show(ui, |ui| {
-            ui.label(RichText::new(text).size(10.5).strong().color(color));
-        });
-}
-
-/// Animated navigation item with sliding left accent bar and smooth hover fill transition.
-pub fn nav_pill_button(
-    ui: &mut Ui,
-    pal: &AurexPalette,
-    id_salt: &str,
+    icon: Option<Icon>,
     label: &str,
-    badge: Option<&str>,
-    selected: bool,
 ) -> Response {
-    let desired = Vec2::new(ui.available_width().max(140.0), 30.0);
-    let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
-    let hover_t = animate_hover(
-        ui,
-        ui.make_persistent_id(id_salt).with("hover"),
-        resp.hovered() || selected,
-    );
-    let sel_t = animate_hover(ui, ui.make_persistent_id(id_salt).with("sel"), selected);
+    styled_action_button(ui, pal, icon, label, ButtonVariant::Primary)
+}
 
-    let bg = if selected {
-        lerp_color(pal.control_bg, pal.accent_primary_soft, 0.75)
+/// Secondary neutral button (`#202228` elevated fill, `#2B2E35` border).
+pub fn secondary_button(
+    ui: &mut Ui,
+    pal: &AurexPalette,
+    icon: Option<Icon>,
+    label: &str,
+) -> Response {
+    styled_action_button(ui, pal, icon, label, ButtonVariant::Secondary)
+}
+
+/// Low-emphasis ghost button (transparent idle, `#292C33` hover).
+pub fn ghost_button(ui: &mut Ui, pal: &AurexPalette, icon: Option<Icon>, label: &str) -> Response {
+    styled_action_button(ui, pal, icon, label, ButtonVariant::Ghost)
+}
+
+/// Destructive semantic button (only for Delete / Reset confirmation actions).
+pub fn danger_button(ui: &mut Ui, pal: &AurexPalette, icon: Option<Icon>, label: &str) -> Response {
+    styled_action_button(ui, pal, icon, label, ButtonVariant::Danger)
+}
+
+#[derive(Clone, Copy)]
+enum ButtonVariant {
+    Primary,
+    Secondary,
+    Ghost,
+    Danger,
+}
+
+fn styled_action_button(
+    ui: &mut Ui,
+    pal: &AurexPalette,
+    icon: Option<Icon>,
+    label: &str,
+    variant: ButtonVariant,
+) -> Response {
+    let font = type_scale::body_medium();
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font.clone(), pal.text_primary);
+    let icon_w = if icon.is_some() { 18.0 } else { 0.0 };
+    let pad_x = if label.len() <= 2 && icon.is_none() {
+        8.0
     } else {
-        lerp_color(Color32::TRANSPARENT, pal.surface_elevated, hover_t)
+        12.0
     };
-    let border = if selected {
-        Color32::from_rgba_unmultiplied(
-            pal.accent_primary.r(),
-            pal.accent_primary.g(),
-            pal.accent_primary.b(),
-            135,
-        )
-    } else if resp.hovered() {
-        pal.border_subtle
+    let min_w = if label.len() <= 2 && icon.is_none() {
+        28.0
     } else {
-        Color32::TRANSPARENT
+        56.0
+    };
+    let w = (galley.size().x + icon_w + pad_x * 2.0).max(min_w);
+    let h = 28.0;
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::click());
+
+    let (fill, border, fg) = match variant {
+        ButtonVariant::Primary => {
+            let bg = if resp.is_pointer_button_down_on() {
+                pal.accent_pressed
+            } else if resp.hovered() {
+                pal.accent_hover
+            } else {
+                pal.accent
+            };
+            (bg, bg, pal.on_accent)
+        }
+        ButtonVariant::Secondary => {
+            let bg = if resp.is_pointer_button_down_on() {
+                pal.selected_bg
+            } else if resp.hovered() {
+                pal.hover_bg
+            } else {
+                pal.surface_elevated
+            };
+            (bg, pal.border, pal.text_primary)
+        }
+        ButtonVariant::Ghost => {
+            let bg = if resp.is_pointer_button_down_on() {
+                pal.selected_bg
+            } else if resp.hovered() {
+                pal.hover_bg
+            } else {
+                Color32::TRANSPARENT
+            };
+            let fg = if resp.hovered() {
+                pal.text_primary
+            } else {
+                pal.text_secondary
+            };
+            (bg, Color32::TRANSPARENT, fg)
+        }
+        ButtonVariant::Danger => {
+            let bg = if resp.hovered() {
+                Color32::from_rgba_unmultiplied(pal.error.r(), pal.error.g(), pal.error.b(), 44)
+            } else {
+                Color32::from_rgba_unmultiplied(pal.error.r(), pal.error.g(), pal.error.b(), 24)
+            };
+            let stroke =
+                Color32::from_rgba_unmultiplied(pal.error.r(), pal.error.g(), pal.error.b(), 100);
+            (bg, stroke, pal.error)
+        }
     };
 
-    let painter = ui.painter();
-    painter.rect_filled(rect, CornerRadius::same(6), bg);
+    let p = ui.painter();
+    p.rect_filled(rect, radius::MD, fill);
     if border != Color32::TRANSPARENT {
-        painter.rect_stroke(
+        p.rect_stroke(
             rect,
-            CornerRadius::same(6),
+            radius::MD,
             Stroke::new(1.0, border),
             egui::StrokeKind::Inside,
         );
     }
 
-    // Animated vertical accent pill on the left edge
-    if sel_t > 0.02 {
-        let bar_h = 16.0 * ease_out_cubic(sel_t);
-        let bar_rect = Rect::from_center_size(
-            Pos2::new(rect.left() + 4.0, rect.center().y),
-            Vec2::new(3.0, bar_h),
-        );
-        painter.rect_filled(bar_rect, 1.5, pal.accent_primary);
+    let content_w = galley.size().x + icon_w;
+    let start_x = rect.center().x - content_w * 0.5;
+    if let Some(ic) = icon {
+        paint_icon(p, Pos2::new(start_x + 7.0, rect.center().y), 14.0, ic, fg);
     }
-
-    let text_col = if selected {
-        pal.text_primary
-    } else {
-        lerp_color(pal.text_secondary, pal.text_primary, hover_t)
-    };
-    let x_offset = 14.0 + 2.0 * ease_out_cubic(hover_t);
-    painter.text(
-        Pos2::new(rect.left() + x_offset, rect.center().y),
+    p.text(
+        Pos2::new(start_x + icon_w, rect.center().y),
         Align2::LEFT_CENTER,
         label,
-        FontId::proportional(12.5),
-        text_col,
+        font,
+        fg,
+    );
+    resp
+}
+
+/// Compact 28x28 icon-only toolbar/panel button with clear active/hover states and tooltip.
+pub fn icon_button(
+    ui: &mut Ui,
+    pal: &AurexPalette,
+    icon: Icon,
+    active: bool,
+    tooltip: &str,
+) -> Response {
+    icon_button_toned(ui, pal, icon, active, None, tooltip)
+}
+
+/// Icon button with optional semantic active tint (e.g., green ONLY for active Play state).
+pub fn icon_button_toned(
+    ui: &mut Ui,
+    pal: &AurexPalette,
+    icon: Icon,
+    active: bool,
+    active_tint: Option<Color32>,
+    tooltip: &str,
+) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::click());
+    let tint = active_tint.unwrap_or(pal.accent);
+    let bg = if active {
+        if active_tint.is_some() {
+            Color32::from_rgba_unmultiplied(tint.r(), tint.g(), tint.b(), 30)
+        } else {
+            pal.selected_bg
+        }
+    } else if resp.hovered() {
+        pal.hover_bg
+    } else {
+        Color32::TRANSPARENT
+    };
+    let stroke = if active {
+        Color32::from_rgba_unmultiplied(tint.r(), tint.g(), tint.b(), 110)
+    } else {
+        Color32::TRANSPARENT
+    };
+    let fg = if active {
+        tint
+    } else if resp.hovered() {
+        pal.text_primary
+    } else {
+        pal.text_secondary
+    };
+
+    let p = ui.painter();
+    p.rect_filled(rect, radius::SM, bg);
+    if stroke != Color32::TRANSPARENT {
+        p.rect_stroke(
+            rect,
+            radius::SM,
+            Stroke::new(1.0, stroke),
+            egui::StrokeKind::Inside,
+        );
+    }
+    paint_icon(p, rect.center(), 15.0, icon, fg);
+    resp.on_hover_text(tooltip)
+}
+
+/// Mini 20x20 inline icon button (used inside Outliner rows for Eye/Lock toggles and Inspector resets).
+pub fn mini_icon_button(
+    ui: &mut Ui,
+    pal: &AurexPalette,
+    icon: Icon,
+    active: bool,
+    tooltip: &str,
+) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::click());
+    if resp.hovered() {
+        ui.painter().rect_filled(rect, radius::SM, pal.hover_bg);
+    }
+    let col = if active {
+        pal.accent
+    } else if resp.hovered() {
+        pal.text_primary
+    } else {
+        pal.text_muted
+    };
+    paint_icon(ui.painter(), rect.center(), 13.0, icon, col);
+    resp.on_hover_text(tooltip)
+}
+
+/// Clean smooth toggle switch (32x18) replacing cramped checkboxes in settings & module lists.
+pub fn toggle_switch(ui: &mut Ui, pal: &AurexPalette, on: &mut bool) -> Response {
+    let (rect, mut resp) = ui.allocate_exact_size(Vec2::new(32.0, 18.0), Sense::click());
+    if resp.clicked() {
+        *on = !*on;
+        resp.mark_changed();
+    }
+    let t = ui.ctx().animate_bool_with_time(resp.id, *on, 0.12);
+    let track_col = lerp_color(pal.hover_bg, pal.accent, t);
+    let border_col = lerp_color(pal.border, pal.accent, t);
+    let p = ui.painter();
+    p.rect_filled(rect, CornerRadius::same(9), track_col);
+    p.rect_stroke(
+        rect,
+        CornerRadius::same(9),
+        Stroke::new(1.0, border_col),
+        egui::StrokeKind::Inside,
+    );
+    let thumb_x = egui::lerp((rect.left() + 9.0)..=(rect.right() - 9.0), t);
+    p.circle_filled(Pos2::new(thumb_x, rect.center().y), 6.0, Color32::WHITE);
+    resp
+}
+
+/// Recessed search field (`#111216`) with inline vector magnifying glass and clear button.
+pub fn search_field(
+    ui: &mut Ui,
+    pal: &AurexPalette,
+    query: &mut String,
+    placeholder: &str,
+    width: f32,
+) -> Response {
+    let mut changed_resp = None;
+    Frame::new()
+        .fill(pal.input_bg)
+        .corner_radius(radius::MD)
+        .stroke(Stroke::new(1.0, pal.border))
+        .inner_margin(Margin::symmetric(8, 4))
+        .show(ui, |ui| {
+            ui.set_width((width - 18.0).max(80.0));
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                let (ic_rect, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
+                paint_icon(
+                    ui.painter(),
+                    ic_rect.center(),
+                    13.5,
+                    Icon::Search,
+                    pal.text_muted,
+                );
+
+                let text_w =
+                    (ui.available_width() - if query.is_empty() { 4.0 } else { 20.0 }).max(48.0);
+                let resp = ui.add(
+                    egui::TextEdit::singleline(query)
+                        .frame(Frame::NONE)
+                        .hint_text(
+                            RichText::new(placeholder)
+                                .font(type_scale::secondary())
+                                .color(pal.text_muted),
+                        )
+                        .desired_width(text_w),
+                );
+                if !query.is_empty()
+                    && mini_icon_button(ui, pal, Icon::X, false, "Clear search").clicked()
+                {
+                    query.clear();
+                }
+                changed_resp = Some(resp);
+            });
+        });
+    changed_resp.unwrap_or_else(|| ui.allocate_response(Vec2::ZERO, Sense::hover()))
+}
+
+/// Left sidebar navigation row (Linear / JetBrains style: subtle `#293748` active fill + 2px `#648BF4` rail).
+pub fn sidebar_nav_item(
+    ui: &mut Ui,
+    pal: &AurexPalette,
+    icon: Icon,
+    label: &str,
+    badge: Option<&str>,
+    active: bool,
+) -> Response {
+    let w = ui.available_width().max(140.0);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 32.0), Sense::click());
+    let bg = if active {
+        pal.selected_bg
+    } else if resp.hovered() {
+        pal.hover_bg
+    } else {
+        Color32::TRANSPARENT
+    };
+    let p = ui.painter();
+    p.rect_filled(rect, radius::MD, bg);
+
+    if active {
+        let bar = Rect::from_min_size(
+            Pos2::new(rect.left() + 1.0, rect.top() + 6.0),
+            Vec2::new(2.5, rect.height() - 12.0),
+        );
+        p.rect_filled(bar, CornerRadius::same(2), pal.accent);
+    }
+
+    let ic_col = if active {
+        pal.accent
+    } else if resp.hovered() {
+        pal.text_primary
+    } else {
+        pal.text_secondary
+    };
+    let txt_col = if active || resp.hovered() {
+        pal.text_primary
+    } else {
+        pal.text_secondary
+    };
+
+    paint_icon(
+        p,
+        Pos2::new(rect.left() + 18.0, rect.center().y),
+        15.0,
+        icon,
+        ic_col,
+    );
+    p.text(
+        Pos2::new(rect.left() + 34.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        label,
+        if active {
+            type_scale::body_medium()
+        } else {
+            type_scale::body()
+        },
+        txt_col,
     );
 
     if let Some(b) = badge {
-        painter.text(
+        p.text(
             Pos2::new(rect.right() - 10.0, rect.center().y),
             Align2::RIGHT_CENTER,
             b,
-            FontId::monospace(10.0),
+            type_scale::technical(),
             pal.text_muted,
         );
     }
-
     resp
 }
 
-/// Tactile segmented pill toggle button with animated fill and active underline.
-pub fn segmented_pill(
+/// Clean bottom-underlined tab button (JetBrains / Unreal / Figma tab standard).
+pub fn tab_button(
     ui: &mut Ui,
     pal: &AurexPalette,
-    id_salt: &str,
+    icon: Option<Icon>,
     label: &str,
     active: bool,
-    accent: Color32,
 ) -> Response {
-    let font = FontId::proportional(11.5);
+    let font = if active {
+        type_scale::secondary_medium()
+    } else {
+        type_scale::secondary()
+    };
     let galley = ui
         .painter()
-        .layout_no_wrap(label.to_string(), font.clone(), pal.text_primary);
-    let size = Vec2::new((galley.size().x + 18.0).max(46.0), 24.0);
-    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+        .layout_no_wrap(label.to_owned(), font.clone(), pal.text_primary);
+    let ic_w = if icon.is_some() { 15.0 } else { 0.0 };
+    let w = galley.size().x + ic_w + 12.0;
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 26.0), Sense::click());
 
-    let hover_t = animate_hover(
-        ui,
-        ui.make_persistent_id(id_salt).with("seg_h"),
-        resp.hovered(),
-    );
-    let act_t = animate_hover(ui, ui.make_persistent_id(id_salt).with("seg_a"), active);
-
-    let bg = if active {
-        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 36)
-    } else {
-        lerp_color(pal.surface_card, pal.control_hover, hover_t)
-    };
-    let stroke_col = if active {
-        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 150)
-    } else {
-        lerp_color(pal.border_subtle, pal.border, hover_t)
-    };
-
-    let painter = ui.painter();
-    painter.rect_filled(rect, CornerRadius::same(5), bg);
-    painter.rect_stroke(
-        rect,
-        CornerRadius::same(5),
-        Stroke::new(1.0, stroke_col),
-        egui::StrokeKind::Inside,
-    );
-
-    if act_t > 0.02 {
-        let uw = (rect.width() - 12.0) * ease_out_cubic(act_t);
-        let underline = Rect::from_center_size(
-            Pos2::new(rect.center().x, rect.bottom() - 1.5),
-            Vec2::new(uw.max(4.0), 2.0),
+    let p = ui.painter();
+    if resp.hovered() && !active {
+        p.rect_filled(rect, radius::SM, pal.hover_bg);
+    }
+    if active {
+        p.rect_filled(
+            Rect::from_min_size(
+                Pos2::new(rect.left() + 4.0, rect.bottom() - 2.0),
+                Vec2::new(rect.width() - 8.0, 2.0),
+            ),
+            CornerRadius::same(1),
+            pal.accent,
         );
-        painter.rect_filled(underline, 1.0, accent);
     }
 
-    let text_col = if active {
-        accent
+    let fg = if active || resp.hovered() {
+        pal.text_primary
     } else {
-        lerp_color(pal.text_secondary, pal.text_primary, hover_t)
+        pal.text_secondary
     };
-    painter.text(rect.center(), Align2::CENTER_CENTER, label, font, text_col);
+    let start_x = rect.left() + 6.0;
+    if let Some(ic) = icon {
+        paint_icon(
+            p,
+            Pos2::new(start_x + 6.0, rect.center().y),
+            13.0,
+            ic,
+            if active { pal.accent } else { fg },
+        );
+    }
+    p.text(
+        Pos2::new(start_x + ic_w, rect.center().y),
+        Align2::LEFT_CENTER,
+        label,
+        font,
+        fg,
+    );
     resp
 }
 
-/// Compact segmented pill for dense horizontal ribbons (workspace switcher, bottom tabs, outliner filters).
-pub fn segmented_pill_compact(
+/// Restraint-first semantic badge (low-saturation tint, crisp 11.5px label).
+pub fn semantic_badge(ui: &mut Ui, pal: &AurexPalette, label: &str, tone: SemanticTone) {
+    let font = type_scale::secondary_medium();
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font.clone(), tone.fg(pal));
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(galley.size().x + 12.0, 20.0), Sense::hover());
+    let p = ui.painter();
+    p.rect_filled(rect, radius::SM, tone.bg(pal));
+    p.rect_stroke(
+        rect,
+        radius::SM,
+        Stroke::new(1.0, tone.border(pal)),
+        egui::StrokeKind::Inside,
+    );
+    p.text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        label,
+        font,
+        tone.fg(pal),
+    );
+}
+
+/// Subtle neutral surface container (`#191B20` / `#202228`, 1px `#2B2E35` hairline).
+pub fn surface_panel<R>(
+    ui: &mut Ui,
+    pal: &AurexPalette,
+    title: Option<&str>,
+    body: impl FnOnce(&mut Ui) -> R,
+) -> R {
+    Frame::new()
+        .fill(pal.panel)
+        .corner_radius(radius::MD)
+        .stroke(Stroke::new(1.0, pal.border))
+        .inner_margin(Margin::same(12))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            if let Some(t) = title {
+                ui.label(
+                    RichText::new(t)
+                        .font(type_scale::panel_title())
+                        .color(pal.text_primary),
+                );
+                ui.add_space(space::SM);
+            }
+            body(ui)
+        })
+        .inner
+}
+
+/// Clean collapsible Inspector / Workspace section with vector icon, chevron, optional enable toggle,
+/// and subtle hairline bottom border (Unreal / Unity / Blender standard).
+#[allow(clippy::too_many_arguments)]
+pub fn panel_section(
     ui: &mut Ui,
     pal: &AurexPalette,
     id_salt: &str,
-    label: &str,
-    active: bool,
-    accent: Color32,
-) -> egui::Response {
-    let font = FontId::proportional(11.0);
-    let galley = ui
-        .painter()
-        .layout_no_wrap(label.to_string(), font.clone(), pal.text_primary);
-    let size = Vec2::new((galley.size().x + 12.0).max(32.0), 21.0);
-    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    icon: Icon,
+    title: &str,
+    default_open: bool,
+    enabled: Option<&mut bool>,
+    body: impl FnOnce(&mut Ui),
+) {
+    let state_id = ui.make_persistent_id(id_salt).with("sec_open");
+    let mut is_open = ui
+        .ctx()
+        .memory(|m| m.data.get_temp::<bool>(state_id).unwrap_or(default_open));
 
-    let hover_t = animate_hover(
-        ui,
-        ui.make_persistent_id(id_salt).with("segc_h"),
-        resp.hovered(),
-    );
-    let act_t = animate_hover(ui, ui.make_persistent_id(id_salt).with("segc_a"), active);
+    Frame::new()
+        .fill(pal.panel)
+        .corner_radius(radius::MD)
+        .stroke(Stroke::new(1.0, pal.border))
+        .inner_margin(Margin::same(0))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            // Header strip
+            let header_w = ui.available_width();
+            let (h_rect, h_resp) =
+                ui.allocate_exact_size(Vec2::new(header_w, 30.0), Sense::click());
+            let p = ui.painter();
+            let h_bg = if h_resp.hovered() {
+                pal.hover_bg
+            } else {
+                pal.surface_elevated
+            };
+            p.rect_filled(
+                h_rect,
+                if is_open {
+                    CornerRadius {
+                        nw: 6,
+                        ne: 6,
+                        sw: 0,
+                        se: 0,
+                    }
+                } else {
+                    radius::MD
+                },
+                h_bg,
+            );
+            paint_icon(
+                p,
+                Pos2::new(h_rect.left() + 14.0, h_rect.center().y),
+                12.0,
+                if is_open {
+                    Icon::ChevronDown
+                } else {
+                    Icon::ChevronRight
+                },
+                pal.text_muted,
+            );
+            paint_icon(
+                p,
+                Pos2::new(h_rect.left() + 30.0, h_rect.center().y),
+                14.0,
+                icon,
+                pal.text_secondary,
+            );
+            p.text(
+                Pos2::new(h_rect.left() + 44.0, h_rect.center().y),
+                Align2::LEFT_CENTER,
+                title,
+                type_scale::panel_title(),
+                pal.text_primary,
+            );
+            if h_resp.clicked() {
+                is_open = !is_open;
+                ui.ctx()
+                    .memory_mut(|m| m.data.insert_temp(state_id, is_open));
+            }
 
-    let bg = if active {
-        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 36)
-    } else {
-        lerp_color(pal.surface_card, pal.control_hover, hover_t)
-    };
-    let stroke_col = if active {
-        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 150)
-    } else {
-        lerp_color(pal.border_subtle, pal.border, hover_t)
-    };
+            if let Some(en) = enabled {
+                let sw_rect = Rect::from_min_size(
+                    Pos2::new(h_rect.right() - 40.0, h_rect.center().y - 9.0),
+                    Vec2::new(32.0, 18.0),
+                );
+                let mut child = ui.new_child(egui::UiBuilder::new().max_rect(sw_rect));
+                toggle_switch(&mut child, pal, en);
+            }
 
-    let painter = ui.painter();
-    painter.rect_filled(rect, CornerRadius::same(4), bg);
-    painter.rect_stroke(
-        rect,
-        CornerRadius::same(4),
-        Stroke::new(1.0, stroke_col),
-        egui::StrokeKind::Inside,
-    );
-
-    if act_t > 0.02 {
-        let uw = (rect.width() - 8.0) * ease_out_cubic(act_t);
-        let underline = Rect::from_center_size(
-            Pos2::new(rect.center().x, rect.bottom() - 1.5),
-            Vec2::new(uw.max(4.0), 2.0),
-        );
-        painter.rect_filled(underline, 1.0, accent);
-    }
-
-    let text_col = if active {
-        accent
-    } else {
-        lerp_color(pal.text_secondary, pal.text_primary, hover_t)
-    };
-    painter.text(rect.center(), Align2::CENTER_CENTER, label, font, text_col);
-    resp
+            if is_open {
+                let sep_y = h_rect.bottom();
+                ui.painter().line_segment(
+                    [
+                        Pos2::new(h_rect.left(), sep_y),
+                        Pos2::new(h_rect.right(), sep_y),
+                    ],
+                    Stroke::new(1.0, pal.border_subtle),
+                );
+                Frame::new()
+                    .inner_margin(Margin::symmetric(10, 10))
+                    .show(ui, |ui| {
+                        body(ui);
+                    });
+            }
+        });
 }
 
-/// Color-coded X / Y / Z axis drag vector row (Unreal/Blender Inspector standard).
-pub fn axis_vec3_row(
+/// Aligned 2-column Property Grid row (`label` on left, control on right).
+pub fn property_row<R>(
+    ui: &mut Ui,
+    pal: &AurexPalette,
+    label: &str,
+    label_width: f32,
+    control: impl FnOnce(&mut Ui) -> R,
+) -> R {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        ui.allocate_ui_with_layout(
+            Vec2::new(label_width, 22.0),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                ui.set_min_width(label_width);
+                ui.label(
+                    RichText::new(label)
+                        .font(type_scale::secondary())
+                        .color(pal.text_secondary),
+                );
+            },
+        );
+        control(ui)
+    })
+    .inner
+}
+
+/// Professional XYZ vector row with subtle 3px left color stripe inside recessed `#111216` inputs
+/// (replaces chunky colorful X/Y/Z buttons).
+pub fn vec3_input(
     ui: &mut Ui,
     pal: &AurexPalette,
     label: &str,
@@ -350,44 +690,57 @@ pub fn axis_vec3_row(
 ) -> bool {
     let mut changed = false;
     ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 3.0;
+        ui.spacing_mut().item_spacing.x = 4.0;
         ui.allocate_ui_with_layout(
-            Vec2::new(34.0, 20.0),
-            egui::Layout::left_to_right(egui::Align::Center),
+            Vec2::new(56.0, 24.0),
+            Layout::left_to_right(Align::Center),
             |ui| {
-                ui.set_min_width(34.0);
-                ui.label(RichText::new(label).size(11.0).color(pal.text_secondary));
+                ui.set_min_width(56.0);
+                ui.label(
+                    RichText::new(label)
+                        .font(type_scale::secondary())
+                        .color(pal.text_secondary),
+                );
             },
         );
-        for (idx, (axis_lbl, axis_col)) in [("X", pal.axis_x), ("Y", pal.axis_y), ("Z", pal.axis_z)]
-            .iter()
-            .enumerate()
-        {
-            let (badge_rect, _) = ui.allocate_exact_size(Vec2::new(13.0, 20.0), Sense::hover());
-            ui.painter()
-                .rect_filled(badge_rect, CornerRadius::same(3), *axis_col);
-            ui.painter().text(
-                badge_rect.center(),
-                Align2::CENTER_CENTER,
-                *axis_lbl,
-                FontId::proportional(9.5),
-                Color32::WHITE,
-            );
-            if ui
-                .add_sized(
-                    [42.0, 20.0],
-                    egui::DragValue::new(&mut values[idx]).speed(speed),
-                )
-                .changed()
-            {
+
+        let avail = (ui.available_width() - 24.0).max(126.0);
+        let field_w = ((avail - 8.0) / 3.0).floor().max(40.0);
+
+        for (idx, axis_col) in [pal.axis_x, pal.axis_y, pal.axis_z].iter().enumerate() {
+            let resp = Frame::new()
+                .fill(pal.input_bg)
+                .corner_radius(radius::SM)
+                .stroke(Stroke::new(1.0, pal.border))
+                .inner_margin(Margin {
+                    left: 6,
+                    right: 4,
+                    top: 2,
+                    bottom: 2,
+                })
+                .show(ui, |ui| {
+                    ui.set_width((field_w - 12.0).max(28.0));
+                    ui.add(
+                        egui::DragValue::new(&mut values[idx])
+                            .speed(speed)
+                            .fixed_decimals(2),
+                    )
+                    .changed()
+                });
+            if resp.inner {
                 changed = true;
             }
+            // Subtle 2.5px left axis indicator bar inside the input well
+            let r = resp.response.rect;
+            let stripe = Rect::from_min_size(
+                Pos2::new(r.left() + 1.0, r.top() + 3.0),
+                Vec2::new(2.5, (r.height() - 6.0).max(4.0)),
+            );
+            ui.painter()
+                .rect_filled(stripe, CornerRadius::same(1), *axis_col);
         }
-        if ui
-            .small_button(RichText::new("R").size(9.5).color(pal.text_muted))
-            .on_hover_text("Reset to default")
-            .clicked()
-        {
+
+        if mini_icon_button(ui, pal, Icon::RefreshCw, false, "Reset to default").clicked() {
             *values = reset_val;
             changed = true;
         }
@@ -395,109 +748,224 @@ pub fn axis_vec3_row(
     changed
 }
 
-/// Mini horizontal utilization gauge bar used in the bottom telemetry HUD.
-pub fn mini_gauge_bar(ui: &mut Ui, pal: &AurexPalette, label: &str, fraction: f32, col: Color32) {
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
-        ui.label(RichText::new(label).size(11.0).color(pal.text_secondary));
-        let (rect, _) = ui.allocate_exact_size(Vec2::new(42.0, 7.0), Sense::hover());
-        let p = ui.painter();
-        p.rect_filled(rect, 3.0, pal.bg);
-        p.rect_stroke(
-            rect,
-            3.0,
-            Stroke::new(1.0, pal.border_subtle),
-            egui::StrokeKind::Inside,
-        );
-        let frac = fraction.clamp(0.0, 1.0);
-        if frac > 0.01 {
-            let fill_rect =
-                Rect::from_min_size(rect.min, Vec2::new(rect.width() * frac, rect.height()));
-            p.rect_filled(fill_rect, 3.0, col);
-        }
-    });
-}
-
-/// Paints a translucent floating HUD pill container inside a 3D viewport overlay.
-pub fn viewport_hud_frame(pal: &AurexPalette) -> Frame {
-    Frame::new()
-        .fill(pal.hud_glass)
-        .corner_radius(CornerRadius::same(8))
-        .stroke(Stroke::new(1.0, pal.border))
-        .inner_margin(Margin::symmetric(8, 5))
-}
-
-/// Paints a live 3D orientation axis compass in the bottom-right corner of the viewport.
-pub fn paint_viewport_compass(
-    painter: &egui::Painter,
-    center: Pos2,
-    radius: f32,
-    yaw_deg: f32,
-    pitch_deg: f32,
-    pal: &AurexPalette,
-) {
-    painter.circle_filled(center, radius, pal.hud_glass);
-    painter.circle_stroke(center, radius, Stroke::new(1.0, pal.border));
-
-    let yaw = yaw_deg.to_radians();
-    let pitch = pitch_deg.to_radians();
-    let project = |v: glam::Vec3| -> (Pos2, f32) {
-        // Rotate world axis into camera view orientation
-        let cx = v.x * yaw.cos() + v.z * yaw.sin();
-        let cz0 = -v.x * yaw.sin() + v.z * yaw.cos();
-        let cy = v.y * pitch.cos() - cz0 * pitch.sin();
-        let cz = v.y * pitch.sin() + cz0 * pitch.cos();
-        let scale = radius * 0.68;
-        (Pos2::new(center.x + cx * scale, center.y - cy * scale), cz)
-    };
-
-    let mut axes = [
-        ("X", pal.axis_x, project(glam::Vec3::X)),
-        ("Y", pal.axis_y, project(glam::Vec3::Y)),
-        ("Z", pal.axis_z, project(glam::Vec3::Z)),
-    ];
-    axes.sort_by(|a, b| a.2.1.total_cmp(&b.2.1));
-
-    for (lbl, col, (tip, _depth)) in axes {
-        painter.line_segment([center, tip], Stroke::new(2.0, col));
-        painter.circle_filled(tip, 6.5, col);
-        painter.text(
-            tip,
-            Align2::CENTER_CENTER,
-            lbl,
-            FontId::proportional(9.0),
-            Color32::WHITE,
+/// Slim 4px progress / utilization bar.
+pub fn progress_bar(ui: &mut Ui, pal: &AurexPalette, fraction: f32, fill_color: Color32) {
+    let w = ui.available_width().clamp(48.0, 240.0);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 5.0), Sense::hover());
+    let p = ui.painter();
+    p.rect_filled(rect, CornerRadius::same(2), pal.input_bg);
+    let f = fraction.clamp(0.0, 1.0);
+    if f > 0.005 {
+        p.rect_filled(
+            Rect::from_min_size(rect.min, Vec2::new(rect.width() * f, rect.height())),
+            CornerRadius::same(2),
+            fill_color,
         );
     }
 }
 
-/// Smooth cubic Bezier curve between two node pins (for Visual Scripting & Brain Editor).
+/// Clickable path breadcrumb bar with `Icon::ChevronRight` separators.
+pub fn breadcrumb_bar(ui: &mut Ui, pal: &AurexPalette, segments: &[&str]) -> Option<usize> {
+    let mut clicked = None;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        for (idx, seg) in segments.iter().enumerate() {
+            if idx > 0 {
+                let (r, _) = ui.allocate_exact_size(Vec2::splat(12.0), Sense::hover());
+                paint_icon(
+                    ui.painter(),
+                    r.center(),
+                    11.0,
+                    Icon::ChevronRight,
+                    pal.text_muted,
+                );
+            }
+            let is_last = idx + 1 == segments.len();
+            let text = RichText::new(*seg)
+                .font(if is_last {
+                    type_scale::secondary_medium()
+                } else {
+                    type_scale::secondary()
+                })
+                .color(if is_last {
+                    pal.text_primary
+                } else {
+                    pal.text_secondary
+                });
+            if ui.add(egui::Button::new(text).frame(false)).clicked() {
+                clicked = Some(idx);
+            }
+        }
+    });
+    clicked
+}
+
+/// Centered professional Empty State component.
+pub fn empty_state(
+    ui: &mut Ui,
+    pal: &AurexPalette,
+    icon: Icon,
+    title: &str,
+    subtitle: &str,
+    cta_label: Option<&str>,
+) -> bool {
+    let mut cta_clicked = false;
+    Frame::new()
+        .fill(pal.panel)
+        .corner_radius(radius::LG)
+        .stroke(Stroke::new(1.0, pal.border))
+        .inner_margin(Margin::symmetric(28, 32))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.vertical_centered(|ui| {
+                let (c_rect, _) = ui.allocate_exact_size(Vec2::splat(44.0), Sense::hover());
+                ui.painter()
+                    .circle_filled(c_rect.center(), 22.0, pal.surface_elevated);
+                ui.painter()
+                    .circle_stroke(c_rect.center(), 22.0, Stroke::new(1.0, pal.border));
+                paint_icon(
+                    ui.painter(),
+                    c_rect.center(),
+                    20.0,
+                    icon,
+                    pal.text_secondary,
+                );
+
+                ui.add_space(space::MD);
+                ui.label(
+                    RichText::new(title)
+                        .font(type_scale::section_title())
+                        .color(pal.text_primary),
+                );
+                ui.add_space(space::XS);
+                ui.label(
+                    RichText::new(subtitle)
+                        .font(type_scale::body())
+                        .color(pal.text_secondary),
+                );
+                if let Some(lbl) = cta_label {
+                    ui.add_space(space::LG);
+                    if primary_button(ui, pal, Some(Icon::Plus), lbl).clicked() {
+                        cta_clicked = true;
+                    }
+                }
+            });
+        });
+    cta_clicked
+}
+
+/// Smooth cubic Bezier node wire with subtle directional shading.
 pub fn paint_bezier_wire(
     painter: &egui::Painter,
     from: Pos2,
     to: Pos2,
     color: Color32,
-    thickness: f32,
+    selected: bool,
 ) {
-    let dx = ((to.x - from.x).abs() * 0.5).clamp(36.0, 140.0);
+    let dx = ((to.x - from.x).abs() * 0.48).max(40.0);
     let c1 = Pos2::new(from.x + dx, from.y);
     let c2 = Pos2::new(to.x - dx, to.y);
-    let segments = 20usize;
-    let mut pts = Vec::with_capacity(segments + 1);
-    for i in 0..=segments {
-        let t = i as f32 / segments as f32;
-        let inv = 1.0 - t;
-        let x = inv * inv * inv * from.x
-            + 3.0 * inv * inv * t * c1.x
-            + 3.0 * inv * t * t * c2.x
-            + t * t * t * to.x;
-        let y = inv * inv * inv * from.y
-            + 3.0 * inv * inv * t * c1.y
-            + 3.0 * inv * t * t * c2.y
-            + t * t * t * to.y;
-        pts.push(Pos2::new(x, y));
+    let mut pts = Vec::with_capacity(25);
+    for i in 0..=24 {
+        let t = i as f32 / 24.0;
+        let u = 1.0 - t;
+        let p = from.to_vec2() * (u * u * u)
+            + c1.to_vec2() * (3.0 * u * u * t)
+            + c2.to_vec2() * (3.0 * u * t * t)
+            + to.to_vec2() * (t * t * t);
+        pts.push(p.to_pos2());
     }
-    let glow = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 42);
-    painter.add(Shape::line(pts.clone(), Stroke::new(thickness + 3.0, glow)));
-    painter.add(Shape::line(pts, Stroke::new(thickness, color)));
+    let width = if selected { 2.4 } else { 1.8 };
+    painter.add(egui::Shape::line(pts, Stroke::new(width, color)));
+}
+
+/// Clean Blender/Unreal-style 3D viewport orientation gizmo (replaces glossy orbs).
+pub fn paint_orientation_gizmo(
+    painter: &egui::Painter,
+    center: Pos2,
+    radius_px: f32,
+    yaw: f32,
+    pitch: f32,
+    pal: &AurexPalette,
+) {
+    painter.circle_filled(
+        center,
+        radius_px + 3.0,
+        Color32::from_rgba_unmultiplied(pal.sidebar.r(), pal.sidebar.g(), pal.sidebar.b(), 215),
+    );
+    painter.circle_stroke(center, radius_px + 3.0, Stroke::new(1.0, pal.border));
+
+    let cy = yaw.cos();
+    let sy = yaw.sin();
+    let cp = pitch.cos();
+    let sp = pitch.sin();
+
+    let project = |vx: f32, vy: f32, vz: f32| -> (Pos2, f32) {
+        let rx = vx * cy - vz * sy;
+        let rz = vx * sy + vz * cy;
+        let ry = vy * cp - rz * sp;
+        let depth = vy * sp + rz * cp;
+        let r = radius_px * 0.72;
+        (Pos2::new(center.x + rx * r, center.y - ry * r), depth)
+    };
+
+    let mut axes = [
+        ("X", pal.axis_x, project(1.0, 0.0, 0.0)),
+        ("Y", pal.axis_y, project(0.0, 1.0, 0.0)),
+        ("Z", pal.axis_z, project(0.0, 0.0, 1.0)),
+    ];
+    axes.sort_by(|a, b| a.2.1.total_cmp(&b.2.1));
+
+    for (label, col, (tip, _)) in axes {
+        painter.line_segment([center, tip], Stroke::new(1.6, col));
+        painter.circle_filled(tip, 6.5, col);
+        painter.text(
+            tip,
+            Align2::CENTER_CENTER,
+            label,
+            type_scale::technical(),
+            Color32::WHITE,
+        );
+    }
+}
+
+/// Subtle vertical toolbar divider line.
+pub fn toolbar_divider(ui: &mut Ui, pal: &AurexPalette) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(9.0, 20.0), Sense::hover());
+    ui.painter().line_segment(
+        [
+            Pos2::new(rect.center().x, rect.top() + 2.0),
+            Pos2::new(rect.center().x, rect.bottom() - 2.0),
+        ],
+        Stroke::new(1.0, pal.border),
+    );
+}
+
+/// Draws a restrained vertical progress/meter column (used in Audio / Profiler).
+pub fn meter_bar(ui: &mut Ui, pal: &AurexPalette, label: &str, fraction: f32, col: Color32) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(64.0, 5.0), Sense::hover());
+        let p = ui.painter();
+        p.rect_filled(rect, CornerRadius::same(2), pal.input_bg);
+        let f = fraction.clamp(0.0, 1.0);
+        if f > 0.01 {
+            p.rect_filled(
+                Rect::from_min_size(rect.min, Vec2::new(rect.width() * f, rect.height())),
+                CornerRadius::same(2),
+                col,
+            );
+        }
+        ui.label(
+            RichText::new(label)
+                .font(type_scale::technical())
+                .color(pal.text_secondary),
+        );
+    });
+}
+
+/// Returns a deterministic short hex ID for technical display.
+#[must_use]
+pub fn id_short(id: Id) -> String {
+    format!("{:08x}", id.value() as u32)
 }

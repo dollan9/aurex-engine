@@ -5,7 +5,7 @@
 //! `--smoke-test` and `--headless-screenshot <out.png>` verification modes.
 
 use aurex_core::EngineResult;
-use aurex_editor_ui::{AurexEditorApp, WorkspaceKind};
+use aurex_editor_ui::{AurexEditorApp, NewGameStep, ProjectManagerSection, WorkspaceKind};
 use aurex_project::ProjectManager;
 use aurex_rendering::AurexGpuRenderer;
 use clap::Parser;
@@ -44,6 +44,14 @@ struct EditorArgs {
     /// Spawn a sample lit 3D scene when taking a headless screenshot with no project open.
     #[arg(long)]
     demo_scene: bool,
+
+    /// Optional Project Manager section (`recent`, `new_game`, `templates`, `settings`).
+    #[arg(long)]
+    pm_section: Option<String>,
+
+    /// Optional New Game wizard step (`1`, `2`, `3`, `4`).
+    #[arg(long)]
+    wizard_step: Option<u8>,
 }
 
 fn render_headless_editor_screenshot(args: &EditorArgs, out_path: &Path) -> EngineResult<()> {
@@ -65,8 +73,8 @@ fn render_headless_editor_screenshot(args: &EditorArgs, out_path: &Path) -> Engi
     let device = Arc::new(device);
     let queue = Arc::new(queue);
 
-    let width = 1280u32;
-    let height = 720u32;
+    let width = 1440u32;
+    let height = 900u32;
     let format = wgpu::TextureFormat::Rgba8Unorm;
 
     let mut gpu_3d = AurexGpuRenderer::from_device(device.clone(), queue.clone(), format)?;
@@ -74,6 +82,26 @@ fn render_headless_editor_screenshot(args: &EditorArgs, out_path: &Path) -> Engi
         egui_wgpu::Renderer::new(&device, format, egui_wgpu::RendererOptions::default());
 
     let mut app = AurexEditorApp::new(ProjectManager::default_user_registry(), false);
+    if let Some(sec) = &args.pm_section {
+        app.state.show_project_manager = true;
+        app.state.pm_section = match sec.as_str() {
+            "home" => ProjectManagerSection::Home,
+            "new_game" => ProjectManagerSection::NewGame,
+            "templates" => ProjectManagerSection::ProjectTemplates,
+            "settings" => ProjectManagerSection::EngineSettings,
+            _ => ProjectManagerSection::RecentProjects,
+        };
+    }
+    if let Some(step) = args.wizard_step {
+        app.state.show_project_manager = true;
+        app.state.pm_section = ProjectManagerSection::NewGame;
+        app.state.wizard_step = match step {
+            2 => NewGameStep::Configure,
+            3 => NewGameStep::Modules,
+            4 => NewGameStep::Review,
+            _ => NewGameStep::Template,
+        };
+    }
     if let Some(proj) = &args.project {
         app.session.context.open_project_at(proj)?;
         app.state.show_project_manager = false;
@@ -174,8 +202,8 @@ fn render_headless_editor_screenshot(args: &EditorArgs, out_path: &Path) -> Engi
                 resolve_target: None,
                 ops: wgpu::Operations {
                     load: wgpu::LoadOp::Clear(wgpu::Color {
-                        r: 0.043,
-                        g: 0.055,
+                        r: 0.063,
+                        g: 0.067,
                         b: 0.078,
                         a: 1.0,
                     }),

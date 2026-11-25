@@ -1,10 +1,19 @@
 #![forbid(unsafe_code)]
 
-use crate::state::{EditorUiState, ProjectManagerSection, ProjectSortMode, WorkspaceKind};
-use crate::theme::AurexPalette;
+//! Redesigned Dorex Engine Project Manager & 4-Step New Game Creator.
+//! Neutral dark studio identity (`#101114`..`#202228`), ONE primary accent (`#648BF4`),
+//! Inter + JetBrains Mono typography, cohesive 1.5px vector icons, and clean workstation layouts.
+
+use crate::icons::{Icon, paint_dorex_mark, paint_icon};
+use crate::state::{
+    EditorUiState, NewGameStep, ProjectManagerSection, ProjectSortMode, ViewDisplayMode,
+    WorkspaceKind,
+};
+use crate::theme::{AurexPalette, EditorThemeMode, radius, space, type_scale};
 use crate::ui_kit::{
-    animate_hover, lerp_color, nav_pill_button, paint_dorex_emblem, section_card, segmented_pill,
-    status_pill,
+    SemanticTone, danger_button, empty_state, ghost_button, icon_button, primary_button,
+    property_row, search_field, secondary_button, semantic_badge, sidebar_nav_item, surface_panel,
+    toggle_switch,
 };
 use aurex_commands::CommandRequest;
 use aurex_core::RenderingProfile;
@@ -12,26 +21,101 @@ use aurex_gameplay::GameplayModuleId;
 use aurex_project::{NetworkMode, ProjectTemplateKind};
 use aurex_session::EngineSession;
 use egui::{
-    Align, Align2, Color32, CornerRadius, FontId, Frame, Layout, Margin, Pos2, Rect, RichText,
-    ScrollArea, Sense, Stroke, Ui, Vec2,
+    Align, Align2, Color32, CornerRadius, Frame, Layout, Margin, Pos2, Rect, RichText, ScrollArea,
+    Sense, Stroke, Ui, Vec2,
 };
 use serde_json::json;
 use std::path::PathBuf;
 
-fn template_accent(tmpl: ProjectTemplateKind, pal: &AurexPalette) -> Color32 {
-    match tmpl {
-        ProjectTemplateKind::LivingWorld | ProjectTemplateKind::Simulation => pal.accent_primary,
-        ProjectTemplateKind::OpenWorld
-        | ProjectTemplateKind::FirstPerson
-        | ProjectTemplateKind::ThirdPerson => pal.accent_selection,
-        ProjectTemplateKind::EmptyProject => pal.status_ok,
-        ProjectTemplateKind::Multiplayer => Color32::from_rgb(168, 85, 247),
-        ProjectTemplateKind::TopDown | ProjectTemplateKind::Sandbox => {
-            Color32::from_rgb(236, 72, 153)
-        }
-        ProjectTemplateKind::Survival | ProjectTemplateKind::Rpg => pal.status_warn,
-        ProjectTemplateKind::CustomTemplate => pal.accent_selection,
+fn icon_for_template(t: ProjectTemplateKind) -> Icon {
+    match t {
+        ProjectTemplateKind::EmptyProject => Icon::Cube,
+        ProjectTemplateKind::FirstPerson => Icon::Camera,
+        ProjectTemplateKind::ThirdPerson => Icon::User,
+        ProjectTemplateKind::TopDown => Icon::Compass,
+        ProjectTemplateKind::OpenWorld => Icon::Mountain,
+        ProjectTemplateKind::Survival => Icon::Flame,
+        ProjectTemplateKind::Rpg => Icon::Shield,
+        ProjectTemplateKind::Sandbox => Icon::Layers,
+        ProjectTemplateKind::Simulation => Icon::Activity,
+        ProjectTemplateKind::LivingWorld => Icon::Globe,
+        ProjectTemplateKind::Multiplayer => Icon::Wifi,
+        ProjectTemplateKind::CustomTemplate => Icon::Sliders,
     }
+}
+
+fn format_unix_relative(unix_secs: u64) -> String {
+    if unix_secs == 0 {
+        return "Never opened".to_string();
+    }
+    let days = (unix_secs / 86_400) % 365;
+    format!("Saved day #{days}")
+}
+
+/// Paints a crisp architectural dark preview card header (neutral grid + vector emblem, zero loud colors).
+fn paint_template_preview(
+    painter: &egui::Painter,
+    rect: Rect,
+    icon: Icon,
+    selected: bool,
+    pal: &AurexPalette,
+) {
+    painter.rect_filled(
+        rect,
+        CornerRadius {
+            nw: 6,
+            ne: 6,
+            sw: 0,
+            se: 0,
+        },
+        pal.sidebar,
+    );
+    // Subtle perspective/blueprint grid lines
+    let grid_col = Color32::from_rgba_unmultiplied(160, 164, 174, 14);
+    let step = 18.0;
+    let mut x = rect.left() + step;
+    while x < rect.right() {
+        painter.line_segment(
+            [Pos2::new(x, rect.top()), Pos2::new(x, rect.bottom())],
+            Stroke::new(1.0, grid_col),
+        );
+        x += step;
+    }
+    let mut y = rect.top() + step;
+    while y < rect.bottom() {
+        painter.line_segment(
+            [Pos2::new(rect.left(), y), Pos2::new(rect.right(), y)],
+            Stroke::new(1.0, grid_col),
+        );
+        y += step;
+    }
+    // Subtle icon emblem centered
+    let circle_r = 20.0;
+    painter.circle_filled(
+        rect.center(),
+        circle_r,
+        if selected {
+            pal.selected_bg
+        } else {
+            pal.surface_elevated
+        },
+    );
+    painter.circle_stroke(
+        rect.center(),
+        circle_r,
+        Stroke::new(1.0, if selected { pal.accent } else { pal.border }),
+    );
+    paint_icon(
+        painter,
+        rect.center(),
+        18.0,
+        icon,
+        if selected {
+            pal.accent
+        } else {
+            pal.text_secondary
+        },
+    );
 }
 
 pub fn render_project_manager(
@@ -48,462 +132,591 @@ pub fn render_project_manager(
         .map(|r| r.recent.len())
         .unwrap_or(0);
 
+    // Left Navigation Rail (`#141519`, 236px)
     egui::Panel::left("pm_sidebar")
-        .exact_size(246.0)
+        .exact_size(236.0)
+        .show_separator_line(false)
         .frame(
             Frame::new()
-                .fill(pal.surface)
-                .inner_margin(Margin::symmetric(12, 14))
-                .stroke(Stroke::new(1.0, pal.border_subtle)),
+                .fill(pal.sidebar)
+                .inner_margin(Margin::symmetric(12, 16))
+                .stroke(Stroke::new(1.0, pal.border)),
         )
         .show(ui, |ui| {
-            // Brand header with custom geometric Dorex emblem
+            // Studio Brand Lockup
             ui.horizontal(|ui| {
-                let (logo_rect, _) = ui.allocate_exact_size(Vec2::new(38.0, 38.0), Sense::hover());
-                paint_dorex_emblem(ui.painter(), logo_rect.center(), 17.5, &pal);
-                ui.add_space(4.0);
+                let (mark_rect, _) = ui.allocate_exact_size(Vec2::splat(32.0), Sense::hover());
+                paint_dorex_mark(ui.painter(), mark_rect.center(), 30.0, &pal);
+                ui.add_space(6.0);
                 ui.vertical(|ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new("DOREX")
-                                .strong()
-                                .size(15.5)
-                                .color(pal.text_primary),
-                        );
-                        status_pill(
-                            ui,
-                            concat!("v", env!("CARGO_PKG_VERSION")),
-                            pal.accent_primary,
-                            30,
-                        );
-                    });
+                    ui.spacing_mut().item_spacing.y = 1.0;
                     ui.label(
-                        RichText::new("Native 3D Engine Studio")
-                            .size(11.0)
+                        RichText::new("Dorex Engine")
+                            .font(type_scale::panel_title())
+                            .color(pal.text_primary),
+                    );
+                    ui.label(
+                        RichText::new(format!("v{}  Studio", env!("CARGO_PKG_VERSION")))
+                            .font(type_scale::technical())
                             .color(pal.text_muted),
                     );
                 });
             });
 
-            ui.add_space(12.0);
-            ui.separator();
-            ui.add_space(6.0);
+            ui.add_space(space::LG);
 
-            ScrollArea::vertical()
-                .id_salt("pm_nav_scroll")
-                .max_height((ui.available_height() - 86.0).max(160.0))
-                .show(ui, |ui| {
-                    let count_badge = if recent_count > 0 {
-                        Some(recent_count.to_string())
-                    } else {
-                        None
-                    };
+            // Primary Navigation
+            let recent_badge = recent_count.to_string();
+            for (sec, ic, badge) in [
+                (ProjectManagerSection::Home, Icon::Home, None),
+                (
+                    ProjectManagerSection::RecentProjects,
+                    Icon::Clock,
+                    Some(recent_badge.as_str()),
+                ),
+                (ProjectManagerSection::AllProjects, Icon::FolderKanban, None),
+                (
+                    ProjectManagerSection::ProjectTemplates,
+                    Icon::LayoutTemplate,
+                    None,
+                ),
+                (ProjectManagerSection::AssetLibrary, Icon::Package, None),
+                (ProjectManagerSection::PluginManager, Icon::Puzzle, None),
+                (ProjectManagerSection::Documentation, Icon::BookOpen, None),
+                (ProjectManagerSection::EngineSettings, Icon::Settings, None),
+            ] {
+                let active = state.pm_section == sec;
+                if sidebar_nav_item(ui, &pal, ic, sec.label(), badge, active).clicked() {
+                    state.pm_section = sec;
+                }
+            }
 
-                    render_nav_group_header(ui, &pal, "PROJECTS");
-                    for (section, badge) in [
-                        (
-                            ProjectManagerSection::RecentProjects,
-                            count_badge.as_deref(),
-                        ),
-                        (ProjectManagerSection::NewGame, Some("+")),
-                        (ProjectManagerSection::OpenGame, None),
-                        (ProjectManagerSection::AllProjects, None),
-                        (ProjectManagerSection::ImportProject, None),
-                        (ProjectManagerSection::DuplicateProject, None),
-                        (ProjectManagerSection::RenameProject, None),
-                    ] {
-                        let selected = state.pm_section == section;
-                        if nav_pill_button(
-                            ui,
-                            &pal,
-                            section.label(),
-                            section.label(),
-                            badge,
-                            selected,
-                        )
-                        .clicked()
-                        {
-                            state.pm_section = section;
-                        }
-                    }
+            ui.add_space(space::MD);
+            ui.label(
+                RichText::new("PROJECT TOOLS")
+                    .font(type_scale::technical())
+                    .color(pal.text_muted),
+            );
+            ui.add_space(4.0);
+            for (sec, ic) in [
+                (ProjectManagerSection::OpenGame, Icon::FolderOpen),
+                (ProjectManagerSection::ImportProject, Icon::Upload),
+                (ProjectManagerSection::DuplicateProject, Icon::Copy),
+                (ProjectManagerSection::RenameProject, Icon::Edit),
+                (ProjectManagerSection::AiConnections, Icon::Sparkles),
+            ] {
+                let active = state.pm_section == sec;
+                if sidebar_nav_item(ui, &pal, ic, sec.label(), None, active).clicked() {
+                    state.pm_section = sec;
+                }
+            }
 
-                    ui.add_space(10.0);
-                    render_nav_group_header(ui, &pal, "LIBRARY");
-                    for section in [
-                        ProjectManagerSection::ProjectTemplates,
-                        ProjectManagerSection::AssetLibrary,
-                        ProjectManagerSection::PluginManager,
-                    ] {
-                        let selected = state.pm_section == section;
-                        if nav_pill_button(
-                            ui,
-                            &pal,
-                            section.label(),
-                            section.label(),
-                            None,
-                            selected,
-                        )
-                        .clicked()
-                        {
-                            state.pm_section = section;
-                        }
-                    }
-
-                    ui.add_space(10.0);
-                    render_nav_group_header(ui, &pal, "STUDIO");
-                    for section in [
-                        ProjectManagerSection::EngineSettings,
-                        ProjectManagerSection::AiConnections,
-                        ProjectManagerSection::Documentation,
-                    ] {
-                        let selected = state.pm_section == section;
-                        if nav_pill_button(
-                            ui,
-                            &pal,
-                            section.label(),
-                            section.label(),
-                            None,
-                            selected,
-                        )
-                        .clicked()
-                        {
-                            state.pm_section = section;
-                        }
-                    }
-                });
-
+            // Bottom Utility Footer
             ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
-                let exit_btn = egui::Button::new(
-                    RichText::new("Exit Engine")
-                        .size(12.0)
-                        .color(pal.status_err),
-                )
-                .fill(Color32::from_rgba_unmultiplied(
-                    pal.status_err.r(),
-                    pal.status_err.g(),
-                    pal.status_err.b(),
-                    20,
-                ))
-                .stroke(Stroke::new(
-                    1.0,
-                    Color32::from_rgba_unmultiplied(
-                        pal.status_err.r(),
-                        pal.status_err.g(),
-                        pal.status_err.b(),
-                        80,
-                    ),
-                ))
-                .min_size(Vec2::new(220.0, 28.0));
-                if ui.add(exit_btn).clicked() {
+                ui.spacing_mut().item_spacing.y = 6.0;
+                if ghost_button(ui, &pal, Some(Icon::X), "Exit Engine").clicked() {
                     *exit_requested = true;
                 }
-                ui.add_space(5.0);
-                let theme_label = match state.theme_mode {
-                    crate::theme::EditorThemeMode::IndustrialDark => "Theme: Industrial Dark",
-                    crate::theme::EditorThemeMode::StudioLight => "Theme: Studio Light",
-                };
-                if ui
-                    .add(
-                        egui::Button::new(RichText::new(theme_label).size(11.5))
-                            .min_size(Vec2::new(220.0, 26.0)),
-                    )
-                    .clicked()
-                {
-                    state.theme_mode = match state.theme_mode {
-                        crate::theme::EditorThemeMode::IndustrialDark => {
-                            crate::theme::EditorThemeMode::StudioLight
-                        }
-                        crate::theme::EditorThemeMode::StudioLight => {
-                            crate::theme::EditorThemeMode::IndustrialDark
-                        }
+                ui.horizontal(|ui| {
+                    let theme_lbl = match state.theme_mode {
+                        EditorThemeMode::IndustrialDark => "Dark",
+                        EditorThemeMode::StudioLight => "Light",
                     };
-                }
+                    if secondary_button(ui, &pal, Some(Icon::Palette), theme_lbl).clicked() {
+                        state.theme_mode = match state.theme_mode {
+                            EditorThemeMode::IndustrialDark => EditorThemeMode::StudioLight,
+                            EditorThemeMode::StudioLight => EditorThemeMode::IndustrialDark,
+                        };
+                    }
+                    ui.label(
+                        RichText::new(format!("{:.0}%", state.ui_scale * 100.0))
+                            .font(type_scale::technical())
+                            .color(pal.text_muted),
+                    );
+                    if secondary_button(ui, &pal, None, "-").clicked() {
+                        state.ui_scale = (state.ui_scale - 0.1).clamp(0.85, 1.40);
+                    }
+                    if secondary_button(ui, &pal, None, "+").clicked() {
+                        state.ui_scale = (state.ui_scale + 0.1).clamp(0.85, 1.40);
+                    }
+                });
             });
         });
 
+    // Main Content Canvas (`#101114`)
     egui::CentralPanel::default()
-        .frame(Frame::new().fill(pal.bg).inner_margin(Margin::same(22)))
+        .frame(
+            Frame::new()
+                .fill(pal.bg)
+                .inner_margin(Margin::symmetric(28, 24)),
+        )
         .show(ui, |ui| {
-            // Top page header bar
-            ui.horizontal(|ui| {
-                ui.vertical(|ui| {
-                    ui.label(
-                        RichText::new(state.pm_section.label())
-                            .size(22.0)
-                            .strong()
-                            .color(pal.text_primary),
-                    );
-                    ui.label(
-                        RichText::new("Create, manage, validate, and launch standalone 3D game projects.")
-                            .size(12.0)
-                            .color(pal.text_secondary),
-                    );
-                });
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if state.pm_section != ProjectManagerSection::NewGame {
-                        let new_cta = egui::Button::new(
-                            RichText::new("+ New Game")
-                                .strong()
-                                .size(12.5)
-                                .color(Color32::from_rgb(12, 14, 18)),
-                        )
-                        .fill(pal.accent_primary)
-                        .corner_radius(CornerRadius::same(6))
-                        .min_size(Vec2::new(112.0, 30.0));
-                        if ui.add(new_cta).clicked() {
-                            state.pm_section = ProjectManagerSection::NewGame;
-                        }
-                    }
-                    ui.add_space(8.0);
-                    status_pill(ui, &state.status_banner, pal.accent_selection, 24);
-                });
-            });
+            // Top Page Header (except inside New Game wizard which renders its own stepper header)
+            if state.pm_section != ProjectManagerSection::NewGame {
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.label(
+                            RichText::new(state.pm_section.label())
+                                .font(type_scale::page_title())
+                                .color(pal.text_primary),
+                        );
+                        ui.label(
+                            RichText::new(section_subtitle(state.pm_section))
+                                .font(type_scale::body())
+                                .color(pal.text_secondary),
+                        );
+                    });
 
-            ui.add_space(10.0);
-            ui.separator();
-            ui.add_space(12.0);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = space::SM;
+                        if primary_button(ui, &pal, Some(Icon::Plus), "New Game").clicked() {
+                            state.pm_section = ProjectManagerSection::NewGame;
+                            state.wizard_step = NewGameStep::Template;
+                        }
+                        if secondary_button(ui, &pal, Some(Icon::FolderOpen), "Open Game").clicked()
+                        {
+                            state.pm_section = ProjectManagerSection::OpenGame;
+                        }
+                    });
+                });
+
+                ui.add_space(space::MD);
+                ui.separator();
+                ui.add_space(space::LG);
+            }
 
             ScrollArea::vertical().show(ui, |ui| match state.pm_section {
                 ProjectManagerSection::NewGame => render_new_game_wizard(ui, session, state),
                 ProjectManagerSection::OpenGame | ProjectManagerSection::ImportProject => {
                     render_open_import(ui, session, state)
                 }
-                ProjectManagerSection::RecentProjects | ProjectManagerSection::AllProjects => {
-                    render_recent_projects(ui, session, state)
-                }
+                ProjectManagerSection::Home
+                | ProjectManagerSection::RecentProjects
+                | ProjectManagerSection::AllProjects => render_projects_view(ui, session, state),
                 ProjectManagerSection::DuplicateProject => {
                     render_duplicate_project(ui, session, state)
                 }
                 ProjectManagerSection::RenameProject => render_rename_project(ui, session, state),
-                ProjectManagerSection::ProjectTemplates => render_templates_overview(ui, state),
+                ProjectManagerSection::ProjectTemplates => render_templates_gallery(ui, state),
                 ProjectManagerSection::AssetLibrary => {
-                    section_card(
-                        ui,
-                        &pal,
-                        Some("Global Asset Pipeline"),
-                        Some(pal.accent_selection),
-                        |ui| {
-                            ui.label("Indexes meshes, textures, audio clips, and Blender conversions across your projects.");
-                            ui.add_space(4.0);
-                            ui.label(
-                                RichText::new("Supported formats: .gltf, .glb, .obj, .png, .wav, .blend")
-                                    .color(pal.text_secondary),
-                            );
-                        },
-                    );
+                    render_asset_library_section(ui, session, state)
                 }
-                ProjectManagerSection::PluginManager => {
-                    section_card(
-                        ui,
-                        &pal,
-                        Some("Native Rust Plugins & Sandboxed Mods"),
-                        Some(pal.accent_primary),
-                        |ui| {
-                            ui.label("Native Rust plugins and sandboxed mods load per project with topological dependency ordering.");
-                            ui.add_space(6.0);
-                            status_pill(
-                                ui,
-                                &format!(
-                                    "Active Plugins: {}",
-                                    session.simulation.plugins.list_plugins().len()
-                                ),
-                                pal.status_ok,
-                                28,
-                            );
-                        },
-                    );
-                }
-                ProjectManagerSection::EngineSettings => {
-                    section_card(
-                        ui,
-                        &pal,
-                        Some("Studio Defaults & Runtime"),
-                        Some(pal.accent_primary),
-                        |ui| {
-                            ui.label(format!(
-                                "Default Projects Directory: {}",
-                                state.settings.default_projects_dir
-                            ));
-                            ui.add_space(6.0);
-                            ui.checkbox(&mut state.settings.vsync, "Enable VSync");
-                            ui.checkbox(
-                                &mut state.settings.enable_local_ipc,
-                                "Enable Local Loopback IPC (127.0.0.1)",
-                            );
-                            ui.checkbox(
-                                &mut state.settings.enable_drack_dev_bridge,
-                                "Enable Dev-Time Drack Knowledge Bridge",
-                            );
-                        },
-                    );
-                }
-                ProjectManagerSection::AiConnections => {
-                    section_card(
-                        ui,
-                        &pal,
-                        Some("Local AI & Automation Endpoints"),
-                        Some(pal.accent_selection),
-                        |ui| {
-                            ui.label("All automation endpoints bind strictly to local-only loopback or stdio.");
-                            ui.add_space(6.0);
-                            ui.monospace("CLI Binary:  dorex");
-                            ui.monospace("MCP Server:  dorex-mcp (JSON-RPC 2.0 over stdio)");
-                            ui.monospace(format!(
-                                "IPC Bridge:  ~/.local/state/aurex-engine/ipc.json (port {})",
-                                state.settings.ipc_port
-                            ));
-                        },
-                    );
-                }
-                ProjectManagerSection::Documentation => {
-                    section_card(
-                        ui,
-                        &pal,
-                        Some("Engine Architecture & Guides"),
-                        Some(pal.status_ok),
-                        |ui| {
-                            for doc in [
-                                "MASTER_SPEC.md",
-                                "ARCHITECTURE.md",
-                                "ENGINE_FEATURE_MATRIX.md",
-                                "API_REFERENCE.md",
-                                "MCP_TOOLS.md",
-                                "CLI_REFERENCE.md",
-                                "SCRIPTING_GUIDE.md",
-                                "BLUEPRINT_GUIDE.md",
-                                "NPC_ENGINE_GUIDE.md",
-                                "SIMULATION_ARCHITECTURE.md",
-                            ] {
-                                ui.monospace(format!("docs/{doc}"));
-                            }
-                        },
-                    );
-                }
+                ProjectManagerSection::PluginManager => render_plugin_manager(ui, session, state),
+                ProjectManagerSection::EngineSettings => render_engine_settings(ui, state),
+                ProjectManagerSection::AiConnections => render_ai_connections(ui, session, state),
+                ProjectManagerSection::Documentation => render_documentation(ui, state),
             });
         });
 }
 
-fn render_nav_group_header(ui: &mut Ui, pal: &AurexPalette, label: &str) {
-    ui.horizontal(|ui| {
-        ui.add_space(6.0);
-        ui.label(
-            RichText::new(label)
-                .size(9.5)
-                .strong()
-                .color(pal.text_muted),
-        );
-    });
-    ui.add_space(3.0);
+fn section_subtitle(sec: ProjectManagerSection) -> &'static str {
+    match sec {
+        ProjectManagerSection::Home => {
+            "Launch recent worlds, browse starter templates, or start a new standalone game project."
+        }
+        ProjectManagerSection::RecentProjects => {
+            "Recently opened standalone game projects on this workstation."
+        }
+        ProjectManagerSection::AllProjects => {
+            "All registered Dorex Engine projects with validation and management tools."
+        }
+        ProjectManagerSection::ProjectTemplates => {
+            "Twelve modular starter templates with zero hardcoded genre rules in the engine core."
+        }
+        ProjectManagerSection::AssetLibrary => {
+            "Shared meshes, textures, audio assets, and prefabs across your projects."
+        }
+        ProjectManagerSection::PluginManager => {
+            "Registered native Rust engine plugins, modules, and load order."
+        }
+        ProjectManagerSection::EngineSettings => {
+            "Appearance, DPI UI scale, rendering backend, and workstation defaults."
+        }
+        ProjectManagerSection::AiConnections => {
+            "Local MCP server, CLI automation, IPC socket, and Drack knowledge integration."
+        }
+        ProjectManagerSection::Documentation => {
+            "Keyboard shortcuts, architecture guide, and offline engine documentation."
+        }
+        _ => "Manage and configure your standalone Dorex Engine game projects.",
+    }
 }
 
+/// 4-Step Modern Project Creator (Template -> Configure -> Engine Modules -> Review & Create).
+#[allow(clippy::too_many_lines)]
 fn render_new_game_wizard(ui: &mut Ui, session: &mut EngineSession, state: &mut EditorUiState) {
     let pal = state.palette();
 
-    section_card(
-        ui,
-        &pal,
-        Some("1. Select Project Template"),
-        Some(pal.accent_primary),
-        |ui| {
-            egui::Grid::new("template_grid")
-                .num_columns(4)
-                .spacing([8.0, 8.0])
-                .show(ui, |ui| {
-                    for (idx, tmpl) in ProjectTemplateKind::all().iter().enumerate() {
-                        let selected = state.wizard.template == *tmpl;
-                        let accent = template_accent(*tmpl, &pal);
-                        let resp = segmented_pill(
-                            ui,
-                            &pal,
-                            tmpl.display_name(),
-                            tmpl.display_name(),
-                            selected,
-                            accent,
+    // Header + Stepper
+    ui.horizontal(|ui| {
+        ui.vertical(|ui| {
+            ui.label(
+                RichText::new("New Game Project")
+                    .font(type_scale::page_title())
+                    .color(pal.text_primary),
+            );
+            ui.label(
+                RichText::new(format!(
+                    "Step {} of 4  -  {}",
+                    state.wizard_step.index() + 1,
+                    state.wizard_step.label()
+                ))
+                .font(type_scale::body())
+                .color(pal.text_secondary),
+            );
+        });
+    });
+
+    ui.add_space(space::MD);
+
+    // Clean Horizontal 4-Step Progress Bar
+    Frame::new()
+        .fill(pal.panel)
+        .corner_radius(radius::MD)
+        .stroke(Stroke::new(1.0, pal.border))
+        .inner_margin(Margin::symmetric(12, 8))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal(|ui| {
+                let steps = NewGameStep::all();
+                let step_w = (ui.available_width() / steps.len() as f32)
+                    .floor()
+                    .max(140.0);
+                for step in steps {
+                    let idx = step.index();
+                    let cur = state.wizard_step.index();
+                    let is_active = *step == state.wizard_step;
+                    let is_done = idx < cur;
+
+                    let (rect, resp) =
+                        ui.allocate_exact_size(Vec2::new(step_w - 6.0, 28.0), Sense::click());
+                    let p = ui.painter();
+                    if is_active {
+                        p.rect_filled(rect, radius::SM, pal.selected_bg);
+                    } else if resp.hovered() {
+                        p.rect_filled(rect, radius::SM, pal.hover_bg);
+                    }
+
+                    let badge_center = Pos2::new(rect.left() + 16.0, rect.center().y);
+                    let badge_bg = if is_active {
+                        pal.accent
+                    } else if is_done {
+                        pal.success
+                    } else {
+                        pal.surface_elevated
+                    };
+                    p.circle_filled(badge_center, 9.0, badge_bg);
+                    if is_done {
+                        paint_icon(p, badge_center, 11.0, Icon::Check, Color32::WHITE);
+                    } else {
+                        p.text(
+                            badge_center,
+                            Align2::CENTER_CENTER,
+                            format!("{}", idx + 1),
+                            type_scale::technical(),
+                            if is_active {
+                                Color32::WHITE
+                            } else {
+                                pal.text_secondary
+                            },
                         );
-                        if resp.clicked() {
-                            state.wizard.template = *tmpl;
-                            match tmpl {
-                                ProjectTemplateKind::EmptyProject => {
-                                    state.wizard.starter_content = false;
-                                    state.wizard.living_world = false;
-                                    state.wizard.npc_engine = false;
-                                }
-                                ProjectTemplateKind::LivingWorld => {
-                                    state.wizard.living_world = true;
-                                    state.wizard.npc_engine = true;
-                                    state.wizard.terrain_worldgen = true;
-                                }
-                                ProjectTemplateKind::Multiplayer => {
-                                    state.wizard.network_mode = NetworkMode::Multiplayer;
-                                }
-                                _ => {}
-                            }
-                        }
-                        if (idx + 1) % 4 == 0 {
-                            ui.end_row();
-                        }
+                    }
+                    p.text(
+                        Pos2::new(rect.left() + 32.0, rect.center().y),
+                        Align2::LEFT_CENTER,
+                        step.label(),
+                        if is_active {
+                            type_scale::body_medium()
+                        } else {
+                            type_scale::body()
+                        },
+                        if is_active || is_done {
+                            pal.text_primary
+                        } else {
+                            pal.text_muted
+                        },
+                    );
+                    if resp.clicked() {
+                        state.wizard_step = *step;
+                    }
+                }
+            });
+        });
+
+    ui.add_space(space::LG);
+
+    // Step Body
+    match state.wizard_step {
+        NewGameStep::Template => render_wizard_step_template(ui, state, &pal),
+        NewGameStep::Configure => render_wizard_step_configure(ui, state, &pal),
+        NewGameStep::Modules => render_wizard_step_modules(ui, state, &pal),
+        NewGameStep::Review => render_wizard_step_review(ui, state, &pal),
+    }
+
+    ui.add_space(space::XL);
+    ui.separator();
+    ui.add_space(space::MD);
+
+    // Consistent Docked Footer: Cancel (left), Back + Next / Create Game (right)
+    ui.horizontal(|ui| {
+        if ghost_button(ui, &pal, None, "Cancel").clicked() {
+            state.pm_section = ProjectManagerSection::RecentProjects;
+            state.wizard_step = NewGameStep::Template;
+        }
+
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = space::SM;
+            match state.wizard_step {
+                NewGameStep::Review => {
+                    if primary_button(ui, &pal, Some(Icon::Check), "Create Game").clicked() {
+                        create_and_open_project(session, state);
+                    }
+                }
+                NewGameStep::Template => {
+                    if primary_button(ui, &pal, Some(Icon::ArrowRight), "Continue").clicked() {
+                        state.wizard_step = NewGameStep::Configure;
+                    }
+                }
+                NewGameStep::Configure => {
+                    if primary_button(ui, &pal, Some(Icon::ArrowRight), "Continue").clicked() {
+                        state.wizard_step = NewGameStep::Modules;
+                    }
+                }
+                NewGameStep::Modules => {
+                    if primary_button(ui, &pal, Some(Icon::ArrowRight), "Review").clicked() {
+                        state.wizard_step = NewGameStep::Review;
+                    }
+                }
+            }
+
+            if state.wizard_step != NewGameStep::Template
+                && secondary_button(ui, &pal, Some(Icon::ArrowLeft), "Back").clicked()
+            {
+                state.wizard_step = match state.wizard_step {
+                    NewGameStep::Template => NewGameStep::Template,
+                    NewGameStep::Configure => NewGameStep::Template,
+                    NewGameStep::Modules => NewGameStep::Configure,
+                    NewGameStep::Review => NewGameStep::Modules,
+                };
+            }
+        });
+    });
+}
+
+fn render_wizard_step_template(ui: &mut Ui, state: &mut EditorUiState, pal: &AurexPalette) {
+    let all = ProjectTemplateKind::all();
+    let avail_w = ui.available_width().max(520.0);
+    let cols: usize = if avail_w >= 900.0 {
+        4
+    } else if avail_w >= 640.0 {
+        3
+    } else {
+        2
+    };
+    let gap = space::MD;
+    let card_w = ((avail_w - gap * (cols.saturating_sub(1) as f32)) / cols as f32)
+        .floor()
+        .max(180.0);
+
+    for row in all.chunks(cols) {
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            for tmpl in row {
+                let selected = state.wizard.template == *tmpl;
+                let (rect, resp) = ui.allocate_exact_size(Vec2::new(card_w, 136.0), Sense::click());
+                let p = ui.painter();
+
+                let fill = if selected {
+                    pal.selected_bg
+                } else if resp.hovered() {
+                    pal.hover_bg
+                } else {
+                    pal.panel
+                };
+                p.rect_filled(rect, radius::MD, fill);
+
+                let prev_rect = Rect::from_min_size(rect.min, Vec2::new(rect.width(), 68.0));
+                paint_template_preview(p, prev_rect, icon_for_template(*tmpl), selected, pal);
+
+                p.rect_stroke(
+                    rect,
+                    radius::MD,
+                    Stroke::new(
+                        if selected { 1.5 } else { 1.0 },
+                        if selected { pal.accent } else { pal.border },
+                    ),
+                    egui::StrokeKind::Inside,
+                );
+
+                // Selected checkmark in top-right corner
+                if selected {
+                    let chk = Pos2::new(rect.right() - 14.0, rect.top() + 14.0);
+                    p.circle_filled(chk, 8.0, pal.accent);
+                    paint_icon(p, chk, 10.0, Icon::Check, Color32::WHITE);
+                }
+
+                p.text(
+                    Pos2::new(rect.left() + 12.0, prev_rect.bottom() + 16.0),
+                    Align2::LEFT_CENTER,
+                    tmpl.display_name(),
+                    type_scale::panel_title(),
+                    pal.text_primary,
+                );
+
+                let text_rect = Rect::from_min_max(
+                    Pos2::new(rect.left() + 12.0, prev_rect.bottom() + 28.0),
+                    Pos2::new(rect.right() - 10.0, rect.bottom() - 6.0),
+                );
+                let mut child = ui.new_child(egui::UiBuilder::new().max_rect(text_rect));
+                child.add(
+                    egui::Label::new(
+                        RichText::new(tmpl.summary())
+                            .font(type_scale::secondary())
+                            .color(pal.text_secondary),
+                    )
+                    .wrap(),
+                );
+
+                if resp.clicked() {
+                    state.wizard.template = *tmpl;
+                    apply_template_defaults(state, *tmpl);
+                }
+            }
+        });
+        ui.add_space(space::MD);
+    }
+}
+
+fn apply_template_defaults(state: &mut EditorUiState, tmpl: ProjectTemplateKind) {
+    match tmpl {
+        ProjectTemplateKind::EmptyProject => {
+            state.wizard.living_world = false;
+            state.wizard.npc_engine = false;
+            state.wizard.terrain_worldgen = false;
+            state.wizard.starter_content = false;
+            state.wizard.enabled_gameplay.clear();
+        }
+        ProjectTemplateKind::LivingWorld => {
+            state.wizard.living_world = true;
+            state.wizard.npc_engine = true;
+            state.wizard.terrain_worldgen = true;
+        }
+        ProjectTemplateKind::OpenWorld => {
+            state.wizard.terrain_worldgen = true;
+        }
+        ProjectTemplateKind::Multiplayer => {
+            state.wizard.network_mode = NetworkMode::Multiplayer;
+        }
+        ProjectTemplateKind::Survival => {
+            state
+                .wizard
+                .enabled_gameplay
+                .insert(GameplayModuleId::Inventory);
+            state
+                .wizard
+                .enabled_gameplay
+                .insert(GameplayModuleId::Crafting);
+            state
+                .wizard
+                .enabled_gameplay
+                .insert(GameplayModuleId::Survival);
+            state
+                .wizard
+                .enabled_gameplay
+                .insert(GameplayModuleId::Building);
+        }
+        ProjectTemplateKind::Rpg => {
+            state
+                .wizard
+                .enabled_gameplay
+                .insert(GameplayModuleId::Progression);
+            state
+                .wizard
+                .enabled_gameplay
+                .insert(GameplayModuleId::Quests);
+            state
+                .wizard
+                .enabled_gameplay
+                .insert(GameplayModuleId::Dialogue);
+            state
+                .wizard
+                .enabled_gameplay
+                .insert(GameplayModuleId::Combat);
+        }
+        _ => {}
+    }
+}
+
+fn render_wizard_step_configure(ui: &mut Ui, state: &mut EditorUiState, pal: &AurexPalette) {
+    let avail_w = ui.available_width().max(560.0);
+    let col_w = ((avail_w - space::LG) * 0.5).floor().max(260.0);
+
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = space::LG;
+
+        // Left Column: Project Identity & Storage
+        ui.vertical(|ui| {
+            ui.set_width(col_w);
+            surface_panel(ui, pal, Some("Project Details"), |ui| {
+                ui.spacing_mut().item_spacing.y = 10.0;
+                property_row(ui, pal, "Project Name", 116.0, |ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut state.wizard.game_name)
+                            .desired_width(ui.available_width()),
+                    );
+                });
+                property_row(ui, pal, "Location", 116.0, |ui| {
+                    let w = (ui.available_width() - 82.0).max(120.0);
+                    ui.add(egui::TextEdit::singleline(&mut state.wizard.location).desired_width(w));
+                    if secondary_button(ui, pal, Some(Icon::FolderOpen), "Browse").clicked()
+                        && let Some(dir) = rfd::FileDialog::new().pick_folder()
+                    {
+                        state.wizard.location = dir.display().to_string();
                     }
                 });
-            ui.add_space(6.0);
-            ui.label(
-                RichText::new(state.wizard.template.summary())
-                    .size(12.0)
-                    .color(pal.text_secondary),
-            );
-        },
-    );
+                property_row(ui, pal, "Description", 116.0, |ui| {
+                    ui.add(
+                        egui::TextEdit::multiline(&mut state.wizard.description)
+                            .desired_rows(3)
+                            .desired_width(ui.available_width())
+                            .hint_text("Short summary of your game project..."),
+                    );
+                });
+                property_row(ui, pal, "Project Icon", 116.0, |ui| {
+                    let w = (ui.available_width() - 82.0).max(120.0);
+                    ui.add(
+                        egui::TextEdit::singleline(&mut state.wizard.icon_path)
+                            .hint_text("Optional PNG/SVG path")
+                            .desired_width(w),
+                    );
+                    if secondary_button(ui, pal, Some(Icon::Image), "Pick").clicked()
+                        && let Some(file) = rfd::FileDialog::new().pick_file()
+                    {
+                        state.wizard.icon_path = file.display().to_string();
+                    }
+                });
+            });
+        });
 
-    ui.add_space(10.0);
-    section_card(
-        ui,
-        &pal,
-        Some("2. Project Metadata & Target Configuration"),
-        Some(pal.accent_selection),
-        |ui| {
-            egui::Grid::new("wizard_form")
-                .num_columns(2)
-                .spacing([14.0, 8.0])
-                .show(ui, |ui| {
-                    ui.label("Game Name");
-                    ui.text_edit_singleline(&mut state.wizard.game_name);
-                    ui.end_row();
-
-                    ui.label("Project Location");
-                    ui.horizontal(|ui| {
-                        ui.text_edit_singleline(&mut state.wizard.location);
-                        if ui.button("Browse...").clicked()
-                            && let Some(dir) = rfd::FileDialog::new().pick_folder()
-                        {
-                            state.wizard.location = dir.display().to_string();
-                        }
-                    });
-                    ui.end_row();
-
-                    ui.label("Description");
-                    ui.text_edit_singleline(&mut state.wizard.description);
-                    ui.end_row();
-
-                    ui.label("Project Icon (optional)");
-                    ui.text_edit_singleline(&mut state.wizard.icon_path);
-                    ui.end_row();
-
-                    ui.label("Target Platforms");
-                    ui.horizontal(|ui| {
-                        ui.checkbox(&mut state.wizard.target_linux, "Linux x64");
-                        ui.checkbox(&mut state.wizard.target_windows, "Windows x64");
-                    });
-                    ui.end_row();
-
-                    ui.label("Rendering Profile");
-                    egui::ComboBox::from_id_salt("wizard_render_profile")
+        // Right Column: Platforms, Rendering, Programming & VCS
+        ui.vertical(|ui| {
+            ui.set_width(col_w);
+            surface_panel(ui, pal, Some("Platform & Pipeline"), |ui| {
+                ui.spacing_mut().item_spacing.y = 10.0;
+                property_row(ui, pal, "Target Platforms", 128.0, |ui| {
+                    ui.checkbox(&mut state.wizard.target_linux, "Linux x64");
+                    ui.checkbox(&mut state.wizard.target_windows, "Windows x64");
+                });
+                property_row(ui, pal, "Rendering Profile", 128.0, |ui| {
+                    egui::ComboBox::from_id_salt("wiz_render_prof")
                         .selected_text(format!("{:?}", state.wizard.rendering_profile))
+                        .width(180.0)
                         .show_ui(ui, |ui| {
                             for p in [
                                 RenderingProfile::LowSpec,
                                 RenderingProfile::Balanced,
                                 RenderingProfile::High,
                                 RenderingProfile::Ultra,
-                                RenderingProfile::Headless,
                             ] {
                                 ui.selectable_value(
                                     &mut state.wizard.rendering_profile,
@@ -512,149 +725,330 @@ fn render_new_game_wizard(ui: &mut Ui, session: &mut EngineSession, state: &mut 
                                 );
                             }
                         });
-                    ui.end_row();
+                });
+                property_row(ui, pal, "Network Mode", 128.0, |ui| {
+                    egui::ComboBox::from_id_salt("wiz_net_mode")
+                        .selected_text(format!("{:?}", state.wizard.network_mode))
+                        .width(180.0)
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(
+                                &mut state.wizard.network_mode,
+                                NetworkMode::Singleplayer,
+                                "Singleplayer",
+                            );
+                            ui.selectable_value(
+                                &mut state.wizard.network_mode,
+                                NetworkMode::Multiplayer,
+                                "Multiplayer",
+                            );
+                        });
+                });
+                property_row(ui, pal, "Rust Scripting", 128.0, |ui| {
+                    toggle_switch(ui, pal, &mut state.wizard.rust_scripting);
+                });
+                property_row(ui, pal, "Visual Blueprints", 128.0, |ui| {
+                    toggle_switch(ui, pal, &mut state.wizard.visual_scripting);
+                });
+                property_row(ui, pal, "Starter Content", 128.0, |ui| {
+                    toggle_switch(ui, pal, &mut state.wizard.starter_content);
+                });
+                property_row(ui, pal, "Git Repository", 128.0, |ui| {
+                    toggle_switch(ui, pal, &mut state.wizard.git_integration);
+                });
+                property_row(ui, pal, "AI / MCP Bridge", 128.0, |ui| {
+                    toggle_switch(ui, pal, &mut state.wizard.ai_integration);
+                });
+            });
+        });
+    });
+}
 
-                    ui.label("Network Mode");
-                    ui.horizontal(|ui| {
-                        ui.radio_value(
-                            &mut state.wizard.network_mode,
-                            NetworkMode::Singleplayer,
-                            "Singleplayer",
-                        );
-                        ui.radio_value(
-                            &mut state.wizard.network_mode,
-                            NetworkMode::Multiplayer,
-                            "Multiplayer",
-                        );
+fn render_wizard_step_modules(ui: &mut Ui, state: &mut EditorUiState, pal: &AurexPalette) {
+    // Search & Category Filter Row
+    ui.horizontal(|ui| {
+        search_field(
+            ui,
+            pal,
+            &mut state.wizard_module_search,
+            "Search engine & gameplay modules...",
+            280.0,
+        );
+        ui.add_space(space::SM);
+        for cat in ["All", "Core Engine", "World & AI", "Gameplay"] {
+            let active = state.wizard_module_category == cat;
+            if active {
+                let _ = primary_button(ui, pal, None, cat);
+            } else if secondary_button(ui, pal, None, cat).clicked() {
+                state.wizard_module_category = cat.to_string();
+            }
+        }
+    });
+
+    ui.add_space(space::MD);
+    let q = state.wizard_module_search.trim().to_ascii_lowercase();
+    let cat_filter = state.wizard_module_category.as_str();
+
+    // Bounded scroll region so the Cancel / Back / Review footer stays pinned on screen
+    ScrollArea::vertical()
+        .id_salt("wizard_modules_scroll")
+        .max_height(460.0)
+        .show(ui, |ui| {
+            // Helper closure for clean module rows
+            let render_module_row = |ui: &mut Ui,
+                                     icon: Icon,
+                                     name: &str,
+                                     category: &str,
+                                     desc: &str,
+                                     deps: &str,
+                                     enabled: &mut bool| {
+                if cat_filter != "All" && cat_filter != category {
+                    return;
+                }
+                if !q.is_empty()
+                    && !name.to_ascii_lowercase().contains(&q)
+                    && !desc.to_ascii_lowercase().contains(&q)
+                {
+                    return;
+                }
+                Frame::new()
+                    .fill(pal.panel)
+                    .corner_radius(radius::MD)
+                    .stroke(Stroke::new(
+                        1.0,
+                        if *enabled { pal.accent } else { pal.border },
+                    ))
+                    .inner_margin(Margin::symmetric(12, 10))
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            let (ic_r, _) =
+                                ui.allocate_exact_size(Vec2::splat(30.0), Sense::hover());
+                            ui.painter()
+                                .rect_filled(ic_r, radius::SM, pal.surface_elevated);
+                            paint_icon(
+                                ui.painter(),
+                                ic_r.center(),
+                                16.0,
+                                icon,
+                                if *enabled {
+                                    pal.accent
+                                } else {
+                                    pal.text_secondary
+                                },
+                            );
+                            ui.add_space(6.0);
+                            ui.vertical(|ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(name)
+                                            .font(type_scale::panel_title())
+                                            .color(pal.text_primary),
+                                    );
+                                    semantic_badge(ui, pal, category, SemanticTone::Neutral);
+                                    semantic_badge(ui, pal, "Ready", SemanticTone::Success);
+                                });
+                                ui.label(
+                                    RichText::new(desc)
+                                        .font(type_scale::secondary())
+                                        .color(pal.text_secondary),
+                                );
+                                ui.label(
+                                    RichText::new(format!("Dependencies: {deps}"))
+                                        .font(type_scale::technical())
+                                        .color(pal.text_muted),
+                                );
+                            });
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                toggle_switch(ui, pal, enabled);
+                            });
+                        });
                     });
-                    ui.end_row();
-                });
-        },
-    );
+                ui.add_space(6.0);
+            };
 
-    ui.add_space(10.0);
-    section_card(
-        ui,
-        &pal,
-        Some("3. Engine Features & Optional Modules"),
-        Some(pal.status_ok),
-        |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.checkbox(&mut state.wizard.rust_scripting, "Rust Scripting");
-                ui.checkbox(&mut state.wizard.visual_scripting, "Visual Scripting");
-                ui.checkbox(&mut state.wizard.starter_content, "Starter Content");
-                ui.checkbox(&mut state.wizard.git_integration, "Git Integration");
-                ui.checkbox(&mut state.wizard.ai_integration, "AI Integration");
-                ui.checkbox(&mut state.wizard.living_world, "Living World Engine");
-                ui.checkbox(&mut state.wizard.npc_engine, "NPC Engine");
-                ui.checkbox(&mut state.wizard.terrain_worldgen, "Terrain & WorldGen");
-            });
+            render_module_row(
+                ui,
+                Icon::FileCode,
+                "Rust Scripting SDK",
+                "Core Engine",
+                "Native safe Rust custom components, lifecycle hooks, and zero-overhead scripting.",
+                "aurex-core, aurex-ecs",
+                &mut state.wizard.rust_scripting,
+            );
+            render_module_row(
+                ui,
+                Icon::GitBranch,
+                "Universal Visual Blueprints 2.0",
+                "Core Engine",
+                "Node-based flow control, math, collections, events, and entity messaging.",
+                "aurex-scripting",
+                &mut state.wizard.visual_scripting,
+            );
+            render_module_row(
+                ui,
+                Icon::Globe,
+                "Living World Global Simulation",
+                "World & AI",
+                "LOD-staggered background world clock, factions, caravans, offscreen raids, and persistence.",
+                "aurex-persistence",
+                &mut state.wizard.living_world,
+            );
+            render_module_row(
+                ui,
+                Icon::Brain,
+                "Autonomous NPC Engine & Brain",
+                "World & AI",
+                "Sensory perception without cheating, episodic memories, relationships, and utility AI.",
+                "Living World",
+                &mut state.wizard.npc_engine,
+            );
+            render_module_row(
+                ui,
+                Icon::Mountain,
+                "Terrain, Voxel Digging & World Generation",
+                "World & AI",
+                "Heightmap sculpting, procedural biome graphs, Spline3D roads, and hierarchical A* nav.",
+                "aurex-world",
+                &mut state.wizard.terrain_worldgen,
+            );
 
-            ui.add_space(6.0);
-            ui.collapsing("Optional Gameplay Modules (19 Toggleable Systems)", |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    for gm in GameplayModuleId::all() {
-                        let mut enabled = state.wizard.enabled_gameplay.contains(gm);
-                        if ui.checkbox(&mut enabled, gm.display_name()).changed() {
-                            if enabled {
-                                state.wizard.enabled_gameplay.insert(*gm);
-                            } else {
-                                state.wizard.enabled_gameplay.remove(gm);
-                            }
-                        }
-                    }
-                });
-            });
-        },
-    );
-
-    ui.add_space(14.0);
-    let create_btn = egui::Button::new(
-        RichText::new("Create Game Project")
-            .strong()
-            .size(13.5)
-            .color(Color32::from_rgb(10, 12, 16)),
-    )
-    .fill(pal.accent_primary)
-    .corner_radius(CornerRadius::same(7))
-    .min_size(Vec2::new(190.0, 38.0));
-
-    if ui.add(create_btn).clicked() {
-        let req = aurex_project::CreateProjectRequest {
-            name: state.wizard.game_name.clone(),
-            location: PathBuf::from(&state.wizard.location),
-            description: state.wizard.description.clone(),
-            icon_path: if state.wizard.icon_path.trim().is_empty() {
-                None
-            } else {
-                Some(state.wizard.icon_path.clone())
-            },
-            template: state.wizard.template,
-            target_platforms: state.wizard.to_platforms(),
-            rendering_profile: state.wizard.rendering_profile,
-            network_mode: state.wizard.network_mode,
-            modules: state.wizard.to_modules(),
-            starter_content: state.wizard.starter_content,
-            git_integration: state.wizard.git_integration,
-            ai_integration: state.wizard.ai_integration,
-        };
-        match session.context.project_manager.create_project(req) {
-            Ok((root, manifest)) => {
-                if let Err(err) = session.context.open_project_at(&root) {
-                    state.status_banner = format!("Created but open failed: {err}");
+            for gm in GameplayModuleId::all() {
+                let mut enabled = state.wizard.enabled_gameplay.contains(gm);
+                render_module_row(
+                    ui,
+                    Icon::Gamepad,
+                    gm.display_name(),
+                    "Gameplay",
+                    "Optional data-driven gameplay subsystem cleanly isolated from engine core.",
+                    "aurex-gameplay",
+                    &mut enabled,
+                );
+                if enabled {
+                    state.wizard.enabled_gameplay.insert(*gm);
                 } else {
-                    state.show_project_manager = false;
-                    state.active_workspace = WorkspaceKind::World;
-                    state.active_workspace_category = WorkspaceKind::World.category();
-                    state.status_banner = format!("Opened new project: {}", manifest.name);
-                    state.console_logs.push(format!(
-                        "Created project '{}' at {}",
-                        manifest.name,
-                        root.display()
-                    ));
+                    state.wizard.enabled_gameplay.remove(gm);
                 }
             }
-            Err(err) => {
-                state.status_banner = format!("Create failed: {err}");
+        });
+}
+
+fn render_wizard_step_review(ui: &mut Ui, state: &EditorUiState, pal: &AurexPalette) {
+    surface_panel(ui, pal, Some("Project Configuration Summary"), |ui| {
+        ui.spacing_mut().item_spacing.y = 8.0;
+        property_row(ui, pal, "Template", 150.0, |ui| {
+            ui.label(
+                RichText::new(state.wizard.template.display_name())
+                    .font(type_scale::body_medium())
+                    .color(pal.text_primary),
+            );
+        });
+        property_row(ui, pal, "Project Name", 150.0, |ui| {
+            ui.label(
+                RichText::new(&state.wizard.game_name)
+                    .font(type_scale::body_medium())
+                    .color(pal.text_primary),
+            );
+        });
+        property_row(ui, pal, "Directory", 150.0, |ui| {
+            ui.label(
+                RichText::new(&state.wizard.location)
+                    .font(type_scale::technical())
+                    .color(pal.text_secondary),
+            );
+        });
+        property_row(ui, pal, "Rendering Profile", 150.0, |ui| {
+            ui.label(format!("{:?}", state.wizard.rendering_profile));
+        });
+        property_row(ui, pal, "Network Mode", 150.0, |ui| {
+            ui.label(format!("{:?}", state.wizard.network_mode));
+        });
+        property_row(ui, pal, "Target Platforms", 150.0, |ui| {
+            let mut p = Vec::new();
+            if state.wizard.target_linux {
+                p.push("Linux x64");
             }
+            if state.wizard.target_windows {
+                p.push("Windows x64");
+            }
+            ui.label(p.join(", "));
+        });
+        property_row(ui, pal, "Optional Modules", 150.0, |ui| {
+            let mut mods = Vec::new();
+            if state.wizard.rust_scripting {
+                mods.push("Rust SDK");
+            }
+            if state.wizard.visual_scripting {
+                mods.push("Blueprints 2.0");
+            }
+            if state.wizard.living_world {
+                mods.push("Living World");
+            }
+            if state.wizard.npc_engine {
+                mods.push("NPC Engine");
+            }
+            if state.wizard.terrain_worldgen {
+                mods.push("Terrain & WorldGen");
+            }
+            for gm in &state.wizard.enabled_gameplay {
+                mods.push(gm.display_name());
+            }
+            if mods.is_empty() {
+                ui.label(
+                    RichText::new("Minimal Empty Core (Zero optional modules)")
+                        .color(pal.text_muted),
+                );
+            } else {
+                ui.label(mods.join("  |  "));
+            }
+        });
+    });
+}
+
+fn create_and_open_project(session: &mut EngineSession, state: &mut EditorUiState) {
+    let req = aurex_project::CreateProjectRequest {
+        name: state.wizard.game_name.clone(),
+        location: PathBuf::from(&state.wizard.location),
+        description: state.wizard.description.clone(),
+        template: state.wizard.template,
+        icon_path: if state.wizard.icon_path.trim().is_empty() {
+            None
+        } else {
+            Some(state.wizard.icon_path.clone())
+        },
+        target_platforms: state.wizard.to_platforms(),
+        rendering_profile: state.wizard.rendering_profile,
+        network_mode: state.wizard.network_mode,
+        modules: state.wizard.to_modules(),
+        starter_content: state.wizard.starter_content,
+        git_integration: state.wizard.git_integration,
+        ai_integration: state.wizard.ai_integration,
+    };
+    match session.context.project_manager.create_project(req) {
+        Ok((root, manifest)) => {
+            if let Err(err) = session.context.open_project_at(&root) {
+                state.status_banner = format!("Created but open failed: {err}");
+            } else {
+                state.show_project_manager = false;
+                state.wizard_step = NewGameStep::Template;
+                state.active_workspace = WorkspaceKind::World;
+                state.active_workspace_category = WorkspaceKind::World.category();
+                state.status_banner = format!("Opened {}", manifest.name);
+                state.console_logs.push(format!(
+                    "Created project '{}' at {}",
+                    manifest.name,
+                    root.display()
+                ));
+            }
+        }
+        Err(err) => {
+            state.status_banner = format!("Create failed: {err}");
         }
     }
 }
 
-fn render_open_import(ui: &mut Ui, session: &mut EngineSession, state: &mut EditorUiState) {
-    let pal = state.palette();
-    section_card(
-        ui,
-        &pal,
-        Some("Open Existing Dorex Project Folder"),
-        Some(pal.accent_selection),
-        |ui| {
-            ui.horizontal(|ui| {
-                ui.label("Project Directory:");
-                ui.text_edit_singleline(&mut state.open_path_input);
-                if ui.button("Browse...").clicked()
-                    && let Some(dir) = rfd::FileDialog::new().pick_folder()
-                {
-                    state.open_path_input = dir.display().to_string();
-                }
-                if ui.button("Open Project").clicked() {
-                    let path = PathBuf::from(&state.open_path_input);
-                    match session.context.open_project_at(&path) {
-                        Ok(()) => {
-                            state.show_project_manager = false;
-                            state.status_banner = format!("Opened {}", path.display());
-                        }
-                        Err(err) => {
-                            state.status_banner = format!("Failed to open: {err}");
-                        }
-                    }
-                }
-            });
-        },
-    );
-}
-
-fn render_recent_projects(ui: &mut Ui, session: &mut EngineSession, state: &mut EditorUiState) {
+/// Modern neutral Project Grid / List view (`Home`, `Recent Projects`, `All Projects`).
+#[allow(clippy::too_many_lines)]
+fn render_projects_view(ui: &mut Ui, session: &mut EngineSession, state: &mut EditorUiState) {
     let pal = state.palette();
     let mut entries = session
         .context
@@ -663,87 +1057,90 @@ fn render_recent_projects(ui: &mut Ui, session: &mut EngineSession, state: &mut 
         .map(|r| r.recent)
         .unwrap_or_default();
 
-    // Filter, Search & Sort Control Bar
-    section_card(ui, &pal, None, None, |ui| {
-        ui.horizontal_wrapped(|ui| {
-            ui.label(
-                RichText::new("Filter:")
-                    .size(11.5)
-                    .color(pal.text_secondary),
-            );
-            ui.add(
-                egui::TextEdit::singleline(&mut state.pm_search)
-                    .hint_text("Search projects by name or path...")
-                    .desired_width(240.0),
-            );
-            ui.separator();
-            ui.label(RichText::new("Sort:").size(11.5).color(pal.text_secondary));
-            egui::ComboBox::from_id_salt("pm_sort_combo")
-                .selected_text(state.pm_sort.label())
-                .show_ui(ui, |ui| {
-                    for mode in [
-                        ProjectSortMode::NameAsc,
-                        ProjectSortMode::NameDesc,
-                        ProjectSortMode::Template,
-                    ] {
-                        ui.selectable_value(&mut state.pm_sort, mode, mode.label());
-                    }
-                });
-            ui.separator();
-            if segmented_pill(
+    // Clean Filter & Sort Control Bar
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = space::SM;
+        search_field(
+            ui,
+            &pal,
+            &mut state.pm_search,
+            "Search projects by name or path...",
+            280.0,
+        );
+
+        egui::ComboBox::from_id_salt("pm_sort_combo")
+            .selected_text(format!("Sort: {}", state.pm_sort.label()))
+            .width(148.0)
+            .show_ui(ui, |ui| {
+                for mode in [
+                    ProjectSortMode::LastOpened,
+                    ProjectSortMode::NameAsc,
+                    ProjectSortMode::NameDesc,
+                    ProjectSortMode::Template,
+                ] {
+                    ui.selectable_value(&mut state.pm_sort, mode, mode.label());
+                }
+            });
+
+        egui::ComboBox::from_id_salt("pm_template_filter")
+            .selected_text(
+                state
+                    .pm_filter_template
+                    .map_or("All Templates", |t| t.display_name()),
+            )
+            .width(136.0)
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut state.pm_filter_template, None, "All Templates");
+                for t in ProjectTemplateKind::all() {
+                    ui.selectable_value(&mut state.pm_filter_template, Some(*t), t.display_name());
+                }
+            });
+
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if icon_button(
                 ui,
                 &pal,
-                "pm_filter_all",
-                "All",
-                state.pm_filter_template.is_none(),
-                pal.accent_selection,
+                Icon::List,
+                state.pm_view_mode == ViewDisplayMode::List,
+                "Compact List View",
             )
             .clicked()
             {
-                state.pm_filter_template = None;
+                state.pm_view_mode = ViewDisplayMode::List;
             }
-            for tmpl in [
-                ProjectTemplateKind::LivingWorld,
-                ProjectTemplateKind::EmptyProject,
-                ProjectTemplateKind::OpenWorld,
-                ProjectTemplateKind::FirstPerson,
-            ] {
-                let active = state.pm_filter_template == Some(tmpl);
-                let accent = template_accent(tmpl, &pal);
-                if segmented_pill(
-                    ui,
-                    &pal,
-                    tmpl.display_name(),
-                    tmpl.display_name(),
-                    active,
-                    accent,
-                )
-                .clicked()
-                {
-                    state.pm_filter_template = if active { None } else { Some(tmpl) };
-                }
+            if icon_button(
+                ui,
+                &pal,
+                Icon::Grid,
+                state.pm_view_mode == ViewDisplayMode::Grid,
+                "Card Grid View",
+            )
+            .clicked()
+            {
+                state.pm_view_mode = ViewDisplayMode::Grid;
             }
         });
     });
 
-    ui.add_space(10.0);
+    ui.add_space(space::LG);
 
-    let query = state.pm_search.trim().to_ascii_lowercase();
+    let q = state.pm_search.trim().to_ascii_lowercase();
     entries.retain(|e| {
-        let matches_q = query.is_empty()
-            || e.name.to_ascii_lowercase().contains(&query)
+        let m_q = q.is_empty()
+            || e.name.to_ascii_lowercase().contains(&q)
             || e.path
                 .display()
                 .to_string()
                 .to_ascii_lowercase()
-                .contains(&query);
-        let matches_tmpl = state
-            .pm_filter_template
-            .is_none_or(|wanted| e.template == wanted);
-        matches_q && matches_tmpl
+                .contains(&q);
+        let m_t = state.pm_filter_template.is_none_or(|t| e.template == t);
+        m_q && m_t
     });
 
     match state.pm_sort {
+        ProjectSortMode::LastOpened => {
+            entries.sort_by_key(|a| std::cmp::Reverse(a.last_opened_unix_secs));
+        }
         ProjectSortMode::NameAsc => {
             entries.sort_by(|a, b| {
                 a.name
@@ -769,319 +1166,541 @@ fn render_recent_projects(ui: &mut Ui, session: &mut EngineSession, state: &mut 
     }
 
     if entries.is_empty() {
-        section_card(
+        if empty_state(
             ui,
             &pal,
-            Some("No Matching Projects"),
-            Some(pal.text_muted),
-            |ui| {
-                ui.label("Create a new standalone game project with '+ New Game' or clear your search filters.");
-            },
-        );
+            Icon::FolderKanban,
+            "No game projects found",
+            "Create a standalone game project using any of the 12 modular templates, or clear active search filters.",
+            Some("Create New Game"),
+        ) {
+            state.pm_section = ProjectManagerSection::NewGame;
+            state.wizard_step = NewGameStep::Template;
+        }
         return;
     }
 
-    // Two-column visual project cards grid
-    let avail_w = ui.available_width().max(420.0);
-    let cols: usize = if avail_w >= 820.0 { 2 } else { 1 };
-    let gap = 12.0;
-    let card_w = ((avail_w - gap * (cols.saturating_sub(1) as f32)) / cols as f32)
-        .floor()
-        .max(320.0);
-    let inner_w = (card_w - 30.0).max(260.0);
+    match state.pm_view_mode {
+        ViewDisplayMode::Grid => {
+            let avail_w = ui.available_width().max(480.0);
+            let cols: usize = if avail_w >= 880.0 {
+                3
+            } else if avail_w >= 580.0 {
+                2
+            } else {
+                1
+            };
+            let gap = space::LG;
+            let card_w = ((avail_w - gap * (cols.saturating_sub(1) as f32)) / cols as f32)
+                .floor()
+                .max(260.0);
+            let inner_w = (card_w - 2.0).max(240.0);
 
-    for row in entries.chunks(cols) {
-        ui.horizontal_top(|ui| {
-            ui.spacing_mut().item_spacing.x = gap;
-            for entry in row {
-                let accent = template_accent(entry.template, &pal);
-                let card_id = ui.make_persistent_id(&entry.path);
-                let hovered_prev = ui
-                    .ctx()
-                    .memory(|m| m.data.get_temp::<bool>(card_id).unwrap_or(false));
-                let hover_t = animate_hover(ui, card_id.with("anim"), hovered_prev);
-                let border_col = lerp_color(pal.border_subtle, accent, hover_t * 0.75);
-
-                let resp = Frame::new()
-                    .fill(lerp_color(
-                        pal.surface_card,
-                        pal.surface_elevated,
-                        hover_t * 0.5,
-                    ))
-                    .corner_radius(CornerRadius::same(10))
-                    .stroke(Stroke::new(1.0, border_col))
-                    .inner_margin(Margin::same(14))
-                    .show(ui, |ui| {
-                        ui.vertical(|ui| {
-                            ui.set_width(inner_w);
-                            ui.set_max_width(inner_w);
-                            ui.horizontal(|ui| {
-                                // Project monogram badge thumbnail
-                                let (thumb_rect, _) =
-                                    ui.allocate_exact_size(Vec2::new(42.0, 42.0), Sense::hover());
-                                let p = ui.painter();
-                                let soft_fill = Color32::from_rgba_unmultiplied(
-                                    accent.r(),
-                                    accent.g(),
-                                    accent.b(),
-                                    32,
-                                );
-                                p.rect_filled(thumb_rect, CornerRadius::same(8), soft_fill);
-                                p.rect_stroke(
-                                    thumb_rect,
-                                    CornerRadius::same(8),
-                                    Stroke::new(1.2, accent),
-                                    egui::StrokeKind::Inside,
-                                );
-                                let initials: String = entry
-                                    .name
-                                    .split_whitespace()
-                                    .filter_map(|w| w.chars().next())
-                                    .take(2)
-                                    .collect::<String>()
-                                    .to_ascii_uppercase();
-                                p.text(
-                                    thumb_rect.center(),
-                                    Align2::CENTER_CENTER,
-                                    if initials.is_empty() { "DX" } else { &initials },
-                                    FontId::proportional(15.0),
-                                    accent,
-                                );
-
-                                ui.add_space(6.0);
+            for row in entries.chunks(cols) {
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
+                    for entry in row {
+                        let resp = Frame::new()
+                            .fill(pal.panel)
+                            .corner_radius(radius::MD)
+                            .stroke(Stroke::new(1.0, pal.border))
+                            .inner_margin(Margin::same(0))
+                            .show(ui, |ui| {
                                 ui.vertical(|ui| {
-                                    ui.set_max_width((inner_w - 58.0).max(160.0));
-                                    ui.horizontal(|ui| {
-                                        ui.label(
-                                            RichText::new(&entry.name)
-                                                .strong()
-                                                .size(15.0)
-                                                .color(pal.text_primary),
-                                        );
-                                        status_pill(ui, entry.template.display_name(), accent, 28);
-                                    });
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(entry.path.display().to_string())
-                                                .size(11.0)
-                                                .color(pal.text_muted),
-                                        )
-                                        .truncate(),
+                                    ui.set_width(inner_w);
+                                    ui.set_max_width(inner_w);
+
+                                    // Clean dark vector preview banner (zero neon or loud color bars)
+                                    let (prev_rect, prev_resp) = ui.allocate_exact_size(
+                                        Vec2::new(inner_w, 92.0),
+                                        Sense::click(),
                                     );
+                                    paint_template_preview(
+                                        ui.painter(),
+                                        prev_rect,
+                                        icon_for_template(entry.template),
+                                        prev_resp.hovered(),
+                                        &pal,
+                                    );
+                                    // Engine version mono badge in bottom-right of preview
+                                    ui.painter().text(
+                                        Pos2::new(prev_rect.right() - 10.0, prev_rect.bottom() - 10.0),
+                                        Align2::RIGHT_BOTTOM,
+                                        format!("v{}", env!("CARGO_PKG_VERSION")),
+                                        type_scale::technical(),
+                                        pal.text_muted,
+                                    );
+                                    if prev_resp.clicked() {
+                                        open_project_entry(session, state, &entry.path, &entry.name);
+                                    }
+
+                                    // Metadata & Action Footer
+                                    Frame::new()
+                                        .inner_margin(Margin::symmetric(14, 12))
+                                        .show(ui, |ui| {
+                                            ui.set_width((inner_w - 28.0).max(180.0));
+                                            ui.horizontal(|ui| {
+                                                ui.label(
+                                                    RichText::new(&entry.name)
+                                                        .font(type_scale::panel_title())
+                                                        .color(pal.text_primary),
+                                                );
+                                                ui.with_layout(
+                                                    Layout::right_to_left(Align::Center),
+                                                    |ui| {
+                                                        semantic_badge(
+                                                            ui,
+                                                            &pal,
+                                                            entry.template.display_name(),
+                                                            SemanticTone::Neutral,
+                                                        );
+                                                    },
+                                                );
+                                            });
+                                            ui.add_space(4.0);
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(entry.path.display().to_string())
+                                                        .font(type_scale::technical())
+                                                        .color(pal.text_muted),
+                                                )
+                                                .truncate(),
+                                            );
+                                            ui.add_space(10.0);
+                                            ui.horizontal(|ui| {
+                                                ui.label(
+                                                    RichText::new(format_unix_relative(
+                                                        entry.last_opened_unix_secs,
+                                                    ))
+                                                    .font(type_scale::secondary())
+                                                    .color(pal.text_muted),
+                                                );
+                                                ui.with_layout(
+                                                    Layout::right_to_left(Align::Center),
+                                                    |ui| {
+                                                        ui.menu_button("...", |ui| {
+                                                            if ui.button("Open in Editor").clicked()
+                                                            {
+                                                                open_project_entry(
+                                                                    session,
+                                                                    state,
+                                                                    &entry.path,
+                                                                    &entry.name,
+                                                                );
+                                                                ui.close();
+                                                            }
+                                                            if ui.button("Validate Manifest").clicked()
+                                                            {
+                                                                validate_project_entry(
+                                                                    session,
+                                                                    state,
+                                                                    &entry.path,
+                                                                    &entry.name,
+                                                                );
+                                                                ui.close();
+                                                            }
+                                                            if ui.button("Duplicate...").clicked() {
+                                                                state.duplicate_source_input =
+                                                                    entry.path.display().to_string();
+                                                                state.duplicate_name_input =
+                                                                    format!("{} Copy", entry.name);
+                                                                state.pm_section =
+                                                                    ProjectManagerSection::DuplicateProject;
+                                                                ui.close();
+                                                            }
+                                                            if ui.button("Rename...").clicked() {
+                                                                state.rename_path_input =
+                                                                    entry.path.display().to_string();
+                                                                state.rename_name_input =
+                                                                    entry.name.clone();
+                                                                state.pm_section =
+                                                                    ProjectManagerSection::RenameProject;
+                                                                ui.close();
+                                                            }
+                                                            ui.separator();
+                                                            if ui
+                                                                .button(
+                                                                    RichText::new("Delete Project")
+                                                                        .color(pal.error),
+                                                                )
+                                                                .clicked()
+                                                            {
+                                                                state.delete_confirm_path =
+                                                                    Some(entry.path.clone());
+                                                                ui.close();
+                                                            }
+                                                        });
+                                                        if secondary_button(ui, &pal, None, "Open")
+                                                            .clicked()
+                                                        {
+                                                            open_project_entry(
+                                                                session,
+                                                                state,
+                                                                &entry.path,
+                                                                &entry.name,
+                                                            );
+                                                        }
+                                                    },
+                                                );
+                                            });
+
+                                            // Inline safe delete confirmation bar
+                                            if state.delete_confirm_path.as_ref() == Some(&entry.path)
+                                            {
+                                                ui.add_space(8.0);
+                                                ui.horizontal(|ui| {
+                                                    if danger_button(
+                                                        ui,
+                                                        &pal,
+                                                        Some(Icon::Trash),
+                                                        "Confirm Delete",
+                                                    )
+                                                    .clicked()
+                                                    {
+                                                        let resp =
+                                                            session.execute(CommandRequest {
+                                                                command_id: "project.delete".into(),
+                                                                params: json!({
+                                                                    "path": entry.path.display().to_string(),
+                                                                    "confirm": true,
+                                                                }),
+                                                                dry_run: false,
+                                                                agent_id: None,
+                                                                transaction_id: None,
+                                                            });
+                                                        state.delete_confirm_path = None;
+                                                        state.status_banner = if resp.ok {
+                                                            format!("Deleted '{}'", entry.name)
+                                                        } else {
+                                                            "Delete failed".to_string()
+                                                        };
+                                                    }
+                                                    if ghost_button(ui, &pal, None, "Cancel")
+                                                        .clicked()
+                                                    {
+                                                        state.delete_confirm_path = None;
+                                                    }
+                                                });
+                                            }
+                                        });
                                 });
                             });
-
-                            ui.add_space(10.0);
-                            ui.separator();
-                            ui.add_space(6.0);
-
-                            ui.allocate_ui_with_layout(
-                                Vec2::new(inner_w, 26.0),
-                                Layout::left_to_right(Align::Center),
-                                |ui| {
-                                    let open_btn = egui::Button::new(
-                                        RichText::new("Open Studio")
-                                            .strong()
-                                            .size(12.0)
-                                            .color(Color32::from_rgb(10, 12, 16)),
-                                    )
-                                    .fill(pal.accent_primary)
-                                    .corner_radius(CornerRadius::same(5));
-                                    if ui.add(open_btn).clicked() {
-                                        match session.context.open_project_at(&entry.path) {
-                                            Ok(()) => {
-                                                state.show_project_manager = false;
-                                                state.status_banner =
-                                                    format!("Opened {}", entry.name);
-                                            }
-                                            Err(err) => {
-                                                state.status_banner = format!("Open error: {err}");
-                                            }
-                                        }
-                                    }
-                                    if ui.button("Validate").clicked() {
-                                        match session
-                                            .context
-                                            .project_manager
-                                            .validate_project(&entry.path)
-                                        {
-                                            Ok(issues) => {
-                                                if issues.is_empty() {
-                                                    state.status_banner = format!(
-                                                        "Project '{}' validated cleanly.",
-                                                        entry.name
-                                                    );
-                                                } else {
-                                                    state.status_banner = format!(
-                                                        "Validation notes: {}",
-                                                        issues.join("; ")
-                                                    );
-                                                }
-                                            }
-                                            Err(err) => {
-                                                state.status_banner =
-                                                    format!("Validate error: {err}");
-                                            }
-                                        }
-                                    }
-
-                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        let confirming =
-                                            state.delete_confirm_path.as_ref() == Some(&entry.path);
-                                        if confirming {
-                                            if ui
-                                                .add(
-                                                    egui::Button::new(
-                                                        RichText::new("Confirm Delete")
-                                                            .color(Color32::WHITE),
-                                                    )
-                                                    .fill(pal.status_err),
-                                                )
-                                                .clicked()
-                                            {
-                                                let resp = session.execute(CommandRequest {
-                                                    command_id: "project.delete".into(),
-                                                    params: json!({
-                                                        "path": entry.path.display().to_string(),
-                                                        "confirm": true,
-                                                    }),
-                                                    dry_run: false,
-                                                    agent_id: None,
-                                                    transaction_id: None,
-                                                });
-                                                state.delete_confirm_path = None;
-                                                state.status_banner = if resp.ok {
-                                                    format!("Deleted project '{}'", entry.name)
-                                                } else {
-                                                    resp.error.map_or_else(
-                                                        || "Delete failed".to_string(),
-                                                        |e| e.message,
-                                                    )
-                                                };
-                                            }
-                                            if ui.button("Cancel").clicked() {
-                                                state.delete_confirm_path = None;
-                                            }
-                                        } else if ui
-                                            .button(RichText::new("Delete").color(pal.text_muted))
-                                            .clicked()
-                                        {
-                                            state.delete_confirm_path = Some(entry.path.clone());
-                                        }
-                                    });
-                                },
+                        if resp.response.hovered() {
+                            ui.painter().rect_stroke(
+                                resp.response.rect,
+                                radius::MD,
+                                Stroke::new(1.0, pal.accent),
+                                egui::StrokeKind::Inside,
                             );
-                        });
-                    });
-
-                // Paint top accent bar inside card edge
-                let rect = resp.response.rect;
-                let bar = Rect::from_min_size(
-                    Pos2::new(rect.left() + 10.0, rect.top() + 1.0),
-                    Vec2::new(rect.width() - 20.0, 2.0),
-                );
-                ui.painter().rect_filled(bar, 1.0, accent);
-                ui.ctx().memory_mut(|m| {
-                    m.data.insert_temp(card_id, resp.response.hovered());
+                        }
+                    }
                 });
+                ui.add_space(space::LG);
+            }
+        }
+        ViewDisplayMode::List => {
+            Frame::new()
+                .fill(pal.panel)
+                .corner_radius(radius::MD)
+                .stroke(Stroke::new(1.0, pal.border))
+                .inner_margin(Margin::same(6))
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    for entry in &entries {
+                        ui.horizontal(|ui| {
+                            let (ic_r, _) =
+                                ui.allocate_exact_size(Vec2::splat(28.0), Sense::hover());
+                            ui.painter()
+                                .rect_filled(ic_r, radius::SM, pal.surface_elevated);
+                            paint_icon(
+                                ui.painter(),
+                                ic_r.center(),
+                                15.0,
+                                icon_for_template(entry.template),
+                                pal.text_secondary,
+                            );
+                            ui.vertical(|ui| {
+                                ui.label(
+                                    RichText::new(&entry.name)
+                                        .font(type_scale::body_medium())
+                                        .color(pal.text_primary),
+                                );
+                                ui.label(
+                                    RichText::new(entry.path.display().to_string())
+                                        .font(type_scale::technical())
+                                        .color(pal.text_muted),
+                                );
+                            });
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if secondary_button(ui, &pal, None, "Open").clicked() {
+                                    open_project_entry(session, state, &entry.path, &entry.name);
+                                }
+                                semantic_badge(
+                                    ui,
+                                    &pal,
+                                    entry.template.display_name(),
+                                    SemanticTone::Neutral,
+                                );
+                            });
+                        });
+                        ui.separator();
+                    }
+                });
+        }
+    }
+}
+
+fn open_project_entry(
+    session: &mut EngineSession,
+    state: &mut EditorUiState,
+    path: &std::path::Path,
+    name: &str,
+) {
+    match session.context.open_project_at(path) {
+        Ok(()) => {
+            state.show_project_manager = false;
+            state.status_banner = format!("Opened {name}");
+        }
+        Err(err) => {
+            state.status_banner = format!("Open error: {err}");
+        }
+    }
+}
+
+fn validate_project_entry(
+    session: &mut EngineSession,
+    state: &mut EditorUiState,
+    path: &std::path::Path,
+    name: &str,
+) {
+    match session.context.project_manager.validate_project(path) {
+        Ok(issues) if issues.is_empty() => {
+            state.status_banner = format!("Project '{name}' validated cleanly.");
+        }
+        Ok(issues) => {
+            state.status_banner = format!("Validation notes: {}", issues.join("; "));
+        }
+        Err(err) => {
+            state.status_banner = format!("Validation error: {err}");
+        }
+    }
+}
+
+fn render_open_import(ui: &mut Ui, session: &mut EngineSession, state: &mut EditorUiState) {
+    let pal = state.palette();
+    surface_panel(ui, &pal, Some("Open Existing Project Folder"), |ui| {
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("Project Directory")
+                    .font(type_scale::secondary())
+                    .color(pal.text_secondary),
+            );
+            ui.add(
+                egui::TextEdit::singleline(&mut state.open_path_input)
+                    .desired_width(380.0)
+                    .hint_text("/path/to/project"),
+            );
+            if secondary_button(ui, &pal, Some(Icon::FolderOpen), "Browse").clicked()
+                && let Some(dir) = rfd::FileDialog::new().pick_folder()
+            {
+                state.open_path_input = dir.display().to_string();
+            }
+            if primary_button(ui, &pal, Some(Icon::ArrowRight), "Open Project").clicked() {
+                let path = PathBuf::from(&state.open_path_input);
+                open_project_entry(session, state, &path, &state.open_path_input.clone());
             }
         });
-        ui.add_space(10.0);
-    }
+    });
 }
 
 fn render_duplicate_project(ui: &mut Ui, session: &mut EngineSession, state: &mut EditorUiState) {
     let pal = state.palette();
-    section_card(
-        ui,
-        &pal,
-        Some("Duplicate Project"),
-        Some(pal.accent_primary),
-        |ui| {
-            ui.label("Source Project Folder:");
-            ui.text_edit_singleline(&mut state.duplicate_source_input);
-            ui.label("Destination Parent Folder:");
-            ui.text_edit_singleline(&mut state.duplicate_dest_input);
-            ui.label("New Project Name:");
-            ui.text_edit_singleline(&mut state.duplicate_name_input);
-            ui.add_space(6.0);
-            if ui.button("Duplicate Project").clicked() {
-                let resp = session.execute(CommandRequest {
-                    command_id: "project.duplicate".into(),
-                    params: json!({
-                        "source": state.duplicate_source_input,
-                        "dest_parent": state.duplicate_dest_input,
-                        "new_name": state.duplicate_name_input,
-                    }),
-                    dry_run: false,
-                    agent_id: None,
-                    transaction_id: None,
-                });
-                state.status_banner = if resp.ok {
-                    "Project duplicated".to_string()
-                } else {
-                    format!("Duplicate failed: {:?}", resp.error)
-                };
-            }
-        },
-    );
+    surface_panel(ui, &pal, Some("Duplicate Project"), |ui| {
+        ui.spacing_mut().item_spacing.y = 8.0;
+        property_row(ui, &pal, "Source Path", 130.0, |ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut state.duplicate_source_input).desired_width(360.0),
+            );
+        });
+        property_row(ui, &pal, "Destination Folder", 130.0, |ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut state.duplicate_dest_input).desired_width(360.0),
+            );
+        });
+        property_row(ui, &pal, "New Name", 130.0, |ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut state.duplicate_name_input).desired_width(240.0),
+            );
+        });
+        ui.add_space(6.0);
+        if primary_button(ui, &pal, Some(Icon::Copy), "Duplicate Project").clicked() {
+            let resp = session.execute(CommandRequest {
+                command_id: "project.duplicate".into(),
+                params: json!({
+                    "source": state.duplicate_source_input,
+                    "destination_parent": state.duplicate_dest_input,
+                    "new_name": state.duplicate_name_input,
+                }),
+                dry_run: false,
+                agent_id: None,
+                transaction_id: None,
+            });
+            state.status_banner = if resp.ok {
+                "Project duplicated cleanly.".to_string()
+            } else {
+                "Duplicate failed.".to_string()
+            };
+        }
+    });
 }
 
 fn render_rename_project(ui: &mut Ui, session: &mut EngineSession, state: &mut EditorUiState) {
     let pal = state.palette();
-    section_card(
+    surface_panel(ui, &pal, Some("Rename Project"), |ui| {
+        ui.spacing_mut().item_spacing.y = 8.0;
+        property_row(ui, &pal, "Project Path", 120.0, |ui| {
+            ui.add(egui::TextEdit::singleline(&mut state.rename_path_input).desired_width(360.0));
+        });
+        property_row(ui, &pal, "New Name", 120.0, |ui| {
+            ui.add(egui::TextEdit::singleline(&mut state.rename_name_input).desired_width(240.0));
+        });
+        ui.add_space(6.0);
+        if primary_button(ui, &pal, Some(Icon::Check), "Rename Project").clicked() {
+            let resp = session.execute(CommandRequest {
+                command_id: "project.rename".into(),
+                params: json!({
+                    "path": state.rename_path_input,
+                    "new_name": state.rename_name_input,
+                }),
+                dry_run: false,
+                agent_id: None,
+                transaction_id: None,
+            });
+            state.status_banner = if resp.ok {
+                "Project renamed.".to_string()
+            } else {
+                "Rename failed.".to_string()
+            };
+        }
+    });
+}
+
+fn render_templates_gallery(ui: &mut Ui, state: &mut EditorUiState) {
+    let pal = state.palette();
+    render_wizard_step_template(ui, state, &pal);
+    ui.add_space(space::SM);
+    if primary_button(ui, &pal, Some(Icon::ArrowRight), "Use Selected Template").clicked() {
+        state.pm_section = ProjectManagerSection::NewGame;
+        state.wizard_step = NewGameStep::Configure;
+    }
+}
+
+fn render_asset_library_section(
+    ui: &mut Ui,
+    session: &mut EngineSession,
+    state: &mut EditorUiState,
+) {
+    crate::asset_browser::render_asset_browser(ui, session, state, false);
+}
+
+fn render_plugin_manager(ui: &mut Ui, session: &mut EngineSession, state: &mut EditorUiState) {
+    let pal = state.palette();
+    surface_panel(ui, &pal, Some("Installed Engine Plugins"), |ui| {
+        let plugins = session.simulation.plugins.list_plugins();
+        if plugins.is_empty() {
+            ui.label(
+                RichText::new(
+                    "No external plugins registered yet. Native core modules are active.",
+                )
+                .color(pal.text_secondary),
+            );
+        } else {
+            for p in plugins {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(&p.name).font(type_scale::body_medium()));
+                    semantic_badge(ui, &pal, &p.version, SemanticTone::Neutral);
+                });
+            }
+        }
+    });
+}
+
+fn render_engine_settings(ui: &mut Ui, state: &mut EditorUiState) {
+    let pal = state.palette();
+    surface_panel(ui, &pal, Some("Interface & Workstation Settings"), |ui| {
+        ui.spacing_mut().item_spacing.y = 10.0;
+        property_row(ui, &pal, "Color Theme", 140.0, |ui| {
+            ui.selectable_value(
+                &mut state.theme_mode,
+                EditorThemeMode::IndustrialDark,
+                "Studio Dark",
+            );
+            ui.selectable_value(
+                &mut state.theme_mode,
+                EditorThemeMode::StudioLight,
+                "Studio Light",
+            );
+        });
+        property_row(ui, &pal, "UI Scale (DPI)", 140.0, |ui| {
+            ui.add(egui::Slider::new(&mut state.ui_scale, 0.85..=1.40).step_by(0.05));
+            ui.label(
+                RichText::new(format!("{:.0}%", state.ui_scale * 100.0))
+                    .font(type_scale::technical())
+                    .color(pal.text_secondary),
+            );
+        });
+        property_row(ui, &pal, "Target FPS", 140.0, |ui| {
+            ui.add(egui::DragValue::new(&mut state.settings.budgets.target_fps).range(30..=360));
+        });
+        property_row(ui, &pal, "Auto-Save (sec)", 140.0, |ui| {
+            ui.add(
+                egui::DragValue::new(&mut state.settings.auto_save_interval_secs).range(10..=3600),
+            );
+        });
+    });
+}
+
+fn render_ai_connections(ui: &mut Ui, session: &mut EngineSession, state: &mut EditorUiState) {
+    let pal = state.palette();
+    surface_panel(ui, &pal, Some("AI & Automation Interfaces"), |ui| {
+        ui.spacing_mut().item_spacing.y = 8.0;
+        property_row(ui, &pal, "Command Engine", 150.0, |ui| {
+            semantic_badge(
+                ui,
+                &pal,
+                &format!("{} Commands Online", session.engine.registry.count()),
+                SemanticTone::Success,
+            );
+        });
+        property_row(ui, &pal, "Native MCP Server", 150.0, |ui| {
+            ui.label(RichText::new("dorex-mcp (JSON-RPC 2.0 stdio)").font(type_scale::technical()));
+        });
+        property_row(ui, &pal, "Local IPC Socket", 150.0, |ui| {
+            ui.label(RichText::new("Loopback Unix Domain Socket").font(type_scale::technical()));
+        });
+    });
+}
+
+fn render_documentation(ui: &mut Ui, state: &mut EditorUiState) {
+    let pal = state.palette();
+    surface_panel(
         ui,
         &pal,
-        Some("Rename Project"),
-        Some(pal.accent_selection),
+        Some("Quick Reference & Keyboard Shortcuts"),
         |ui| {
-            ui.label("Project Folder:");
-            ui.text_edit_singleline(&mut state.rename_path_input);
-            ui.label("New Name:");
-            ui.text_edit_singleline(&mut state.rename_name_input);
-            ui.add_space(6.0);
-            if ui.button("Rename Project").clicked() {
-                let resp = session.execute(CommandRequest {
-                    command_id: "project.rename".into(),
-                    params: json!({
-                        "path": state.rename_path_input,
-                        "new_name": state.rename_name_input,
-                    }),
-                    dry_run: false,
-                    agent_id: None,
-                    transaction_id: None,
+            ui.spacing_mut().item_spacing.y = 6.0;
+            for (keys, desc) in [
+                ("Ctrl + P", "Open Global Command Palette"),
+                ("RMB + WASD", "Free-fly 3D Viewport Navigation"),
+                ("MMB Drag", "Pan 3D Viewport / Node Canvas"),
+                ("Scroll Wheel", "Zoom Viewport / Node Canvas"),
+                ("W / E / R", "Move / Rotate / Scale Transform Gizmos"),
+                ("Ctrl + Z / Y", "Undo / Redo Transaction"),
+            ] {
+                property_row(ui, &pal, keys, 130.0, |ui| {
+                    ui.label(RichText::new(desc).color(pal.text_secondary));
                 });
-                state.status_banner = if resp.ok {
-                    "Project renamed".to_string()
-                } else {
-                    format!("Rename failed: {:?}", resp.error)
-                };
             }
         },
     );
-}
-
-fn render_templates_overview(ui: &mut Ui, state: &mut EditorUiState) {
-    let pal = state.palette();
-    for tmpl in ProjectTemplateKind::all() {
-        let accent = template_accent(*tmpl, &pal);
-        section_card(ui, &pal, None, None, |ui| {
-            ui.horizontal(|ui| {
-                ui.vertical(|ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(tmpl.display_name()).strong().size(14.0));
-                        status_pill(ui, "Template", accent, 26);
-                    });
-                    ui.label(RichText::new(tmpl.summary()).color(pal.text_secondary));
-                });
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.button("Use Template").clicked() {
-                        state.wizard.template = *tmpl;
-                        state.pm_section = ProjectManagerSection::NewGame;
-                    }
-                });
-            });
-        });
-        ui.add_space(6.0);
-    }
 }

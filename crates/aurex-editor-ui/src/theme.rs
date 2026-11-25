@@ -1,156 +1,382 @@
 #![forbid(unsafe_code)]
 
-use egui::{Color32, CornerRadius, Margin, Shadow, Stroke, Style, Visuals};
-use serde::{Deserialize, Serialize};
+//! Centralized Dorex Engine design system: neutral studio color tokens,
+//! bundled Inter + JetBrains Mono typography, spacing/radius scales, DPI/UI scaling,
+//! and custom `egui` / `egui_dock` theme configuration.
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "snake_case")]
+use egui::{
+    Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Margin, Shadow, Stroke,
+    TextStyle, Visuals,
+};
+use serde::{Deserialize, Serialize};
+use std::sync::Arc;
+
+const INTER_REGULAR: &[u8] = include_bytes!("../assets/fonts/Inter-Static-Regular.ttf");
+const INTER_MEDIUM: &[u8] = include_bytes!("../assets/fonts/Inter-Static-Medium.ttf");
+const INTER_SEMIBOLD: &[u8] = include_bytes!("../assets/fonts/Inter-Static-SemiBold.ttf");
+const JETBRAINS_MONO_REGULAR: &[u8] =
+    include_bytes!("../assets/fonts/JetBrainsMono-Static-Regular.ttf");
+
+/// Strict 4px-grid spacing tokens (4, 8, 12, 16, 24, 32 px).
+pub mod space {
+    pub const XS: f32 = 4.0;
+    pub const SM: f32 = 8.0;
+    pub const MD: f32 = 12.0;
+    pub const LG: f32 = 16.0;
+    pub const XL: f32 = 24.0;
+    pub const XXL: f32 = 32.0;
+}
+
+/// Crisp workstation corner radii (no oversized bubbly rounding).
+pub mod radius {
+    use egui::CornerRadius;
+    pub const SM: CornerRadius = CornerRadius::same(4);
+    pub const MD: CornerRadius = CornerRadius::same(6);
+    pub const LG: CornerRadius = CornerRadius::same(8);
+}
+
+/// Consistent typographic scale (11.5 px - 26 px).
+pub mod type_scale {
+    use egui::{FontFamily, FontId};
+
+    pub const PAGE_TITLE: f32 = 25.0;
+    pub const SECTION_TITLE: f32 = 17.0;
+    pub const PANEL_TITLE: f32 = 13.5;
+    pub const BODY: f32 = 13.0;
+    pub const SECONDARY: f32 = 12.0;
+    pub const TECHNICAL: f32 = 11.5;
+
+    #[must_use]
+    pub fn semibold_family() -> FontFamily {
+        FontFamily::Name("semibold".into())
+    }
+
+    #[must_use]
+    pub fn medium_family() -> FontFamily {
+        FontFamily::Name("medium".into())
+    }
+
+    #[must_use]
+    pub fn page_title() -> FontId {
+        FontId::new(PAGE_TITLE, semibold_family())
+    }
+
+    #[must_use]
+    pub fn section_title() -> FontId {
+        FontId::new(SECTION_TITLE, semibold_family())
+    }
+
+    #[must_use]
+    pub fn panel_title() -> FontId {
+        FontId::new(PANEL_TITLE, semibold_family())
+    }
+
+    #[must_use]
+    pub fn body() -> FontId {
+        FontId::new(BODY, FontFamily::Proportional)
+    }
+
+    #[must_use]
+    pub fn body_medium() -> FontId {
+        FontId::new(BODY, medium_family())
+    }
+
+    #[must_use]
+    pub fn secondary() -> FontId {
+        FontId::new(SECONDARY, FontFamily::Proportional)
+    }
+
+    #[must_use]
+    pub fn secondary_medium() -> FontId {
+        FontId::new(SECONDARY, medium_family())
+    }
+
+    #[must_use]
+    pub fn technical() -> FontId {
+        FontId::new(TECHNICAL, FontFamily::Monospace)
+    }
+
+    #[must_use]
+    pub fn mono_body() -> FontId {
+        FontId::new(12.5, FontFamily::Monospace)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum EditorThemeMode {
     #[default]
     IndustrialDark,
     StudioLight,
 }
 
-/// Design tokens for Dorex Engine's modern industrial desktop studio aesthetic.
-/// Layered tonal depth (bg -> panel -> card -> elevated -> control) with WCAG AA+ contrast.
+/// Neutral studio color tokens with ONE primary accent (`#648BF4`).
+/// Green, amber, and red are strictly reserved for semantic states.
 #[derive(Debug, Clone, Copy)]
 pub struct AurexPalette {
+    /// Main window & canvas background (`#101114`).
     pub bg: Color32,
-    pub surface: Color32,
-    pub surface_card: Color32,
+    /// Left navigation rail & chrome bars (`#141519`).
+    pub sidebar: Color32,
+    /// Dock panel & card body background (`#191B20`).
+    pub panel: Color32,
+    /// Elevated interactive surface / popover / secondary button (`#202228`).
     pub surface_elevated: Color32,
-    pub control_bg: Color32,
-    pub control_hover: Color32,
-    pub control_active: Color32,
+    /// Recessed text/number input wells (`#111216`).
+    pub input_bg: Color32,
+    /// Interactive hover surface (`#292C33`).
+    pub hover_bg: Color32,
+    /// Selected row / active tab / active control surface (`#293748`).
+    pub selected_bg: Color32,
+    /// Primary 1px hairline border (`#2B2E35`).
     pub border: Color32,
+    /// Subtle internal divider (`#212329`).
     pub border_subtle: Color32,
-    pub highlight_hairline: Color32,
+
+    /// Primary high-contrast foreground text (`#E8EAED`).
     pub text_primary: Color32,
+    /// Secondary UI labels (`#A0A4AE`).
     pub text_secondary: Color32,
+    /// Muted technical hints & disabled text (`#717680`).
     pub text_muted: Color32,
-    pub accent_primary: Color32,
-    pub accent_primary_soft: Color32,
-    pub accent_selection: Color32,
-    pub accent_selection_soft: Color32,
-    pub status_ok: Color32,
-    pub status_warn: Color32,
-    pub status_err: Color32,
+
+    /// Single primary brand & interaction accent (`#648BF4`).
+    pub accent: Color32,
+    pub accent_hover: Color32,
+    pub accent_pressed: Color32,
+    pub accent_muted: Color32,
+    pub on_accent: Color32,
+
+    /// Semantic status colors (never used decoratively).
+    pub success: Color32,
+    pub warning: Color32,
+    pub error: Color32,
+
+    /// Subtle 3px axis stripe indicators for X/Y/Z numeric fields only.
     pub axis_x: Color32,
     pub axis_y: Color32,
     pub axis_z: Color32,
-    pub hud_glass: Color32,
 }
 
 impl AurexPalette {
     #[must_use]
-    pub fn for_mode(mode: EditorThemeMode) -> Self {
-        match mode {
-            EditorThemeMode::IndustrialDark => Self {
-                bg: Color32::from_rgb(9, 11, 16),
-                surface: Color32::from_rgb(14, 17, 24),
-                surface_card: Color32::from_rgb(20, 24, 34),
-                surface_elevated: Color32::from_rgb(25, 30, 42),
-                control_bg: Color32::from_rgb(29, 35, 49),
-                control_hover: Color32::from_rgb(40, 48, 67),
-                control_active: Color32::from_rgb(52, 63, 88),
-                border: Color32::from_rgb(44, 53, 73),
-                border_subtle: Color32::from_rgb(31, 37, 52),
-                highlight_hairline: Color32::from_rgba_unmultiplied(255, 255, 255, 18),
-                text_primary: Color32::from_rgb(241, 245, 252),
-                text_secondary: Color32::from_rgb(159, 171, 194),
-                text_muted: Color32::from_rgb(108, 120, 144),
-                accent_primary: Color32::from_rgb(245, 158, 11),
-                accent_primary_soft: Color32::from_rgba_unmultiplied(245, 158, 11, 36),
-                accent_selection: Color32::from_rgb(56, 189, 248),
-                accent_selection_soft: Color32::from_rgba_unmultiplied(56, 189, 248, 38),
-                status_ok: Color32::from_rgb(34, 197, 94),
-                status_warn: Color32::from_rgb(245, 158, 11),
-                status_err: Color32::from_rgb(239, 68, 68),
-                axis_x: Color32::from_rgb(239, 68, 68),
-                axis_y: Color32::from_rgb(34, 197, 94),
-                axis_z: Color32::from_rgb(59, 130, 246),
-                hud_glass: Color32::from_rgba_unmultiplied(12, 16, 24, 214),
-            },
-            EditorThemeMode::StudioLight => Self {
-                bg: Color32::from_rgb(236, 240, 246),
-                surface: Color32::from_rgb(248, 250, 253),
-                surface_card: Color32::from_rgb(255, 255, 255),
-                surface_elevated: Color32::from_rgb(242, 245, 250),
-                control_bg: Color32::from_rgb(229, 235, 244),
-                control_hover: Color32::from_rgb(214, 223, 236),
-                control_active: Color32::from_rgb(196, 209, 228),
-                border: Color32::from_rgb(194, 204, 220),
-                border_subtle: Color32::from_rgb(217, 224, 235),
-                highlight_hairline: Color32::from_rgba_unmultiplied(255, 255, 255, 160),
-                text_primary: Color32::from_rgb(15, 23, 42),
-                text_secondary: Color32::from_rgb(71, 85, 105),
-                text_muted: Color32::from_rgb(112, 126, 148),
-                accent_primary: Color32::from_rgb(217, 119, 6),
-                accent_primary_soft: Color32::from_rgba_unmultiplied(217, 119, 6, 30),
-                accent_selection: Color32::from_rgb(2, 132, 199),
-                accent_selection_soft: Color32::from_rgba_unmultiplied(2, 132, 199, 32),
-                status_ok: Color32::from_rgb(21, 128, 61),
-                status_warn: Color32::from_rgb(180, 83, 9),
-                status_err: Color32::from_rgb(185, 28, 28),
-                axis_x: Color32::from_rgb(220, 38, 38),
-                axis_y: Color32::from_rgb(22, 163, 74),
-                axis_z: Color32::from_rgb(37, 99, 235),
-                hud_glass: Color32::from_rgba_unmultiplied(250, 252, 255, 228),
-            },
+    pub const fn industrial_dark() -> Self {
+        Self {
+            bg: Color32::from_rgb(0x10, 0x11, 0x14),
+            sidebar: Color32::from_rgb(0x14, 0x15, 0x19),
+            panel: Color32::from_rgb(0x19, 0x1B, 0x20),
+            surface_elevated: Color32::from_rgb(0x20, 0x22, 0x28),
+            input_bg: Color32::from_rgb(0x11, 0x12, 0x16),
+            hover_bg: Color32::from_rgb(0x29, 0x2C, 0x33),
+            selected_bg: Color32::from_rgb(0x29, 0x37, 0x48),
+            border: Color32::from_rgb(0x2B, 0x2E, 0x35),
+            border_subtle: Color32::from_rgb(0x21, 0x23, 0x2A),
+
+            text_primary: Color32::from_rgb(0xE8, 0xEA, 0xED),
+            text_secondary: Color32::from_rgb(0xA0, 0xA4, 0xAE),
+            text_muted: Color32::from_rgb(0x71, 0x76, 0x80),
+
+            accent: Color32::from_rgb(0x64, 0x8B, 0xF4),
+            accent_hover: Color32::from_rgb(0x78, 0x9C, 0xF7),
+            accent_pressed: Color32::from_rgb(0x4F, 0x76, 0xDF),
+            accent_muted: Color32::from_rgba_premultiplied(0x19, 0x22, 0x36, 0xFF),
+            on_accent: Color32::from_rgb(0xFF, 0xFF, 0xFF),
+
+            success: Color32::from_rgb(0x57, 0xB8, 0x94),
+            warning: Color32::from_rgb(0xD3, 0xA6, 0x5A),
+            error: Color32::from_rgb(0xD9, 0x6B, 0x73),
+
+            axis_x: Color32::from_rgb(0xC9, 0x5B, 0x63),
+            axis_y: Color32::from_rgb(0x59, 0xA8, 0x78),
+            axis_z: Color32::from_rgb(0x5B, 0x8C, 0xE6),
         }
     }
 
-    pub fn apply_to_ctx(&self, ctx: &egui::Context, mode: EditorThemeMode) {
-        let mut style = Style::default();
+    #[must_use]
+    pub const fn studio_light() -> Self {
+        Self {
+            bg: Color32::from_rgb(0xF3, 0xF4, 0xF6),
+            sidebar: Color32::from_rgb(0xEA, 0xEC, 0xF0),
+            panel: Color32::from_rgb(0xFA, 0xFB, 0xFC),
+            surface_elevated: Color32::from_rgb(0xFF, 0xFF, 0xFF),
+            input_bg: Color32::from_rgb(0xFF, 0xFF, 0xFF),
+            hover_bg: Color32::from_rgb(0xE4, 0xE7, 0xEC),
+            selected_bg: Color32::from_rgb(0xDB, 0xE6, 0xFA),
+            border: Color32::from_rgb(0xD0, 0xD5, 0xDD),
+            border_subtle: Color32::from_rgb(0xE4, 0xE7, 0xEC),
+
+            text_primary: Color32::from_rgb(0x14, 0x17, 0x1F),
+            text_secondary: Color32::from_rgb(0x47, 0x54, 0x67),
+            text_muted: Color32::from_rgb(0x76, 0x82, 0x96),
+
+            accent: Color32::from_rgb(0x3B, 0x6A, 0xE4),
+            accent_hover: Color32::from_rgb(0x4E, 0x7B, 0xEE),
+            accent_pressed: Color32::from_rgb(0x2D, 0x56, 0xC4),
+            accent_muted: Color32::from_rgb(0xE6, 0xEE, 0xFC),
+            on_accent: Color32::from_rgb(0xFF, 0xFF, 0xFF),
+
+            success: Color32::from_rgb(0x2B, 0x8A, 0x68),
+            warning: Color32::from_rgb(0xA8, 0x79, 0x27),
+            error: Color32::from_rgb(0xC2, 0x45, 0x4E),
+
+            axis_x: Color32::from_rgb(0xC9, 0x4A, 0x53),
+            axis_y: Color32::from_rgb(0x3E, 0x94, 0x60),
+            axis_z: Color32::from_rgb(0x3E, 0x73, 0xD6),
+        }
+    }
+
+    #[must_use]
+    pub const fn for_mode(mode: EditorThemeMode) -> Self {
+        match mode {
+            EditorThemeMode::IndustrialDark => Self::industrial_dark(),
+            EditorThemeMode::StudioLight => Self::studio_light(),
+        }
+    }
+
+    /// Installs bundled SIL OFL Inter (Regular/Medium/SemiBold) and JetBrains Mono once per context.
+    pub fn ensure_fonts_installed(ctx: &egui::Context) {
+        let marker = egui::Id::unique("dorex_fonts_installed_v2");
+        let installed = ctx.memory(|m| m.data.get_temp::<bool>(marker).unwrap_or(false));
+        if installed {
+            return;
+        }
+
+        let mut fonts = FontDefinitions::default();
+        fonts.font_data.insert(
+            "inter_regular".to_owned(),
+            Arc::new(FontData::from_static(INTER_REGULAR)),
+        );
+        fonts.font_data.insert(
+            "inter_medium".to_owned(),
+            Arc::new(FontData::from_static(INTER_MEDIUM)),
+        );
+        fonts.font_data.insert(
+            "inter_semibold".to_owned(),
+            Arc::new(FontData::from_static(INTER_SEMIBOLD)),
+        );
+        fonts.font_data.insert(
+            "jetbrains_mono".to_owned(),
+            Arc::new(FontData::from_static(JETBRAINS_MONO_REGULAR)),
+        );
+
+        if let Some(prop) = fonts.families.get_mut(&FontFamily::Proportional) {
+            prop.insert(0, "inter_regular".to_owned());
+        }
+        if let Some(mono) = fonts.families.get_mut(&FontFamily::Monospace) {
+            mono.insert(0, "jetbrains_mono".to_owned());
+        }
+
+        let mut medium_stack = vec!["inter_medium".to_owned(), "inter_regular".to_owned()];
+        if let Some(prop) = fonts.families.get(&FontFamily::Proportional) {
+            medium_stack.extend(prop.iter().skip(1).cloned());
+        }
+        fonts
+            .families
+            .insert(type_scale::medium_family(), medium_stack);
+
+        let mut semibold_stack = vec!["inter_semibold".to_owned(), "inter_medium".to_owned()];
+        if let Some(prop) = fonts.families.get(&FontFamily::Proportional) {
+            semibold_stack.extend(prop.iter().skip(1).cloned());
+        }
+        fonts
+            .families
+            .insert(type_scale::semibold_family(), semibold_stack);
+
+        ctx.set_fonts(fonts);
+        ctx.memory_mut(|m| m.data.insert_temp(marker, true));
+    }
+
+    pub fn apply_to_ctx(&self, ctx: &egui::Context, mode: EditorThemeMode, ui_scale: f32) {
+        Self::ensure_fonts_installed(ctx);
+
+        let clamped_scale = ui_scale.clamp(0.85, 1.50);
+        if (ctx.zoom_factor() - clamped_scale).abs() > 0.005 {
+            ctx.set_zoom_factor(clamped_scale);
+        }
+
+        let mut style = (*ctx.global_style()).clone();
+
+        // Consistent typographic scale across every default egui widget.
+        style.text_styles.insert(
+            TextStyle::Heading,
+            FontId::new(type_scale::SECTION_TITLE, type_scale::semibold_family()),
+        );
+        style.text_styles.insert(
+            TextStyle::Body,
+            FontId::new(type_scale::BODY, FontFamily::Proportional),
+        );
+        style.text_styles.insert(
+            TextStyle::Button,
+            FontId::new(type_scale::BODY, type_scale::medium_family()),
+        );
+        style.text_styles.insert(
+            TextStyle::Small,
+            FontId::new(type_scale::SECONDARY, FontFamily::Proportional),
+        );
+        style.text_styles.insert(
+            TextStyle::Monospace,
+            FontId::new(type_scale::TECHNICAL, FontFamily::Monospace),
+        );
+
         let mut visuals = match mode {
             EditorThemeMode::IndustrialDark => Visuals::dark(),
             EditorThemeMode::StudioLight => Visuals::light(),
         };
 
-        visuals.window_fill = self.surface_card;
-        visuals.panel_fill = self.surface;
-        visuals.faint_bg_color = self.bg;
-        visuals.extreme_bg_color = self.bg;
-        visuals.code_bg_color = self.bg;
         visuals.override_text_color = Some(self.text_primary);
-        visuals.selection.bg_fill = self.accent_selection_soft;
-        visuals.selection.stroke = Stroke::new(1.2, self.accent_selection);
+        visuals.panel_fill = self.panel;
+        visuals.window_fill = self.surface_elevated;
+        visuals.extreme_bg_color = self.input_bg;
+        visuals.faint_bg_color = self.sidebar;
+        visuals.code_bg_color = self.input_bg;
 
-        let cr = CornerRadius::same(6);
-        visuals.widgets.noninteractive.bg_fill = self.surface;
-        visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, self.border_subtle);
-        visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, self.text_secondary);
+        visuals.selection.bg_fill = self.selected_bg;
+        visuals.selection.stroke = Stroke::new(1.0, self.accent);
+        visuals.hyperlink_color = self.accent;
+        visuals.warn_fg_color = self.warning;
+        visuals.error_fg_color = self.error;
+
+        // Crisp 5px workstation radii (never overly rounded SaaS bubbles).
+        let cr = CornerRadius::same(5);
+
+        visuals.widgets.noninteractive.bg_fill = self.panel;
+        visuals.widgets.noninteractive.weak_bg_fill = self.sidebar;
+        visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, self.border);
+        visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, self.text_primary);
         visuals.widgets.noninteractive.corner_radius = cr;
 
-        visuals.widgets.inactive.bg_fill = self.control_bg;
-        visuals.widgets.inactive.weak_bg_fill = self.surface_card;
-        visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, self.border_subtle);
+        visuals.widgets.inactive.bg_fill = self.surface_elevated;
+        visuals.widgets.inactive.weak_bg_fill = self.surface_elevated;
+        visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, self.border);
         visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, self.text_primary);
         visuals.widgets.inactive.corner_radius = cr;
 
-        visuals.widgets.hovered.bg_fill = self.control_hover;
-        visuals.widgets.hovered.weak_bg_fill = self.control_hover;
-        visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, self.accent_selection);
-        visuals.widgets.hovered.fg_stroke = Stroke::new(1.2, self.text_primary);
+        visuals.widgets.hovered.bg_fill = self.hover_bg;
+        visuals.widgets.hovered.weak_bg_fill = self.hover_bg;
+        visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, self.border);
+        visuals.widgets.hovered.fg_stroke = Stroke::new(1.0, self.text_primary);
         visuals.widgets.hovered.corner_radius = cr;
-        visuals.widgets.hovered.expansion = 0.5;
+        visuals.widgets.hovered.expansion = 0.0;
 
-        visuals.widgets.active.bg_fill = self.control_active;
-        visuals.widgets.active.bg_stroke = Stroke::new(1.4, self.accent_primary);
-        visuals.widgets.active.fg_stroke = Stroke::new(1.4, self.text_primary);
+        visuals.widgets.active.bg_fill = self.selected_bg;
+        visuals.widgets.active.weak_bg_fill = self.selected_bg;
+        visuals.widgets.active.bg_stroke = Stroke::new(1.0, self.accent);
+        visuals.widgets.active.fg_stroke = Stroke::new(1.0, self.text_primary);
         visuals.widgets.active.corner_radius = cr;
+        visuals.widgets.active.expansion = 0.0;
 
-        visuals.widgets.open.bg_fill = self.surface_elevated;
-        visuals.widgets.open.bg_stroke = Stroke::new(1.0, self.accent_primary);
+        visuals.widgets.open.bg_fill = self.hover_bg;
+        visuals.widgets.open.weak_bg_fill = self.hover_bg;
+        visuals.widgets.open.bg_stroke = Stroke::new(1.0, self.accent);
+        visuals.widgets.open.fg_stroke = Stroke::new(1.0, self.text_primary);
         visuals.widgets.open.corner_radius = cr;
 
-        visuals.window_corner_radius = CornerRadius::same(10);
+        visuals.window_corner_radius = radius::LG;
         visuals.window_stroke = Stroke::new(1.0, self.border);
         visuals.window_shadow = Shadow {
             offset: [0, 8],
             blur: 24,
             spread: 0,
-            color: Color32::from_rgba_unmultiplied(0, 0, 0, 110),
+            color: Color32::from_rgba_unmultiplied(0, 0, 0, 115),
         };
         visuals.popup_shadow = Shadow {
             offset: [0, 6],
@@ -158,14 +384,15 @@ impl AurexPalette {
             spread: 0,
             color: Color32::from_rgba_unmultiplied(0, 0, 0, 95),
         };
-        visuals.menu_corner_radius = CornerRadius::same(8);
+        visuals.menu_corner_radius = radius::MD;
 
         style.visuals = visuals;
-        style.animation_time = 0.14;
-        style.spacing.item_spacing = egui::vec2(7.0, 6.0);
+        style.animation_time = 0.12;
+        style.spacing.item_spacing = egui::vec2(space::SM, 6.0);
         style.spacing.button_padding = egui::vec2(10.0, 5.0);
+        style.spacing.interact_size = egui::vec2(32.0, 26.0);
         style.spacing.window_margin = Margin::same(12);
-        style.spacing.slider_width = 128.0;
+        style.spacing.slider_width = 136.0;
         style.spacing.scroll.bar_width = 6.0;
         style.spacing.scroll.floating = true;
 
@@ -181,43 +408,43 @@ impl AurexPalette {
     pub fn dock_style(&self, base: &egui::Style) -> egui_dock::Style {
         let mut dock = egui_dock::Style::from_egui(base);
         dock.dock_area_padding = Some(Margin::same(4));
-        dock.main_surface_border_stroke = Stroke::new(1.0, self.border_subtle);
-        dock.main_surface_border_rounding = CornerRadius::same(8);
+        dock.main_surface_border_stroke = Stroke::new(1.0, self.border);
+        dock.main_surface_border_rounding = radius::MD;
 
         dock.separator.width = 4.0;
         dock.separator.color_idle = self.bg;
-        dock.separator.color_hovered = self.accent_selection;
-        dock.separator.color_dragged = self.accent_primary;
+        dock.separator.color_hovered = self.accent;
+        dock.separator.color_dragged = self.accent;
 
-        dock.tab_bar.bg_fill = self.surface;
+        dock.tab_bar.bg_fill = self.sidebar;
         dock.tab_bar.height = 30.0;
-        dock.tab_bar.hline_color = self.border_subtle;
+        dock.tab_bar.hline_color = self.border;
         dock.tab_bar.corner_radius = CornerRadius::ZERO;
 
-        dock.tab.tab_body.bg_fill = self.surface;
-        dock.tab.tab_body.stroke = Stroke::new(1.0, self.border_subtle);
+        dock.tab.tab_body.bg_fill = self.panel;
+        dock.tab.tab_body.stroke = Stroke::new(1.0, self.border);
         dock.tab.tab_body.inner_margin = Margin::same(8);
-        dock.tab.tab_body.corner_radius = CornerRadius::same(6);
+        dock.tab.tab_body.corner_radius = CornerRadius::ZERO;
 
-        dock.tab.active.bg_fill = self.surface_card;
+        dock.tab.active.bg_fill = self.panel;
         dock.tab.active.text_color = self.text_primary;
         dock.tab.active.outline_color = self.border;
 
-        dock.tab.focused.bg_fill = self.surface_elevated;
-        dock.tab.focused.text_color = self.accent_primary;
-        dock.tab.focused.outline_color = self.accent_primary;
+        dock.tab.focused.bg_fill = self.panel;
+        dock.tab.focused.text_color = self.text_primary;
+        dock.tab.focused.outline_color = self.accent;
 
-        dock.tab.inactive.bg_fill = self.surface;
+        dock.tab.inactive.bg_fill = self.sidebar;
         dock.tab.inactive.text_color = self.text_muted;
         dock.tab.inactive.outline_color = Color32::TRANSPARENT;
 
-        dock.tab.hovered.bg_fill = self.surface_card;
+        dock.tab.hovered.bg_fill = self.hover_bg;
         dock.tab.hovered.text_color = self.text_primary;
-        dock.tab.hovered.outline_color = self.border_subtle;
+        dock.tab.hovered.outline_color = Color32::TRANSPARENT;
 
         dock.tab.active_with_kb_focus = dock.tab.focused.clone();
         dock.tab.hline_below_active_tab_name = true;
-        dock.tab.spacing = 4.0;
+        dock.tab.spacing = 2.0;
         dock
     }
 }

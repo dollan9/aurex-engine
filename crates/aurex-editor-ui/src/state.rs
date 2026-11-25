@@ -97,6 +97,7 @@ impl WorkspaceCategory {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ProjectSortMode {
     #[default]
+    LastOpened,
     NameAsc,
     NameDesc,
     Template,
@@ -106,9 +107,122 @@ impl ProjectSortMode {
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
+            Self::LastOpened => "Last Opened",
             Self::NameAsc => "Name A-Z",
             Self::NameDesc => "Name Z-A",
             Self::Template => "Template",
+        }
+    }
+}
+
+/// Grid vs compact list display mode for Project Manager and Asset Browser.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ViewDisplayMode {
+    #[default]
+    Grid,
+    List,
+}
+
+/// 4-step workflow for the redesigned New Game Creator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum NewGameStep {
+    #[default]
+    Template,
+    Configure,
+    Modules,
+    Review,
+}
+
+impl NewGameStep {
+    #[must_use]
+    pub const fn index(self) -> usize {
+        match self {
+            Self::Template => 0,
+            Self::Configure => 1,
+            Self::Modules => 2,
+            Self::Review => 3,
+        }
+    }
+
+    #[must_use]
+    pub const fn all() -> &'static [Self] {
+        &[Self::Template, Self::Configure, Self::Modules, Self::Review]
+    }
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Template => "Choose Template",
+            Self::Configure => "Configure Project",
+            Self::Modules => "Engine Modules",
+            Self::Review => "Review & Create",
+        }
+    }
+}
+
+/// Sub-tabs inside the dedicated NPC Engine workspace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum NpcEditorTab {
+    #[default]
+    Overview,
+    Personality,
+    Needs,
+    Memories,
+    Relationships,
+    Equipment,
+    Intelligence,
+}
+
+impl NpcEditorTab {
+    #[must_use]
+    pub const fn all() -> &'static [Self] {
+        &[
+            Self::Overview,
+            Self::Personality,
+            Self::Needs,
+            Self::Memories,
+            Self::Relationships,
+            Self::Equipment,
+            Self::Intelligence,
+        ]
+    }
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Overview => "Overview",
+            Self::Personality => "Personality",
+            Self::Needs => "Needs",
+            Self::Memories => "Memories",
+            Self::Relationships => "Relationships",
+            Self::Equipment => "Equipment",
+            Self::Intelligence => "Intelligence",
+        }
+    }
+}
+
+/// Dedicated Asset Browser UI state shared across Assets workspace and Bottom Panel.
+#[derive(Debug, Clone)]
+pub struct AssetBrowserState {
+    pub active_folder: String,
+    pub search_query: String,
+    pub filter_kind: Option<String>,
+    pub view_mode: ViewDisplayMode,
+    pub thumb_size: f32,
+    pub selected_asset: Option<aurex_core::AssetId>,
+    pub import_modal_open: bool,
+}
+
+impl Default for AssetBrowserState {
+    fn default() -> Self {
+        Self {
+            active_folder: "All Assets".to_string(),
+            search_query: String::new(),
+            filter_kind: None,
+            view_mode: ViewDisplayMode::Grid,
+            thumb_size: 96.0,
+            selected_asset: None,
+            import_modal_open: false,
         }
     }
 }
@@ -400,6 +514,7 @@ impl BottomTabKind {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProjectManagerSection {
+    Home,
     NewGame,
     OpenGame,
     RecentProjects,
@@ -419,6 +534,7 @@ impl ProjectManagerSection {
     #[must_use]
     pub fn label(&self) -> &'static str {
         match self {
+            Self::Home => "Home",
             Self::NewGame => "New Game",
             Self::OpenGame => "Open Game",
             Self::RecentProjects => "Recent Projects",
@@ -426,10 +542,10 @@ impl ProjectManagerSection {
             Self::ImportProject => "Import Project",
             Self::DuplicateProject => "Duplicate Project",
             Self::RenameProject => "Rename Project",
-            Self::ProjectTemplates => "Project Templates",
+            Self::ProjectTemplates => "Templates",
             Self::AssetLibrary => "Asset Library",
-            Self::PluginManager => "Plugin Manager",
-            Self::EngineSettings => "Engine Settings",
+            Self::PluginManager => "Plugins",
+            Self::EngineSettings => "Settings",
             Self::AiConnections => "AI Connections",
             Self::Documentation => "Documentation",
         }
@@ -588,6 +704,10 @@ pub struct NodeCanvasState {
     pub selected_node_id: Option<String>,
     pub wire_source_node: Option<String>,
     pub search_query: String,
+    pub show_minimap: bool,
+    pub show_library: bool,
+    pub show_inspector: bool,
+    pub comment_groups: Vec<(String, [f32; 2], [f32; 2])>,
 }
 
 impl Default for NodeCanvasState {
@@ -600,6 +720,14 @@ impl Default for NodeCanvasState {
             selected_node_id: None,
             wire_source_node: None,
             search_query: String::new(),
+            show_minimap: true,
+            show_library: true,
+            show_inspector: true,
+            comment_groups: vec![(
+                "Main Execution Flow".to_string(),
+                [24.0, 44.0],
+                [460.0, 148.0],
+            )],
         }
     }
 }
@@ -613,7 +741,9 @@ pub struct WorldObserverState {
     pub show_routes: bool,
     pub show_settlements: bool,
     pub show_groups: bool,
+    pub show_lod_rings: bool,
     pub sim_speed: f64,
+    pub timeline_hour: f32,
 }
 
 impl Default for WorldObserverState {
@@ -626,7 +756,9 @@ impl Default for WorldObserverState {
             show_routes: true,
             show_settlements: true,
             show_groups: true,
+            show_lod_rings: true,
             sim_speed: 1.0,
+            timeline_hour: 12.0,
         }
     }
 }
@@ -637,8 +769,12 @@ pub struct EditorUiState {
     pub pm_section: ProjectManagerSection,
     pub pm_search: String,
     pub pm_sort: ProjectSortMode,
+    pub pm_view_mode: ViewDisplayMode,
     pub pm_filter_template: Option<ProjectTemplateKind>,
     pub wizard: NewGameWizardState,
+    pub wizard_step: NewGameStep,
+    pub wizard_module_search: String,
+    pub wizard_module_category: String,
     pub open_path_input: String,
     pub duplicate_source_input: String,
     pub duplicate_dest_input: String,
@@ -646,20 +782,33 @@ pub struct EditorUiState {
     pub rename_path_input: String,
     pub rename_name_input: String,
     pub theme_mode: EditorThemeMode,
+    pub ui_scale: f32,
     pub settings: EngineSettings,
     pub active_workspace: WorkspaceKind,
     pub active_workspace_category: WorkspaceCategory,
     pub active_specialized: SpecializedEditorKind,
     pub active_bottom_tab: BottomTabKind,
+    pub bottom_panel_collapsed: bool,
+    pub notifications_open: bool,
+    pub notifications: Vec<String>,
     pub outliner_search: String,
     pub outliner_sort: OutlinerSortMode,
     pub outliner_filter: OutlinerFilterMode,
     pub outliner_selected: Option<EntityUuid>,
+    pub outliner_multi_selected: BTreeSet<EntityUuid>,
+    pub outliner_hidden: BTreeSet<EntityUuid>,
+    pub outliner_locked: BTreeSet<EntityUuid>,
+    pub inspector_add_comp_open: bool,
+    pub inspector_add_comp_search: String,
     pub viewport_show_hud: bool,
+    pub viewport_ortho: bool,
+    pub viewport_show_grid: bool,
+    pub viewport_show_gizmos: bool,
     pub viewport_camera: ViewportCamera,
     pub camera_mode: CameraMode,
     pub render_mode: RenderMode,
     pub gizmo_mode: GizmoMode,
+    pub select_tool_active: bool,
     pub local_space: bool,
     pub pivot_center: bool,
     pub grid_snap: bool,
@@ -675,6 +824,9 @@ pub struct EditorUiState {
     pub script_editor: ScriptEditorState,
     pub node_canvas: NodeCanvasState,
     pub observer: WorldObserverState,
+    pub asset_browser: AssetBrowserState,
+    pub npc_tab: NpcEditorTab,
+    pub npc_search: String,
     pub material_graph: MaterialGraph,
     pub terrain_brush_radius: f32,
     pub terrain_brush_strength: f32,
@@ -749,9 +901,13 @@ impl Default for EditorUiState {
             show_project_manager: true,
             pm_section: ProjectManagerSection::RecentProjects,
             pm_search: String::new(),
-            pm_sort: ProjectSortMode::NameAsc,
+            pm_sort: ProjectSortMode::LastOpened,
+            pm_view_mode: ViewDisplayMode::Grid,
             pm_filter_template: None,
             wizard: NewGameWizardState::default(),
+            wizard_step: NewGameStep::Template,
+            wizard_module_search: String::new(),
+            wizard_module_category: "All".to_string(),
             open_path_input: String::new(),
             duplicate_source_input: String::new(),
             duplicate_dest_input: "/home/dollan/Workspace/DorexProjects".to_string(),
@@ -759,20 +915,33 @@ impl Default for EditorUiState {
             rename_path_input: String::new(),
             rename_name_input: String::new(),
             theme_mode: EditorThemeMode::IndustrialDark,
+            ui_scale: 1.0,
             settings: EngineSettings::default(),
             active_workspace: WorkspaceKind::World,
             active_workspace_category: WorkspaceCategory::Core,
             active_specialized: SpecializedEditorKind::Inventory,
             active_bottom_tab: BottomTabKind::AssetBrowser,
+            bottom_panel_collapsed: false,
+            notifications_open: false,
+            notifications: vec!["Dorex Engine studio initialized cleanly.".to_string()],
             outliner_search: String::new(),
             outliner_sort: OutlinerSortMode::NameAsc,
             outliner_filter: OutlinerFilterMode::All,
             outliner_selected: None,
+            outliner_multi_selected: BTreeSet::new(),
+            outliner_hidden: BTreeSet::new(),
+            outliner_locked: BTreeSet::new(),
+            inspector_add_comp_open: false,
+            inspector_add_comp_search: String::new(),
             viewport_show_hud: true,
+            viewport_ortho: false,
+            viewport_show_grid: true,
+            viewport_show_gizmos: true,
             viewport_camera: ViewportCamera::default(),
             camera_mode: CameraMode::FreeFly,
             render_mode: RenderMode::Lit,
             gizmo_mode: GizmoMode::Move,
+            select_tool_active: false,
             local_space: false,
             pivot_center: true,
             grid_snap: true,
@@ -788,6 +957,9 @@ impl Default for EditorUiState {
             script_editor: ScriptEditorState::default(),
             node_canvas: NodeCanvasState::default(),
             observer: WorldObserverState::default(),
+            asset_browser: AssetBrowserState::default(),
+            npc_tab: NpcEditorTab::Overview,
+            npc_search: String::new(),
             material_graph: MaterialGraph::default(),
             terrain_brush_radius: 4.0,
             terrain_brush_strength: 0.4,
